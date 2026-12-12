@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.2.4** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.2.6** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
@@ -81,9 +81,10 @@ PhantomVoice never injects into or modifies target processes. Instead, a short-l
    - When a whitelisted app opens recording, AudioFlinger routes its input to the virtual track where synthesized 48kHz stereo PCM16 (with -78 dBFS idle comfort noise) is continuously injected.
 2. **Downlink Whitelisted Playback Capture (`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER` / Optional Comm-Only Loopback)**:
    - Dynamically activated only in Live Translation mode when *Listen to Remote* is enabled.
-   - Defaults to `LOOP_BACK_AND_RENDER` so original audio continues rendering normally to headphones/speakers; when the user explicitly enables *Mute Remote Original Voice* while wearing a headset with spoken translation active, only `USAGE_VOICE_COMMUNICATION` switches to pure `ROUTE_FLAG_LOOP_BACK` (leaving game and media audio untouched) while decimating to 16kHz mono for the downlink translation pipeline.
-3. **System Awareness & Auto-Yield**:
-   - `AudioRecordingCallback` detects target app recording start/stop (driving *Record & Send* auto-injection and immediate early-release abort).
+   - Defaults to `LOOP_BACK_AND_RENDER` so original audio continues rendering normally to headphones/speakers; when the user explicitly enables *Mute Remote Original Voice* while wearing a headset with full downlink keys configured and spoken translation active, only `USAGE_VOICE_COMMUNICATION` switches to pure `ROUTE_FLAG_LOOP_BACK` (leaving game and media audio untouched) while decimating to 16kHz mono for the downlink pipeline. The child reports actual enforcement via `remoteOriginalMuted`, and automatically degrades back to original audio if capture fails or downlink translation fails twice consecutively.
+3. **System Awareness, Real Readiness & Auto-Yield**:
+   - The child only reports `state="running"` after the virtual injector track and required mic capture are initialized, while host launch uses cancellation-safe handoff to prevent orphan processes on rapid cancel.
+   - `AudioRecordingCallback` detects target app recording start/stop and simultaneous active whitelisted UID counts (driving *Record & Send* auto-injection, immediate early-release abort, and multi-target conflict pausing).
    - `TelephonyCallback` + `AudioManager.mode` polling + child-process 250ms watchdog monitor cellular calls (`MODE_IN_CALL` / `MODE_RINGTONE`), advancing launch generation, unregistering `AudioPolicy` on calls, and restoring only if the user still intends to run.
 4. **Concurrent Recording Policy**:
    - Both backends use standard AOSP `AudioSystem.setA11yServicesUids` to permit concurrent capture (with an extra ColorOS safeguard on OPLUS Root devices) and recompute/restore system accessibility UIDs on exit.
@@ -158,9 +159,11 @@ flowchart LR
     R2 -. "Optional (s2s Direct Audio)" .-> SPK
 ```
 
-### 3.3 Acoustic Echo Protection (`HeadsetAudioGuard` + Actual AudioTrack Routing)
-- **Realtime Chat & Live Translation**: Live ear-monitor and remote translated voice readout require a connected wired/USB/Bluetooth headset; `LocalMonitorPlayer` also registers `AudioRouting.OnRoutingChangedListener` to check `AudioTrack.routedDevice` and immediately flush playback if the active route falls back to the built-in speaker. Unplugging automatically disables both after an 800ms debounce.
-- **Record & Send**: Injection targets the virtual track while strictly isolating real-mic passthrough, allowing safe ear-monitor across both headset and speaker output.
+### 3.3 Acoustic Safety & Concurrency Guarantees
+- **Actual AudioTrack Routing & Lock-Free Flush (`HeadsetAudioGuard` + `LocalMonitorPlayer`)**: Live ear-monitor and remote translated readout require a connected wired/USB/Bluetooth headset; `LocalMonitorPlayer` uses generation-tagged queue chunks (`TaggedAudioChunk`) and non-blocking silence keepalive to eliminate flush deadlocks, stale-chunk writes, and dropped first chunks; `AudioRouting.OnRoutingChangedListener` immediately flushes and resets state if the actual route falls back to the built-in speaker/earpiece. Unplugging disables both after an 800ms debounce.
+- **Record & Send Transaction Ownership**: New record or text synthesis requests disarm any prior `READY` clip synchronously before local validation; ASR requires a confirmed server `isFinal` packet (`AsrEndReason.FINAL_PACKET`) before auto-staging; commits, clears, and rearms check `activeStagedOwnerSeq` under lock and separate naturally completed clips from preserved disarmed clips.
+- **Same-Epoch Ordering & Multilingual ASR**: All 12 non-zh/en languages pass official `audio.language` tags on `bigmodel_nostream`; uplink and downlink enforce bounded same-epoch `turnSeq` ordering (`1800ms` wait cap) to prevent `[2, 1]` reversal or mismatched subtitles; Ark language switches cancel in-flight OkHttp calls immediately; floating subtitles fade strictly on real subtitle events with errors prioritized over stale translations.
+- **Record & Send Ear-Monitor**: Injection targets the virtual track while strictly isolating real-mic passthrough, allowing safe ear-monitor across both headset and speaker output.
 
 ---
 
@@ -190,4 +193,4 @@ Instead of resizing a single overlay window, the floating orb mounts **3 strictl
 
 - **Unidirectional State**: Persistent config flows from `SettingsStore` (DataStore + `kotlinx.serialization`) as `StateFlow<PhantomSettings>`; live telemetry, headset state, subtitles, and run state flow via `PhantomRuntimeHub`'s immutable `RuntimeSnapshot`.
 - **UI & Focus Discipline**: `MainScreen` keeps 3 tabs alive with `graphicsLayer` transitions while pairing `adjustResize|stateAlwaysHidden`, lifecycle/tab/scroll/sheet focus clearing, and `imePadding()`.
-- **Unit & Integration Test Suite**: **58** tests under `app/src/test` (57 deterministic offline tests + 1 env-var-gated live cloud smoke test) covering binary bridge bounds, Shizuku Binder `isAlive` safety, gap-safe streaming prebuffer & short-sentence flush, atomic staged-clip state machine, Record & Send mic isolation, uplink/downlink cross-language epoch isolation, single-turn TTS fault/close-reason handling, multilingual ASR routing, clause-emitter number/word/revision guards, Ark TTL fallback, AST 2.0 `auto→zh/en`, actual headset route guard, and MCP Origin/auth/overflow protections.
+- **Unit & Integration Test Suite**: **68** tests under `app/src/test` (67 deterministic offline tests + 1 env-var-gated live cloud smoke test) covering binary bridge bounds, Shizuku Binder `isAlive` safety, gap-safe streaming prebuffer & short-sentence flush, staged-clip transaction ownership (local-validation disarm, ASR missing-final rejection, late-commit isolation, multi-target recording conflict pause), Record & Send mic isolation, uplink/downlink cross-language & same-epoch ordering, cancellable Ark translation & TTL fallback, 12-language ASR `audio.language` payload verification, AST 2.0 `auto→zh/en`, generation-tagged monitor flush guards, consecutive downlink failure auto-restore, actual headset route guard, subtitle error priority, and MCP Origin/auth/truthful-ack/overflow protections.

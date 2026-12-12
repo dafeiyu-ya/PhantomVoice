@@ -40,6 +40,7 @@ data class RuntimeSnapshot(
     val remoteSourceSubtitle: String = "",
     val remoteTranslatedSubtitle: String = "",
     val remoteLastError: String = "",
+    val remoteSubtitleEventSeq: Long = 0L,
     val statusMessage: String = "未启动",
     val aecActive: Boolean = false,
     val headsetConnected: Boolean = false,

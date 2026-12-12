@@ -470,6 +470,13 @@ class DoubaoTtsConnectionPool : Closeable {
     }
 }
 
+/** ASR 流式会话结束原因：供录音发送模式严格区分「服务端终包确认」与「看门狗超时/断连」。 */
+enum class AsrEndReason {
+    FINAL_PACKET,
+    POST_FINAL_TIMEOUT,
+    STREAM_CLOSED_WITHOUT_FINAL,
+}
+
 object DoubaoStreamingClients {
     private const val TAG = "PhantomVoice.Doubao"
     const val ASR_SAMPLE_RATE = 16_000
@@ -493,10 +500,61 @@ object DoubaoStreamingClients {
     }
 
     /**
+     * 官方《一句话识别》多语种 `audio.language` 精确映射表（仅非中英语种下发，保留中/英/auto 低延迟默认策略）。
+     */
+    internal fun resolveAsrLanguageTag(sourceLang: String): String? = when (sourceLang.trim().lowercase()) {
+        "ja" -> "ja-JP"
+        "ko" -> "ko-KR"
+        "ru" -> "ru-RU"
+        "es" -> "es-MX"
+        "pt" -> "pt-BR"
+        "fr" -> "fr-FR"
+        "de" -> "de-DE"
+        "th" -> "th-TH"
+        "vi" -> "vi-VN"
+        "id" -> "id-ID"
+        "ar" -> "ar-SA"
+        "it" -> "it-IT"
+        else -> null
+    }
+
+    /** 构造豆包 ASR 首包配置 JSON（单测可直接断言各语种 `audio.language` 与端点参数）。 */
+    internal fun buildAsrConfigPayload(
+        sourceLang: String,
+        endpointSilenceMs: Int,
+        uid: String = UUID.randomUUID().toString(),
+    ): JSONObject {
+        val (_, enableNonstream) = resolveAsrEndpoint(sourceLang)
+        val audioObj = JSONObject()
+            .put("format", "pcm")
+            .put("codec", "raw")
+            .put("rate", ASR_SAMPLE_RATE)
+            .put("bits", 16)
+            .put("channel", 1)
+        resolveAsrLanguageTag(sourceLang)?.let { langTag ->
+            audioObj.put("language", langTag)
+        }
+        return JSONObject()
+            .put("user", JSONObject().put("uid", uid))
+            .put("audio", audioObj)
+            .put(
+                "request",
+                JSONObject()
+                    .put("model_name", "bigmodel")
+                    .put("result_type", "full")
+                    .put("enable_nonstream", enableNonstream)
+                    .put("show_utterances", true)
+                    .put("end_window_size", endpointSilenceMs.coerceIn(250, 2000))
+                    .put("enable_itn", true)
+                    .put("enable_punc", true),
+            )
+    }
+
+    /**
      * 豆包大模型流式 ASR（带 3.5s 收尾看门狗 + 分级增量提前分句）：
      * - [ClauseSplitMode.FULL_INCREMENTAL]（实时对话）：标点与稳定长短语即刻推送，边说边变；
      * - [ClauseSplitMode.STRONG_PUNCT_ONLY]（实时翻译）：仅在句末强标点安全切分，兼顾连说低延迟与外语语序完整；
-     * - [ClauseSplitMode.NONE]（录音发送）：仅按服务端 `definite = true` 整句归集。
+     * - [ClauseSplitMode.NONE]（录音发送）：仅按服务端 `definite = true` 或完整终包归集，超时/异常断连绝不将临时草稿当作完整定稿。
      */
     suspend fun runAsrStream(
         config: DoubaoEndpointConfig,
@@ -506,9 +564,10 @@ object DoubaoStreamingClients {
         sourceLang: String = "zh",
         onPreview: (String) -> Unit,
         onDefiniteClause: suspend (String) -> Unit,
+        onSessionEnd: (AsrEndReason) -> Unit = {},
     ): String = withTimeout(ASR_MAX_SESSION_MS) {
         coroutineScope {
-            val (asrPath, enableNonstream) = resolveAsrEndpoint(sourceLang)
+            val (asrPath, _) = resolveAsrEndpoint(sourceLang)
             val url = DoubaoHttp.normalizeWsBaseUrl(config.baseUrl) + asrPath
             val request = Request.Builder()
                 .url(url)
@@ -517,31 +576,11 @@ object DoubaoStreamingClients {
 
             DoubaoWebSocket(request).use { socket ->
                 socket.awaitReady(timeoutMs = 10_000L)
-                val reqConfig = JSONObject()
-                    .put("user", JSONObject().put("uid", UUID.randomUUID().toString()))
-                    .put(
-                        "audio",
-                        JSONObject()
-                            .put("format", "pcm")
-                            .put("codec", "raw")
-                            .put("rate", ASR_SAMPLE_RATE)
-                            .put("bits", 16)
-                            .put("channel", 1),
-                    )
-                    .put(
-                        "request",
-                        JSONObject()
-                            .put("model_name", "bigmodel")
-                            .put("result_type", "full")
-                            .put("enable_nonstream", enableNonstream)
-                            .put("show_utterances", true)
-                            .put("end_window_size", endpointSilenceMs.coerceIn(250, 2000))
-                            .put("enable_itn", true)
-                            .put("enable_punc", true),
-                    )
+                val reqConfig = buildAsrConfigPayload(sourceLang, endpointSilenceMs)
                 socket.sendBinary(DoubaoAsrCodec.configuration(reqConfig))
 
                 val finalSent = AtomicBoolean(false)
+                val postFinalTimedOut = AtomicBoolean(false)
                 val postFinalWatchdog = CompletableDeferred<Unit>()
 
                 // 零滞后实时发包：每帧立即送出，通道关闭时发送空尾包标明 isFinal=true，消除额外 20ms 滞后
@@ -562,12 +601,14 @@ object DoubaoStreamingClients {
                 val watchdog = launch {
                     postFinalWatchdog.await()
                     delay(ASR_POST_FINAL_TIMEOUT_MS)
+                    postFinalTimedOut.set(true)
                     Log.w(TAG, "ASR post-final timeout (${ASR_POST_FINAL_TIMEOUT_MS}ms), closing socket cleanly")
                     socket.messages.close()
                 }
 
                 var latestFullText = ""
                 var emittedUtteranceCount = 0
+                var receivedFinalPacket = false
                 val emittedPrefixBuilder = StringBuilder()
                 val incrementalEmitter = when (splitMode) {
                     ClauseSplitMode.NONE -> null
@@ -610,17 +651,25 @@ object DoubaoStreamingClients {
                         }
 
                         if (decoded.isFinal) {
+                            receivedFinalPacket = true
                             break
                         }
                     }
+                    val endReason = when {
+                        receivedFinalPacket -> AsrEndReason.FINAL_PACKET
+                        postFinalTimedOut.get() -> AsrEndReason.POST_FINAL_TIMEOUT
+                        else -> AsrEndReason.STREAM_CLOSED_WITHOUT_FINAL
+                    }
                     if (incrementalEmitter != null) {
                         incrementalEmitter.flushTail(latestFullText)?.let { onDefiniteClause(it) }
-                    } else {
+                    } else if (receivedFinalPacket) {
+                        // 仅在服务端明确返回终包（isFinal）时才补发剩余短句尾缀，超时/异常断连绝不把草稿转正（修复 A02）
                         val tail = computeRemainingTail(latestFullText, emittedPrefixBuilder.toString())
                         if (tail.isNotEmpty()) {
                             onDefiniteClause(tail)
                         }
                     }
+                    onSessionEnd(endReason)
                     latestFullText
                 } finally {
                     watchdog.cancel()

@@ -97,6 +97,7 @@ class SubtitleOverlayController(
         val params = rootParams ?: return
 
         val locked = snapshot.subtitleOverlayTouchLocked
+        val wasLockedBefore = isTouchLocked
         if (locked != isTouchLocked) {
             isTouchLocked = locked
             applyTouchLockState(params, locked)
@@ -127,34 +128,38 @@ class SubtitleOverlayController(
         val tr = snapshot.remoteTranslatedSubtitle.trim()
         val err = snapshot.remoteLastError.trim()
 
-        val hasContent = src.isNotEmpty() || tr.isNotEmpty() || err.isNotEmpty()
+        val display = resolveSubtitleDisplay(
+            src = src,
+            tr = tr,
+            err = err,
+            locked = locked,
+        )
         sourceText?.visibility = if (src.isNotEmpty()) View.VISIBLE else View.GONE
         sourceText?.text = src
 
-        translatedText?.text = when {
-            err.isNotEmpty() && tr.isEmpty() -> err
-            tr.isNotEmpty() -> tr
-            !locked -> "对方说话后将在此实时显示双语字幕"
-            else -> "等待对方发言…"
-        }
-        translatedText?.setTextColor(if (err.isNotEmpty() && tr.isEmpty()) DANGER else INK_MAIN)
+        translatedText?.text = display.primaryText
+        translatedText?.setTextColor(if (display.isError) DANGER else INK_MAIN)
 
-        val fingerprint = "$src|$tr|$err|${snapshot.remoteListeningActive}"
+        val hasContent = src.isNotEmpty() || tr.isNotEmpty() || err.isNotEmpty()
+        val fingerprint = "$src|$tr|$err|${snapshot.remoteListeningActive}|${snapshot.remoteSubtitleEventSeq}"
+        val justLocked = locked && !wasLockedBefore
         if (!locked) {
             mainHandler.removeCallbacks(autoFadeRunnable)
             root.animate().cancel()
             root.alpha = 1f
         } else if (hasContent || snapshot.remoteListeningActive) {
-            if (fingerprint != lastSubtitleFingerprint || root.alpha < 0.99f) {
+            // 仅在真正有新字幕/错误/监听状态事件或刚重新锁定时才淡入并重置 10s 倒计时，
+            // 绝不因无关遥测（如每 500ms 刷新的麦克风 RMS）无限续期或唤醒已淡出字幕（修复 D01）！
+            if (fingerprint != lastSubtitleFingerprint || justLocked) {
                 lastSubtitleFingerprint = fingerprint
                 root.animate().cancel()
                 root.animate().alpha(1f).setDuration(180L).start()
+                mainHandler.removeCallbacks(autoFadeRunnable)
+                mainHandler.postDelayed(autoFadeRunnable, AUTO_FADE_MS)
             }
-            mainHandler.removeCallbacks(autoFadeRunnable)
-            mainHandler.postDelayed(autoFadeRunnable, AUTO_FADE_MS)
         } else {
             // 刚打开尚未收到语音：短暂轻提示 3.5 秒后自动淡隐，保持屏幕干净
-            if (lastSubtitleFingerprint.isEmpty()) {
+            if (lastSubtitleFingerprint.isEmpty() || justLocked) {
                 lastSubtitleFingerprint = "__standby__"
                 root.alpha = 0.88f
                 mainHandler.removeCallbacks(autoFadeRunnable)
@@ -332,12 +337,34 @@ class SubtitleOverlayController(
     private fun dp(v: Float): Float = v * density
     private fun dpInt(v: Float): Int = (v * density + 0.5f).toInt()
 
+    internal data class SubtitleDisplay(
+        val primaryText: String,
+        val isError: Boolean,
+    )
+
     companion object {
         private const val PREFS_NAME = "phantomvoice_subtitle_overlay"
         private const val KEY_SUBTITLE_Y = "subtitle_y_px"
         private const val KEY_SUBTITLE_Y_PORTRAIT = "subtitle_y_portrait_px"
         private const val KEY_SUBTITLE_Y_LANDSCAPE = "subtitle_y_landscape_px"
         private const val AUTO_FADE_MS = 10_000L
+
+        /**
+         * 计算悬浮字幕主文案与错误态优先级（修复 D01）：
+         * 只要存在未清除的新错误，必须优先展示错误，不被上一回合残留译文遮挡。
+         */
+        internal fun resolveSubtitleDisplay(
+            src: String,
+            tr: String,
+            err: String,
+            locked: Boolean,
+        ): SubtitleDisplay = when {
+            err.isNotEmpty() -> SubtitleDisplay(primaryText = err, isError = true)
+            tr.isNotEmpty() -> SubtitleDisplay(primaryText = tr, isError = false)
+            !locked -> SubtitleDisplay(primaryText = "对方说话后将在此实时显示双语字幕", isError = false)
+            src.isNotEmpty() -> SubtitleDisplay(primaryText = "正在翻译…", isError = false)
+            else -> SubtitleDisplay(primaryText = "等待对方发言…", isError = false)
+        }
 
         private const val LOCKED_FLAGS =
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or

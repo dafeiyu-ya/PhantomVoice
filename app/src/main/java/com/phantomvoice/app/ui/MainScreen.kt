@@ -1262,7 +1262,7 @@ private fun ConsoleTab(
         runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "通话优先 · 已自动退让"
         runtime.runState == EngineRunState.ERROR -> "启动受阻"
         !isRunning -> "轻触启动声控引擎"
-        !isRecord && settings.voiceMode == VoiceMode.MUTE -> "当前处于闭麦静音"
+        settings.voiceMode == VoiceMode.MUTE -> "当前处于闭麦静音"
         !isRecord && settings.voiceMode == VoiceMode.PASSTHROUGH -> "原声直通模式"
         isRecord -> when (m.stagedState) {
             StagedClipState.IDLE -> "录音发送 · 准备就绪"
@@ -1270,7 +1270,7 @@ private fun ConsoleTab(
             StagedClipState.SYNTHESIZING -> "豆包正在合成声线…"
             StagedClipState.READY -> "已备好 · ${formatSeconds(m.stagedDurationMs)}"
             StagedClipState.INJECTING -> "正在灌入 · 剩 ${formatSeconds(m.stagedRemainingMs)}"
-            StagedClipState.DONE -> "已完整灌入 · 可松手"
+            StagedClipState.DONE -> if (m.stagedCompletedNaturally) "已完整灌入 · 可松手" else "上次语音已保留（未待发）"
         }
         isTranslate -> when {
             m.ttsActive || runtime.telemetry.queueMs > 40 -> "同传外语播报中"
@@ -1392,10 +1392,14 @@ private fun ConsoleTab(
                     rimColor = emblemRimColor,
                     spinDurationMs = emblemSpinMs,
                     injectProgress = injectProgress,
-                    dimmed = !isActive || (!isRecord && settings.voiceMode == VoiceMode.MUTE),
+                    dimmed = !isActive || settings.voiceMode == VoiceMode.MUTE,
                     onClick = {
                         if (!isActive) {
                             onStart()
+                        } else if (!isRunning) {
+                            // STARTING / YIELDED_FOR_CELLULAR_CALL 状态不误触录制
+                        } else if (settings.voiceMode == VoiceMode.MUTE) {
+                            onSelectMode(VoiceMode.AI_CHANGE)
                         } else if (isRecord) {
                             when (m.stagedState) {
                                 StagedClipState.IDLE, StagedClipState.DONE -> onStartRecordClip()
@@ -1405,8 +1409,7 @@ private fun ConsoleTab(
                                 StagedClipState.INJECTING -> onCancelRecordClip()
                             }
                         } else {
-                            val next = if (settings.voiceMode == VoiceMode.MUTE) VoiceMode.AI_CHANGE else VoiceMode.MUTE
-                            onSelectMode(next)
+                            onSelectMode(VoiceMode.MUTE)
                         }
                     },
                 )
@@ -1453,7 +1456,9 @@ private fun ConsoleTab(
                 // 待命态与启动中共享同一陶土胶囊平滑过渡，就绪后再一次切换到运行态按钮，绝不双跳闪烁
                 val actionKey = when {
                     runtime.runState == EngineRunState.STARTING -> "starting"
-                    !isActive -> "stopped"
+                    runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "yielded"
+                    !isRunning -> "stopped"
+                    isRecord && settings.voiceMode == VoiceMode.MUTE -> "record_muted"
                     isRecord -> "record_${m.stagedState.name}"
                     else -> "realtime_running"
                 }
@@ -1501,6 +1506,32 @@ private fun ConsoleTab(
                                     letterSpacing = 0.5.sp,
                                 )
                             }
+                        } else if (key == "yielded") {
+                            OutlinedButton(
+                                onClick = onStop,
+                                shape = RoundedCornerShape(24.dp),
+                                border = BorderStroke(0.85.dp, Rust.copy(alpha = 0.5f)),
+                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 10.dp),
+                            ) {
+                                Text("结束并释放引擎", color = Rust, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        } else if (key == "record_muted") {
+                            Button(
+                                onClick = { onSelectMode(VoiceMode.AI_CHANGE) },
+                                shape = RoundedCornerShape(24.dp),
+                                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Terracotta, contentColor = PaperSheet),
+                            ) {
+                                Text("解除闭麦以录制", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                            }
+                            OutlinedButton(
+                                onClick = onStop,
+                                shape = RoundedCornerShape(24.dp),
+                                border = BorderStroke(0.75.dp, Hairline),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            ) {
+                                Text("停止引擎", color = InkSub, fontSize = 12.5.sp)
+                            }
                         } else if (key.startsWith("record_")) {
                             val (btnLabel, btnColor, btnAction) = when (m.stagedState) {
                                 StagedClipState.IDLE, StagedClipState.DONE -> Triple("开始预录", Terracotta, onStartRecordClip)
@@ -1512,7 +1543,7 @@ private fun ConsoleTab(
                             Button(
                                 onClick = btnAction,
                                 shape = RoundedCornerShape(24.dp),
-                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 10.dp),
+                                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = btnColor, contentColor = PaperSheet),
                             ) {
                                 Text(btnLabel, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
@@ -1522,9 +1553,17 @@ private fun ConsoleTab(
                                     onClick = onStartRecordClip,
                                     shape = RoundedCornerShape(24.dp),
                                     border = BorderStroke(0.75.dp, Hairline),
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                 ) {
                                     Text("重录", color = InkMain, fontSize = 12.5.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = onStop,
+                                    shape = RoundedCornerShape(24.dp),
+                                    border = BorderStroke(0.75.dp, Hairline),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Text("停止", color = InkSub, fontSize = 12.5.sp)
                                 }
                             } else {
                                 OutlinedButton(
@@ -1835,7 +1874,18 @@ private fun ConsoleTab(
                             } else {
                                 val quoteText = when {
                                     displayError.isNotBlank() -> displayError
-                                    cardIsRecord && m.stagedText.isNotBlank() -> m.stagedText
+                                    cardIsRecord && m.stagedText.isNotBlank() -> {
+                                        val clipVoiceNote = if (m.stagedHasClip &&
+                                            m.stagedSpeakerId.isNotBlank() &&
+                                            m.stagedSpeakerId != settings.speakerId
+                                        ) {
+                                            val clipVoiceName = DoubaoVoicePresets.displayName(m.stagedSpeakerId, settings.customVoices)
+                                            "（已备声线：$clipVoiceName）\n"
+                                        } else {
+                                            ""
+                                        }
+                                        clipVoiceNote + m.stagedText
+                                    }
                                     !cardIsRecord && !cardIsTranslate && m.liveSubtitle.isNotBlank() -> m.liveSubtitle
                                     cardIsTranslate && !settings.isActiveTranslationConfigured() ->
                                         if (isAst2) {

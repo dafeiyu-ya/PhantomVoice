@@ -50,13 +50,25 @@ object HeadsetAudioGuard {
     /** 当前耳机状态下是否允许开启「对方译文语音播报」。 */
     fun canEnableRemoteSpeak(headsetConnected: Boolean): Boolean = headsetConnected
 
-    /** 仅当连着耳机且处于实时翻译 + 听对方 + 开启语音播报 + 用户显式开启消原声时，才屏蔽对方通话原声。 */
+    /** 核验当前下行译文播报所需的云端密钥是否配置完整（防止上行闭麦跳过预检后误入无译文纯回环，修复 C01）。 */
+    fun isDownlinkVoiceTranslationConfigured(settings: PhantomSettings): Boolean =
+        when (settings.translationEngine) {
+            com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2 ->
+                settings.effectiveLiveInterpret2Config().isConfigured()
+            com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION ->
+                settings.effectiveAsrConfig().isConfigured() &&
+                    settings.arkTranslation.isConfigured() &&
+                    settings.effectiveTtsConfig().isConfigured()
+        }
+
+    /** 仅当连着耳机且处于实时翻译 + 听对方 + 开启语音播报 + 下行译文播报配置完整 + 用户显式开启消原声时，才屏蔽对方通话原声。 */
     fun shouldMuteRemoteOriginalVoice(settings: PhantomSettings, headsetConnected: Boolean): Boolean =
         headsetConnected &&
             settings.sceneMode == SceneMode.TRANSLATE &&
             settings.remoteListenEnabled &&
             settings.remoteSpeakTranslation &&
-            settings.remoteMuteOriginalVoice
+            settings.remoteMuteOriginalVoice &&
+            isDownlinkVoiceTranslationConfigured(settings)
 
     /** 代码层硬保护清洗：未连耳机时强制复位实时场景耳返与对方播报；关闭对方播报时同步复位消原声。 */
     fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {

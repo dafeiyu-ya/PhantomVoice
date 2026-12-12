@@ -6,13 +6,19 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * 火山方舟（Volcengine Ark）翻译引擎实现（方案 B 核心）：
@@ -74,7 +80,33 @@ class VolcArkTranslationEngine(
         )
     }
 
-    private fun callResponsesApi(
+    private suspend fun executeCancellable(httpReq: Request): Response {
+        val call = client.newCall(httpReq)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response)
+                        } else {
+                            runCatching { response.close() }
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    private suspend fun callResponsesApi(
         baseUrl: String,
         apiKey: String,
         model: String,
@@ -105,7 +137,7 @@ class VolcArkTranslationEngine(
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(httpReq).execute().use { resp ->
+        executeCancellable(httpReq).use { resp ->
             val raw = resp.body.string()
             if (!resp.isSuccessful) {
                 // 若接入点仅支持 chat/completions（如通用大模型或第三方代理），平滑回退
@@ -119,7 +151,7 @@ class VolcArkTranslationEngine(
         }
     }
 
-    private fun callChatCompletionsApi(
+    private suspend fun callChatCompletionsApi(
         baseUrl: String,
         apiKey: String,
         model: String,
@@ -153,7 +185,7 @@ class VolcArkTranslationEngine(
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(httpReq).execute().use { resp ->
+        executeCancellable(httpReq).use { resp ->
             val raw = resp.body.string()
             if (!resp.isSuccessful) {
                 throw IOException(friendlyHttpError(resp.code, raw))

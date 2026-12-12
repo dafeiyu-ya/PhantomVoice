@@ -508,8 +508,10 @@ class AudioBridgeHost private constructor(
                                         queueMs = obj.optInt("queueMs", 0),
                                         targetRecording = obj.optBoolean("targetRecording", false),
                                         recordingTargetUid = obj.optInt("recordingTargetUid", 0),
+                                        activeTargetRecCount = obj.optInt("activeTargetRecCount", 0),
                                         targetRecDevice = obj.optString("targetRecDevice", "-"),
                                         remoteCaptureReady = obj.optBoolean("remoteCaptureReady", false),
+                                        remoteOriginalMuted = obj.optBoolean("remoteOriginalMuted", false),
                                         bridgeUid = obj.optInt("bridgeUid", bridgeUid),
                                         error = obj.optString("error", ""),
                                     )

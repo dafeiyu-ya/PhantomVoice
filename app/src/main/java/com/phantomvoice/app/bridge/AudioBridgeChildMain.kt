@@ -236,8 +236,10 @@ object AudioBridgeChildMain {
             queueMs: Int = 0,
             targetRecording: Boolean = false,
             recordingTargetUid: Int = 0,
+            activeTargetRecCount: Int = 0,
             targetRecDevice: String = "-",
             remoteCaptureReady: Boolean = false,
+            remoteOriginalMuted: Boolean = false,
             error: String = "",
         ) {
             runCatching {
@@ -250,8 +252,10 @@ object AudioBridgeChildMain {
                     .put("queueMs", queueMs)
                     .put("targetRecording", targetRecording)
                     .put("recordingTargetUid", recordingTargetUid)
+                    .put("activeTargetRecCount", activeTargetRecCount)
                     .put("targetRecDevice", targetRecDevice)
                     .put("remoteCaptureReady", remoteCaptureReady)
+                    .put("remoteOriginalMuted", remoteOriginalMuted)
                     .put("bridgeUid", myUid)
                     .put("error", error)
                 sendFrame(AudioBridgeProtocol.TYPE_TELEMETRY, obj.toString().toByteArray(Charsets.UTF_8))
@@ -320,6 +324,7 @@ object AudioBridgeChildMain {
         val lastMicRms = AtomicInteger(0)
         val targetUidSet = targetUids.toHashSet()
         val activeTargetRecUid = AtomicInteger(0)
+        val activeTargetRecCount = AtomicInteger(0)
         val activeTargetRecDev = AtomicReference("-")
 
         val injectorTrackRef = AtomicReference<AudioTrack?>(null)
@@ -327,13 +332,16 @@ object AudioBridgeChildMain {
         val remoteRecordRef = AtomicReference<AudioRecord?>(null)
         val remoteRecLock = Any()
         val remoteCaptureReadyFlag = AtomicBoolean(false)
+        val remoteOriginalMutedFlag = AtomicBoolean(false)
+        val bridgeReadyFlag = AtomicBoolean(false)
         var recCallback: AudioManager.AudioRecordingCallback? = null
         var recCallbackThread: HandlerThread? = null
 
         fun updateActiveTargetRecording(configs: List<AudioRecordingConfiguration>, pushOnChange: Boolean) {
-            val matched = findActiveTargetRecording(configs, targetUidSet)
-            val matchedUid = matched?.first ?: 0
-            val matchedDev = matched?.second
+            val matched = findActiveTargetRecordings(configs, targetUidSet)
+            val matchedUid = matched.firstUid
+            val matchedCount = matched.distinctUidCount
+            val matchedDev = matched.firstDevice
             val matchedDevName = formatDevice(matchedDev)
 
             // 关键修复：若白名单目标 App 在 VoIP（MODE_IN_COMMUNICATION）中被系统 PreferredDevice 抢路由到了真实麦/蓝牙 SCO，
@@ -343,11 +351,12 @@ object AudioBridgeChildMain {
             }
 
             val prevUid = activeTargetRecUid.getAndSet(matchedUid)
+            val prevCount = activeTargetRecCount.getAndSet(matchedCount)
             val prevDev = activeTargetRecDev.getAndSet(matchedDevName)
-            if (pushOnChange && (prevUid != matchedUid || prevDev != matchedDevName) && running.get()) {
+            if (pushOnChange && (prevUid != matchedUid || prevCount != matchedCount || prevDev != matchedDevName) && running.get()) {
                 val queueMs = (ringBuffer.availableShorts() * 1000) / (INJECT_RATE_HZ * INJECT_CHANNELS)
                 sendTelemetry(
-                    state = "running",
+                    state = if (bridgeReadyFlag.get()) "running" else "initializing",
                     micDevice = lastMicDevice.get(),
                     trackDevice = lastTrackDevice.get(),
                     silenced = lastMicSilenced.get(),
@@ -355,8 +364,10 @@ object AudioBridgeChildMain {
                     queueMs = queueMs,
                     targetRecording = matchedUid > 0,
                     recordingTargetUid = matchedUid,
+                    activeTargetRecCount = matchedCount,
                     targetRecDevice = matchedDevName,
                     remoteCaptureReady = remoteCaptureReadyFlag.get(),
+                    remoteOriginalMuted = remoteOriginalMutedFlag.get(),
                 )
             }
         }
@@ -450,7 +461,7 @@ object AudioBridgeChildMain {
                         val queueMs = (ringBuffer.availableShorts() * 1000) / (INJECT_RATE_HZ * INJECT_CHANNELS)
                         val recUid = activeTargetRecUid.get()
                         sendTelemetry(
-                            state = "running",
+                            state = if (bridgeReadyFlag.get()) "running" else "initializing",
                             micDevice = lastMicDevice.get(),
                             trackDevice = dev,
                             silenced = lastMicSilenced.get(),
@@ -458,8 +469,10 @@ object AudioBridgeChildMain {
                             queueMs = queueMs,
                             targetRecording = recUid > 0,
                             recordingTargetUid = recUid,
+                            activeTargetRecCount = activeTargetRecCount.get(),
                             targetRecDevice = activeTargetRecDev.get(),
                             remoteCaptureReady = remoteCaptureReadyFlag.get(),
+                            remoteOriginalMuted = remoteOriginalMutedFlag.get(),
                         )
                     }
                 } catch (_: Throwable) {
@@ -491,18 +504,20 @@ object AudioBridgeChildMain {
             // 必须立即撤销纯回环并降级回 LOOP_BACK_AND_RENDER，绝不让对方通话原声变成静音黑洞。
             var activePolicy = policyHandleRef.get()
                 ?: throw IllegalStateException("AudioPolicy missing before start")
+            var effectiveMuteRemote = muteRemoteCommVoice
             var remoteRecord = runCatching { activePolicy.createAudioRecordSink(ctx) }.getOrNull()
             if (remoteRecord == null || remoteRecord.state != AudioRecord.STATE_INITIALIZED) {
                 runCatching { remoteRecord?.release() }
                 remoteRecord = null
                 if (muteRemoteCommVoice) {
                     System.err.println("PV_BRIDGE_WARN: 屏蔽对方原声内录轨初始化失败，已自动降级恢复对方原声路由")
+                    effectiveMuteRemote = false
                     runCatching { activePolicy.unregister(audioManager) }
                     activePolicy = registerWhitelistAudioPolicy(ctx, audioManager, targetUids, muteRemoteCommVoice = false)
                     policyHandleRef.set(activePolicy)
                     remoteRecord = runCatching { activePolicy.createAudioRecordSink(ctx) }.getOrNull()
                     if (remoteRecord != null && remoteRecord.state != AudioRecord.STATE_INITIALIZED) {
-                        runCatching { remoteRecord?.release() }
+                        runCatching { remoteRecord.release() }
                         remoteRecord = null
                     }
                 }
@@ -510,6 +525,9 @@ object AudioBridgeChildMain {
             if (remoteRecord != null) {
                 remoteRecordRef.set(remoteRecord)
                 remoteCaptureReadyFlag.set(true)
+                remoteOriginalMutedFlag.set(effectiveMuteRemote)
+            } else {
+                remoteOriginalMutedFlag.set(false)
             }
 
             val track = activePolicy.createAudioTrackSource(ctx)
@@ -599,6 +617,8 @@ object AudioBridgeChildMain {
             // 启动即清除一次 VOICE_COMMUNICATION 系统首选采集设备，确保后续实时语音通话直达 AudioPolicyMix（r_submix）
             clearCapturePresetPreferredDevices(audioManager)
 
+            // 注入轨与必要物理麦均已就绪，正式置位 bridgeReadyFlag 并向宿主发送首个 running 遥测（修复 C04）
+            bridgeReadyFlag.set(true)
             val initRecUid = activeTargetRecUid.get()
             sendTelemetry(
                 state = "running",
@@ -607,8 +627,10 @@ object AudioBridgeChildMain {
                 micRms = lastMicRms.get(),
                 targetRecording = initRecUid > 0,
                 recordingTargetUid = initRecUid,
+                activeTargetRecCount = activeTargetRecCount.get(),
                 targetRecDevice = activeTargetRecDev.get(),
                 remoteCaptureReady = remoteCaptureReadyFlag.get(),
+                remoteOriginalMuted = remoteOriginalMutedFlag.get(),
                 error = if (vipResult || a11yApplied.get()) "" else "concurrency_boost_fallback",
             )
 
@@ -619,9 +641,11 @@ object AudioBridgeChildMain {
                     val rec = remoteRecordRef.get() ?: return@Thread
                     val readBuf = ShortArray(INJECT_CHUNK_FRAMES * INJECT_CHANNELS) // 20ms @ 48kHz stereo = 1920 shorts
                     var recordingNow = false
+                    var consecutiveReadErrs = 0
                     while (running.get()) {
                         val want = remoteCaptureActive.get()
                         if (!want) {
+                            consecutiveReadErrs = 0
                             if (recordingNow) {
                                 synchronized(remoteRecLock) {
                                     runCatching { rec.stop() }
@@ -647,6 +671,11 @@ object AudioBridgeChildMain {
                                 }
                             }
                             if (!ok) {
+                                consecutiveReadErrs++
+                                if (consecutiveReadErrs >= 10) {
+                                    remoteCaptureReadyFlag.set(false)
+                                    break
+                                }
                                 try {
                                     Thread.sleep(150)
                                 } catch (_: InterruptedException) {
@@ -654,6 +683,7 @@ object AudioBridgeChildMain {
                                 }
                                 continue
                             }
+                            consecutiveReadErrs = 0
                             recordingNow = true
                         }
                         val readShorts = runCatching {
@@ -663,9 +693,22 @@ object AudioBridgeChildMain {
                             if (!running.get()) break
                             if (!remoteCaptureActive.get()) {
                                 recordingNow = false
+                                consecutiveReadErrs = 0
+                            } else {
+                                consecutiveReadErrs++
+                                if (consecutiveReadErrs >= 20) {
+                                    remoteCaptureReadyFlag.set(false)
+                                    break
+                                }
+                                try {
+                                    Thread.sleep(30)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
                             }
                             continue
                         }
+                        consecutiveReadErrs = 0
                         val pcm16k = downsampler.stereo48kToMono16kLe(readBuf, readShorts)
                         if (pcm16k.isNotEmpty() && remoteCaptureActive.get()) {
                             runCatching {
@@ -772,19 +815,36 @@ object AudioBridgeChildMain {
         }
     }
 
-    private fun findActiveTargetRecording(
+    private data class ActiveTargetRecordingInfo(
+        val firstUid: Int,
+        val distinctUidCount: Int,
+        val firstDevice: AudioDeviceInfo?,
+    )
+
+    private fun findActiveTargetRecordings(
         configs: List<AudioRecordingConfiguration>,
         targetUidSet: Set<Int>,
-    ): Pair<Int, AudioDeviceInfo?>? {
+    ): ActiveTargetRecordingInfo {
+        var firstUid = 0
+        var firstDev: AudioDeviceInfo? = null
+        val matchedUids = HashSet<Int>()
         for (cfg in configs) {
             val uid = runCatching {
                 AudioRecordingConfiguration::class.java.getMethod("getClientUid").invoke(cfg) as? Int
             }.getOrNull() ?: continue
             if (uid in targetUidSet) {
-                return uid to cfg.audioDevice
+                if (firstUid == 0) {
+                    firstUid = uid
+                    firstDev = cfg.audioDevice
+                }
+                matchedUids.add(uid)
             }
         }
-        return null
+        return ActiveTargetRecordingInfo(
+            firstUid = firstUid,
+            distinctUidCount = matchedUids.size,
+            firstDevice = firstDev,
+        )
     }
 
     /**

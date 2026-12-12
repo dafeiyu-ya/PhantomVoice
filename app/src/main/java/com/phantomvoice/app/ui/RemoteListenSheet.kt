@@ -373,7 +373,12 @@ internal fun RemoteListenSheetOverlay(
                         Text(
                             text = when {
                                 !speakOn -> "先佩戴耳机并开启上方「语音播报对方译文」后可用"
-                                muteOriginalOn -> "已拦截通话音轨对方原声（不消游戏音），约 1~2 秒后仅听译文"
+                                muteOriginalOn && runtime.runState == EngineRunState.RUNNING && runtime.telemetry.remoteOriginalMuted ->
+                                    "已生效 · 拦截通话音轨对方原声（不消游戏音），仅听译文"
+                                muteOriginalOn && !HeadsetAudioGuard.isDownlinkVoiceTranslationConfigured(settings) ->
+                                    "未生效 · 请先配置完整翻译与语音密钥后再拦截原声"
+                                muteOriginalOn ->
+                                    "已开启 · 实时翻译与听对方启动后仅拦截通话原声（不消游戏音）"
                                 else -> "仅拦截通话音轨防叠音（不消游戏音效），关闭或切场景自动恢复"
                             },
                             color = InkFaint,

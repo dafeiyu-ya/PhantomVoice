@@ -71,12 +71,17 @@ internal class AdaptiveStreamPrebuffer(
  * - 替代固定 192 槽队列，避免云端高速推送小帧时触发过早丢包跳字；
  * - 支持起播前短时抖动预缓冲（[awaitPrebuffer]），在极低延迟下吸收网络分片抖动。
  */
+internal data class TaggedAudioChunk(
+    val data: ByteArray,
+    val generation: Long,
+)
+
 internal class ByteBoundedAudioQueue(
     private val maxBytes: Int,
 ) {
     private val lock = ReentrantLock()
     private val notEmpty = lock.newCondition()
-    private val deque = ArrayDeque<ByteArray>()
+    private val deque = ArrayDeque<TaggedAudioChunk>()
     private var totalBytes = 0
     private var clearGeneration = 0L
     private var closed = false
@@ -85,6 +90,8 @@ internal class ByteBoundedAudioQueue(
 
     fun isNotEmpty(): Boolean = lock.withLock { deque.isNotEmpty() }
 
+    fun currentGeneration(): Long = lock.withLock { clearGeneration }
+
     fun offer(chunk: ByteArray) {
         if (chunk.isEmpty()) return
         val copy = chunk.copyOf()
@@ -92,9 +99,9 @@ internal class ByteBoundedAudioQueue(
             if (closed) return
             while (deque.isNotEmpty() && totalBytes + copy.size > maxBytes) {
                 val dropped = deque.removeFirst()
-                totalBytes = (totalBytes - dropped.size).coerceAtLeast(0)
+                totalBytes = (totalBytes - dropped.data.size).coerceAtLeast(0)
             }
-            deque.addLast(copy)
+            deque.addLast(TaggedAudioChunk(copy, clearGeneration))
             totalBytes += copy.size
             notEmpty.signalAll()
         }
@@ -102,38 +109,39 @@ internal class ByteBoundedAudioQueue(
 
     /**
      * 起播前短暂等待队列攒够 [targetBytes]（最多等 [maxWaitMs]），
-     * 既为网络抖动留出缓冲余量，又保证极短单字词绝不卡等。
+     * 若等待期间发生 clear/flush（代次变更）立即唤醒并返回 false，阻止旧块继续写出（修复 C03/E4）。
      */
-    fun awaitPrebuffer(targetBytes: Int, maxWaitMs: Long) {
-        if (targetBytes <= 0 || maxWaitMs <= 0L) return
+    fun awaitPrebuffer(expectedGeneration: Long, targetBytes: Int, maxWaitMs: Long): Boolean {
+        if (targetBytes <= 0 || maxWaitMs <= 0L) {
+            return lock.withLock { !closed && clearGeneration == expectedGeneration }
+        }
         var remainingNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
         lock.withLock {
-            val gen = clearGeneration
-            while (!closed && clearGeneration == gen && totalBytes < targetBytes && remainingNanos > 0L) {
+            while (!closed && clearGeneration == expectedGeneration && totalBytes < targetBytes && remainingNanos > 0L) {
                 remainingNanos = notEmpty.awaitNanos(remainingNanos)
             }
+            return !closed && clearGeneration == expectedGeneration
         }
     }
 
-    fun poll(timeoutMs: Long): ByteArray? {
+    fun poll(timeoutMs: Long): TaggedAudioChunk? {
         var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
         lock.withLock {
             while (deque.isEmpty() && !closed && remainingNanos > 0L) {
                 remainingNanos = notEmpty.awaitNanos(remainingNanos)
             }
             val head = deque.pollFirst() ?: return null
-            totalBytes = (totalBytes - head.size).coerceAtLeast(0)
+            totalBytes = (totalBytes - head.data.size).coerceAtLeast(0)
             return head
         }
     }
 
-    fun clear() {
-        lock.withLock {
-            clearGeneration++
-            deque.clear()
-            totalBytes = 0
-            notEmpty.signalAll()
-        }
+    fun clear(): Long = lock.withLock {
+        clearGeneration++
+        deque.clear()
+        totalBytes = 0
+        notEmpty.signalAll()
+        clearGeneration
     }
 
     fun reopen() {
@@ -171,7 +179,6 @@ class LocalMonitorPlayer(
     private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
     private val running = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
-    private val flushGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private val unsafeRouteHits = java.util.concurrent.atomic.AtomicInteger(0)
     private val upsampler = PcmUpsamplerTo48kStereo()
     @Volatile
@@ -192,7 +199,6 @@ class LocalMonitorPlayer(
     }
 
     fun flush() {
-        flushGeneration.incrementAndGet()
         queue.clear()
         runCatching {
             activeTrack?.pause()
@@ -225,10 +231,10 @@ class LocalMonitorPlayer(
             val prebuffer24kBytes = PCM_24K_BYTES_PER_SEC * prebufferMs.coerceAtLeast(0) / 1000
             var playing = false
             var idleSilenceElapsedMs = 0L
-            var seenFlushGen = flushGeneration.get()
+            var seenFlushGen = queue.currentGeneration()
             try {
                 while (running.get()) {
-                    val flushNow = flushGeneration.get()
+                    val flushNow = queue.currentGeneration()
                     if (flushNow != seenFlushGen) {
                         seenFlushGen = flushNow
                         playing = false
@@ -237,24 +243,24 @@ class LocalMonitorPlayer(
                         isPlaying.set(false)
                     }
                     // 播放中按 40ms 步进轮询并补静音保活，满 idlePauseTimeoutMs 再优雅 stop()（零欠载、零二次拉起咔嗒）
-                    val chunk = queue.poll(if (playing) IDLE_KEEPALIVE_STEP_MS else 250L)
-                    val flushAfterPoll = flushGeneration.get()
-                    if (flushAfterPoll != seenFlushGen) {
-                        seenFlushGen = flushAfterPoll
-                        playing = false
-                        idleSilenceElapsedMs = 0L
-                        upsampler.reset()
-                        isPlaying.set(false)
-                        continue
-                    }
-                    if (chunk == null) {
+                    val item = queue.poll(if (playing) IDLE_KEEPALIVE_STEP_MS else 250L)
+                    val curGen = queue.currentGeneration()
+                    if (item == null) {
+                        if (curGen != seenFlushGen) {
+                            seenFlushGen = curGen
+                            playing = false
+                            idleSilenceElapsedMs = 0L
+                            upsampler.reset()
+                            isPlaying.set(false)
+                            continue
+                        }
                         if (playing) {
                             val t = activeTrack
                             if (!shouldEmitIdleKeepalive(
                                     playing = playing,
                                     isPlayingFlag = isPlaying.get(),
-                                    flushGen = flushGeneration.get(),
-                                    seenFlushGen = seenFlushGen,
+                                    flushGen = curGen.toInt(),
+                                    seenFlushGen = seenFlushGen.toInt(),
                                     playState = t?.playState ?: AudioTrack.PLAYSTATE_STOPPED,
                                 )
                             ) {
@@ -289,6 +295,25 @@ class LocalMonitorPlayer(
                         }
                         continue
                     }
+                    // 块级代次校验（修复 C03/E4/E5）：
+                    // 1) item.generation != curGen 说明这是 flush 之前入队的旧块，立即丢弃；
+                    // 2) item.generation == curGen 但 != seenFlushGen 说明这是 flush 之后的新首块，重置旧态并正常播放，绝不吞掉新首块！
+                    if (item.generation != curGen) {
+                        seenFlushGen = curGen
+                        playing = false
+                        idleSilenceElapsedMs = 0L
+                        upsampler.reset()
+                        isPlaying.set(false)
+                        continue
+                    }
+                    if (item.generation != seenFlushGen) {
+                        seenFlushGen = item.generation
+                        playing = false
+                        idleSilenceElapsedMs = 0L
+                        upsampler.reset()
+                        isPlaying.set(false)
+                    }
+                    val chunk = item.data
                     idleSilenceElapsedMs = 0L
                     val track = ensureTrack() ?: continue
                     if (requireHeadsetRoute()) {
@@ -310,7 +335,7 @@ class LocalMonitorPlayer(
                             }
                             if (stillUnsafe) {
                                 flush()
-                                seenFlushGen = flushGeneration.get()
+                                seenFlushGen = queue.currentGeneration()
                                 playing = false
                                 idleSilenceElapsedMs = 0L
                                 upsampler.reset()
@@ -323,14 +348,27 @@ class LocalMonitorPlayer(
                             unsafeRouteHits.set(0)
                         }
                     }
+                    if (item.generation != queue.currentGeneration()) {
+                        seenFlushGen = queue.currentGeneration()
+                        playing = false
+                        upsampler.reset()
+                        continue
+                    }
                     val stereo48k = upsampler.mono24kLeToStereo48k(chunk)
                     if (!playing || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        // 从空闲起播前预攒抖动缓冲，显著压低流式网络欠载卡顿
-                        queue.awaitPrebuffer(
+                        // 从空闲起播前预攒抖动缓冲；若等待期间发生 flush，awaitPrebuffer 返回 false，立刻放弃旧块（修复 E4）
+                        val stillValid = queue.awaitPrebuffer(
+                            expectedGeneration = item.generation,
                             targetBytes = (prebuffer24kBytes - chunk.size).coerceAtLeast(0),
                             maxWaitMs = prebufferMaxWaitMs,
                         )
                         if (!running.get()) break
+                        if (!stillValid || item.generation != queue.currentGeneration()) {
+                            seenFlushGen = queue.currentGeneration()
+                            playing = false
+                            upsampler.reset()
+                            continue
+                        }
                         // 先向缓冲区预灌前导静音与首帧再 play()，消除起播欠载
                         var leadWritten = 0
                         runCatching {
@@ -338,26 +376,32 @@ class LocalMonitorPlayer(
                                 .coerceAtLeast(0)
                         }
                         var firstWritten = 0
-                        if (leadWritten == leadSilence.size && stereo48k.isNotEmpty()) {
+                        if (leadWritten == leadSilence.size && stereo48k.isNotEmpty() && item.generation == queue.currentGeneration()) {
                             runCatching {
                                 firstWritten = track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_NON_BLOCKING)
                                     .coerceAtLeast(0)
                             }
                         }
+                        if (item.generation != queue.currentGeneration()) {
+                            seenFlushGen = queue.currentGeneration()
+                            playing = false
+                            upsampler.reset()
+                            continue
+                        }
                         runCatching { track.play() }
                         playing = true
                         isPlaying.set(true)
-                        if (leadWritten < leadSilence.size) {
+                        if (leadWritten < leadSilence.size && item.generation == queue.currentGeneration()) {
                             runCatching {
                                 track.write(leadSilence, leadWritten, leadSilence.size - leadWritten, AudioTrack.WRITE_BLOCKING)
                             }
                         }
-                        if (firstWritten < stereo48k.size) {
+                        if (firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
                             runCatching {
                                 track.write(stereo48k, firstWritten, stereo48k.size - firstWritten, AudioTrack.WRITE_BLOCKING)
                             }
                         }
-                    } else if (stereo48k.isNotEmpty()) {
+                    } else if (stereo48k.isNotEmpty() && item.generation == queue.currentGeneration()) {
                         runCatching { track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_BLOCKING) }
                     }
                 }
@@ -418,9 +462,16 @@ class LocalMonitorPlayer(
                 val dev = routing?.routedDevice
                 if (HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(dev)) {
                     unsafeRouteHits.set(0)
-                } else if (unsafeRouteHits.incrementAndGet() >= 2) {
-                    flush()
-                    runCatching { onUnsafeRouteDetected() }
+                } else {
+                    // Android 切到扬声器/听筒时 OnRoutingChangedListener 通常只触发一次：明确为内置外放则立刻熔断（修复 C02/E6）
+                    val immediateUnsafe = dev != null && (
+                        dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                            dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                        )
+                    if (immediateUnsafe || unsafeRouteHits.incrementAndGet() >= 2) {
+                        flush()
+                        runCatching { onUnsafeRouteDetected() }
+                    }
                 }
             }
             runCatching { created.addOnRoutingChangedListener(listener, null) }

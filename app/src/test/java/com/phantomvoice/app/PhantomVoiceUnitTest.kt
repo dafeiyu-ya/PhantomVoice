@@ -57,6 +57,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -134,12 +135,17 @@ class PhantomVoiceUnitTest {
             remoteListenEnabled = true,
             remoteSpeakTranslation = true,
             remoteMuteOriginalVoice = true,
+            doubaoAsr = DoubaoEndpointConfig(apiKey = "k-speech"),
+            arkTranslation = ArkTranslationConfig(apiKey = "k-ark"),
         )
         assertTrue(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base, headsetConnected = true))
         assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base, headsetConnected = false))
         assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(sceneMode = SceneMode.REALTIME_CHAT), headsetConnected = true))
         assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(remoteSpeakTranslation = false), headsetConnected = true))
         assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(remoteListenEnabled = false), headsetConnected = true))
+        // C01：下行译文/语音密钥缺失时禁止进入纯回环屏蔽对方原声
+        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(arkTranslation = ArkTranslationConfig()), headsetConnected = true))
+        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(doubaoAsr = DoubaoEndpointConfig()), headsetConnected = true))
         val sanitized = HeadsetAudioGuard.sanitizeSettings(base, headsetConnected = false)
         assertFalse(sanitized.remoteSpeakTranslation)
         assertFalse(sanitized.remoteMuteOriginalVoice)
@@ -426,7 +432,7 @@ class PhantomVoiceUnitTest {
         var count = 0
         while (true) {
             val head = queue.poll(5) ?: break
-            assertEquals((count and 0xFF).toByte(), head[0])
+            assertEquals((count and 0xFF).toByte(), head.data[0])
             count++
         }
         assertEquals(300, count)
@@ -437,8 +443,8 @@ class PhantomVoiceUnitTest {
         smallQ.offer(byteArrayOf(5, 6, 7, 8))
         smallQ.offer(byteArrayOf(9, 10, 11, 12))
         assertEquals(8, smallQ.bufferedBytes())
-        assertArrayEquals(byteArrayOf(5, 6, 7, 8), smallQ.poll(5))
-        assertArrayEquals(byteArrayOf(9, 10, 11, 12), smallQ.poll(5))
+        assertArrayEquals(byteArrayOf(5, 6, 7, 8), smallQ.poll(5)?.data)
+        assertArrayEquals(byteArrayOf(9, 10, 11, 12), smallQ.poll(5)?.data)
 
         // Seed TTS 3.0 统一复用单 X-Api-Key
         val unifiedSettings = PhantomSettings(
@@ -603,11 +609,13 @@ class PhantomVoiceUnitTest {
     }
 
     @Test
-    fun byteBoundedAudioQueuePrebufferWaitsAfterFirstPollAndWakesOnTargetOrClear() {
+    fun byteBoundedAudioQueuePrebufferWaitsAfterFirstPollAndTagsGenerationsOnClear() {
         val q = ByteBoundedAudioQueue(maxBytes = 100_000)
         // 模拟首包被 poll 取走后队列为空的场景，awaitPrebuffer 必须等待后续包而非立即跳过
         q.offer(ByteArray(1000))
-        assertEquals(1000, q.poll(10)?.size)
+        val first = q.poll(10)
+        assertEquals(1000, first?.data?.size)
+        val gen0 = first!!.generation
         assertEquals(0, q.bufferedBytes())
 
         val feeder = Thread {
@@ -615,24 +623,35 @@ class PhantomVoiceUnitTest {
             q.offer(ByteArray(4000))
         }.apply { start() }
         val t0 = System.currentTimeMillis()
-        q.awaitPrebuffer(targetBytes = 3800, maxWaitMs = 500)
+        val ok = q.awaitPrebuffer(expectedGeneration = gen0, targetBytes = 3800, maxWaitMs = 500)
         val elapsed = System.currentTimeMillis() - t0
         feeder.join(500)
+        assertTrue("未发生 flush 时预缓冲应返回 true", ok)
         assertTrue("应等待后续分片到达而非 0ms 跳过 (elapsed=$elapsed)", elapsed >= 20)
         assertTrue("达到目标字节后应立刻唤醒而非死等超时 (elapsed=$elapsed)", elapsed < 350)
         assertEquals(4000, q.bufferedBytes())
 
-        // flush/clear 必须立刻唤醒正在等待预缓冲的线程
-        q.clear()
+        // C03/E4：awaitPrebuffer 期间发生 clear()，必须立即唤醒并返回 false，阻止旧块继续写出
+        val gen1 = q.clear()
         val clearer = Thread {
             Thread.sleep(25)
             q.clear()
         }.apply { start() }
         val t1 = System.currentTimeMillis()
-        q.awaitPrebuffer(targetBytes = 5000, maxWaitMs = 1000)
+        val stillValidAfterClear = q.awaitPrebuffer(expectedGeneration = gen1, targetBytes = 5000, maxWaitMs = 1000)
         val clearElapsed = System.currentTimeMillis() - t1
         clearer.join(500)
+        assertFalse("等待预缓冲期间发生 clear() 必须返回 false 丢弃旧块", stillValidAfterClear)
         assertTrue("clear() 应立即唤醒预缓冲等待 (clearElapsed=$clearElapsed)", clearElapsed < 350)
+
+        // C03/E5：clear() 之后立即入队的新首块携带最新代次，poll 后 generation == currentGeneration()，绝不被误吞
+        val newGen = q.clear()
+        q.offer(byteArrayOf(7, 8, 9, 10))
+        val newItem = q.poll(100)
+        assertNotNull(newItem)
+        assertEquals(newGen, newItem!!.generation)
+        assertEquals(q.currentGeneration(), newItem.generation)
+        assertArrayEquals(byteArrayOf(7, 8, 9, 10), newItem.data)
     }
 
     @Test
@@ -1011,5 +1030,55 @@ class PhantomVoiceUnitTest {
         val unplugged = HeadsetAudioGuard.sanitizeSettings(withSpeakOn, headsetConnected = false)
         assertFalse(unplugged.remoteSpeakTranslation)
         assertFalse(unplugged.remoteMuteOriginalVoice)
+    }
+
+    @Test
+    fun doubaoAsrConfigPayloadIncludesOfficialLanguageTagForAll12NonZhEnLanguages() {
+        val expectedMap = mapOf(
+            "ja" to "ja-JP",
+            "ko" to "ko-KR",
+            "ru" to "ru-RU",
+            "es" to "es-MX",
+            "pt" to "pt-BR",
+            "fr" to "fr-FR",
+            "de" to "de-DE",
+            "th" to "th-TH",
+            "vi" to "vi-VN",
+            "id" to "id-ID",
+            "ar" to "ar-SA",
+            "it" to "it-IT",
+        )
+        for ((code, expectedTag) in expectedMap) {
+            val payload = DoubaoStreamingClients.buildAsrConfigPayload(sourceLang = code, endpointSilenceMs = 500)
+            assertEquals("语种 $code 必须写入官方 audio.language=$expectedTag", expectedTag, payload.getJSONObject("audio").optString("language"))
+            assertTrue("多语种 $code 必须启用 enable_nonstream", payload.getJSONObject("request").getBoolean("enable_nonstream"))
+        }
+        // zh / en / auto 保持低延迟流式默认策略，不传多余 audio.language
+        for (defaultLang in listOf("zh", "en", "auto")) {
+            val payload = DoubaoStreamingClients.buildAsrConfigPayload(sourceLang = defaultLang, endpointSilenceMs = 500)
+            assertFalse("$defaultLang 不应传入 audio.language", payload.getJSONObject("audio").has("language"))
+            assertFalse("$defaultLang 保持 async 流式", payload.getJSONObject("request").getBoolean("enable_nonstream"))
+        }
+    }
+
+    @Test
+    fun subtitleDisplayPrioritizesFreshErrorOverStalePreviousTranslation() {
+        val errWithStaleTr = com.phantomvoice.app.overlay.SubtitleOverlayController.resolveSubtitleDisplay(
+            src = "New speech",
+            tr = "旧回合的残留译文",
+            err = "对方字幕翻译失败：网络断开",
+            locked = true,
+        )
+        assertTrue("存在新错误时必须优先显示错误而非旧译文", errWithStaleTr.isError)
+        assertEquals("对方字幕翻译失败：网络断开", errWithStaleTr.primaryText)
+
+        val normalTr = com.phantomvoice.app.overlay.SubtitleOverlayController.resolveSubtitleDisplay(
+            src = "Hello",
+            tr = "你好",
+            err = "",
+            locked = true,
+        )
+        assertFalse(normalTr.isError)
+        assertEquals("你好", normalTr.primaryText)
     }
 }

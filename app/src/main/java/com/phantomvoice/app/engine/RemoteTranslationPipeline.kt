@@ -16,10 +16,14 @@ import com.phantomvoice.app.translation.VolcArkTranslationEngine
 import com.phantomvoice.app.translation.VolcLiveInterpret2Engine
 import java.util.ArrayDeque
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +48,7 @@ data class RemoteTranslationMetrics(
     val sourceSubtitle: String = "",
     val translatedSubtitle: String = "",
     val lastError: String = "",
+    val subtitleEventSeq: Long = 0L,
 )
 
 /**
@@ -58,6 +63,8 @@ class RemoteTranslationPipeline(
     private val settingsFlow: StateFlow<PhantomSettings>,
     private val headsetConnectedFlow: StateFlow<Boolean> = MutableStateFlow(true),
     private val isCommunicationMode: () -> Boolean = { false },
+    private val onUnsafeRouteDetected: () -> Unit = {},
+    private val onDownlinkUnusable: (String) -> Unit = {},
     private val textEngine: TextTranslationEngine = VolcArkTranslationEngine { settingsFlow.value.arkTranslation },
     private val liveInterpret2Engine: RealtimeSpeechTranslationEngine = VolcLiveInterpret2Engine { settingsFlow.value.effectiveLiveInterpret2Config() },
 ) {
@@ -74,18 +81,49 @@ class RemoteTranslationPipeline(
         idlePauseTimeoutMs = 850L,
         isCommunicationMode = isCommunicationMode,
         requireHeadsetRoute = { true },
+        onUnsafeRouteDetected = onUnsafeRouteDetected,
     )
     private var mainJob: Job? = null
     private var speakWorkerJob: Job? = null
     @Volatile
     private var activeSpeakTurnJob: Job? = null
     private val activeTurnJobs = Collections.synchronizedSet(HashSet<Job>())
-    private val activeListeningCount = AtomicInteger(0)
     private val configEpoch = AtomicLong(0L)
+    private val turnSeqCounter = AtomicLong(0L)
+    private val highestCommittedTurnSeq = AtomicLong(0L)
+    private val subtitleEventSeq = AtomicLong(0L)
+    private val consecutiveFailureCount = AtomicInteger(0)
+    private val turnOrderLock = Any()
+    private var lastTurnDone: CountDownLatch? = null
     private var activeTurnCh: Channel<ByteArray>? = null
     private var speakQueue: Channel<QueuedRemoteSpeak>? = null
     @Volatile
     private var lastRemoteSpeechAtMs: Long = 0L
+
+    private fun claimOrCheckRemoteTurnOrder(turnSeq: Long): Boolean {
+        while (true) {
+            val cur = highestCommittedTurnSeq.get()
+            if (turnSeq < cur) return false
+            if (turnSeq == cur) return true
+            if (highestCommittedTurnSeq.compareAndSet(cur, turnSeq)) return true
+        }
+    }
+
+    /** 连续下行翻译/合成异常计数：开启「屏蔽对方原声」时连续失败 2 次自动触发恢复原声（修复 C01）。 */
+    private fun recordDownlinkFailure(reason: String) {
+        if (!settingsFlow.value.remoteMuteOriginalVoice) {
+            consecutiveFailureCount.set(0)
+            return
+        }
+        if (consecutiveFailureCount.incrementAndGet() >= AUTO_RESTORE_FAILURE_THRESHOLD) {
+            consecutiveFailureCount.set(0)
+            runCatching { onDownlinkUnusable(reason) }
+        }
+    }
+
+    private fun recordDownlinkSuccess() {
+        consecutiveFailureCount.set(0)
+    }
 
     /** 供外放防串麦门控查询：当前下行是否正在（或刚结束 350ms 内）播放对方人声。 */
     fun isRecentlySpeaking(tailGuardMs: Long = REMOTE_ECHO_TAIL_GUARD_MS): Boolean {
@@ -146,6 +184,7 @@ class RemoteTranslationPipeline(
                         ) {
                             val fullPcm = sentenceBuf.toByteArray()
                             if (fullPcm.isNotEmpty()) {
+                                recordDownlinkSuccess()
                                 remoteVoicePlayer.write24kMono(fullPcm)
                                 Log.i(TAG, "REMOTE_SPEAK_FULL_EMIT bytes=${fullPcm.size} chars=${item.text.length}")
                             }
@@ -153,7 +192,13 @@ class RemoteTranslationPipeline(
                     } catch (te: TimeoutCancellationException) {
                         if (item.epoch == configEpoch.get()) {
                             Log.w(TAG, "REMOTE_TTS_TIMEOUT: ${te.message}")
-                            _metrics.update { it.copy(lastError = "对方译文播报超时，请稍后重试") }
+                            _metrics.update {
+                                it.copy(
+                                    lastError = "对方译文播报超时，请稍后重试",
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
+                            }
+                            recordDownlinkFailure("译文播报超时")
                         }
                     } catch (ce: CancellationException) {
                         throw ce
@@ -161,8 +206,12 @@ class RemoteTranslationPipeline(
                         if (item.epoch == configEpoch.get()) {
                             Log.w(TAG, "REMOTE_TTS_ERR: ${t.message}")
                             _metrics.update {
-                                it.copy(lastError = "对方译文播报失败：${t.message ?: "合成异常"}")
+                                it.copy(
+                                    lastError = "对方译文播报失败：${t.message ?: "合成异常"}",
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
                             }
+                            recordDownlinkFailure(t.message ?: "译文播报异常")
                         }
                     }
                 }
@@ -380,6 +429,13 @@ class RemoteTranslationPipeline(
         val audioCh = Channel<ByteArray>(capacity = 256)
         activeTurnCh = audioCh
         val turnEpoch = configEpoch.get()
+        val turnSeq = turnSeqCounter.incrementAndGet()
+        val myTurnDone = CountDownLatch(1)
+        val prevTurnDone = synchronized(turnOrderLock) {
+            val prev = lastTurnDone
+            lastTurnDone = myTurnDone
+            prev
+        }
 
         val (remoteSrc, remoteTgt) = TranslationLanguages.resolveRemotePair(
             remoteSourceCode = settings.remoteSourceLang,
@@ -388,23 +444,45 @@ class RemoteTranslationPipeline(
         )
 
         if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-            if (!settings.effectiveLiveInterpret2Config().isConfigured()) {
-                _metrics.update { it.copy(lastError = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填入火山引擎 API Key") }
+            if (!settings.effectiveLiveInterpret2Config().isConfigured() &&
+                liveInterpret2Engine is VolcLiveInterpret2Engine
+            ) {
+                myTurnDone.countDown()
+                _metrics.update {
+                    it.copy(
+                        lastError = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填入火山引擎 API Key",
+                        subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                    )
+                }
                 audioCh.close()
                 activeTurnCh = null
                 return audioCh
             }
             val mode = if (settings.remoteSpeakTranslation && headsetConnectedFlow.value) "s2s" else "s2t"
-            lateinit var jobRef: Job
-            jobRef = scope.launch(Dispatchers.IO) {
-                if (turnEpoch != configEpoch.get()) return@launch
-                activeListeningCount.incrementAndGet()
+            var jobRef: Job? = null
+            val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                if (turnEpoch != configEpoch.get()) {
+                    myTurnDone.countDown()
+                    return@launch
+                }
+                var orderAwaited = false
+                var latestSrcForTurn = ""
+                fun ensureRemoteOrderReady(): Boolean {
+                    if (!orderAwaited) {
+                        orderAwaited = true
+                        if (prevTurnDone != null && prevTurnDone.count > 0L) {
+                            runCatching { prevTurnDone.await(REMOTE_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
+                        }
+                    }
+                    return turnEpoch == configEpoch.get() && claimOrCheckRemoteTurnOrder(turnSeq)
+                }
                 _metrics.update { it.copy(listeningActive = true, lastError = "") }
                 val astPrebuffer = AdaptiveStreamPrebuffer(
                     targetBytes = REMOTE_STREAM_PREBUFFER_BYTES,
                     maxTotalBytes = MAX_REMOTE_SPEAK_BYTES,
                     onEmit = { pcm ->
                         if (turnEpoch == configEpoch.get() &&
+                            turnSeq >= highestCommittedTurnSeq.get() &&
                             settingsFlow.value.remoteSpeakTranslation &&
                             headsetConnectedFlow.value &&
                             pcm.isNotEmpty()
@@ -421,26 +499,42 @@ class RemoteTranslationPipeline(
                         mode = mode,
                         streamAudioChunks = true,
                         onSourceSubtitle = { src ->
-                            if (turnEpoch == configEpoch.get() && src.isNotEmpty()) {
-                                _metrics.update { it.copy(sourceSubtitle = src) }
+                            if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
+                            latestSrcForTurn = src
+                            if (!ensureRemoteOrderReady()) return@runSession
+                            _metrics.update {
+                                it.copy(
+                                    sourceSubtitle = src,
+                                    translatedSubtitle = if (it.sourceSubtitle != src && it.translatedSubtitle.isNotEmpty() && turnSeq > highestCommittedTurnSeq.get()) "" else it.translatedSubtitle,
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
                             }
                         },
                         onTranslatedSubtitle = { tr ->
-                            if (turnEpoch == configEpoch.get() && tr.isNotEmpty()) {
-                                _metrics.update { it.copy(translatedSubtitle = tr, lastError = "") }
+                            if (turnEpoch != configEpoch.get() || tr.isEmpty()) return@runSession
+                            if (!ensureRemoteOrderReady()) return@runSession
+                            recordDownlinkSuccess()
+                            _metrics.update {
+                                it.copy(
+                                    sourceSubtitle = if (latestSrcForTurn.isNotEmpty()) latestSrcForTurn else it.sourceSubtitle,
+                                    translatedSubtitle = tr,
+                                    lastError = "",
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
                             }
                         },
                         onTranslatedAudio24k = { pcm24k ->
-                            if (turnEpoch == configEpoch.get() &&
-                                settingsFlow.value.remoteSpeakTranslation &&
-                                headsetConnectedFlow.value &&
-                                pcm24k.isNotEmpty()
+                            if (turnEpoch != configEpoch.get() || pcm24k.isEmpty()) return@runSession
+                            if (!ensureRemoteOrderReady()) return@runSession
+                            recordDownlinkSuccess()
+                            if (settingsFlow.value.remoteSpeakTranslation &&
+                                headsetConnectedFlow.value
                             ) {
                                 astPrebuffer.push(pcm24k)
                             }
                         },
                         onTranslatedAudioSentenceEnd = {
-                            if (turnEpoch == configEpoch.get()) {
+                            if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                                 astPrebuffer.finish()
                             } else {
                                 astPrebuffer.reset()
@@ -449,75 +543,117 @@ class RemoteTranslationPipeline(
                     )
                 } catch (te: TimeoutCancellationException) {
                     astPrebuffer.reset()
-                    if (turnEpoch == configEpoch.get()) {
+                    if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         Log.w(TAG, "REMOTE_AST2_TIMEOUT: ${te.message}")
-                        _metrics.update { it.copy(lastError = "对方语音同传超时，请稍后重试") }
+                        _metrics.update {
+                            it.copy(
+                                lastError = "对方语音同传超时，请稍后重试",
+                                subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                            )
+                        }
+                        recordDownlinkFailure("同传连接超时")
                     }
                 } catch (ce: CancellationException) {
                     astPrebuffer.reset()
                     throw ce
                 } catch (t: Throwable) {
                     astPrebuffer.reset()
-                    if (turnEpoch == configEpoch.get()) {
+                    if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
-                        _metrics.update { it.copy(lastError = t.message ?: "对方语音同传失败") }
+                        _metrics.update {
+                            it.copy(
+                                lastError = t.message ?: "对方语音同传失败",
+                                subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                            )
+                        }
+                        recordDownlinkFailure(t.message ?: "同传服务异常")
                     }
                 } finally {
-                    if (turnEpoch == configEpoch.get()) {
+                    myTurnDone.countDown()
+                    if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         astPrebuffer.finish()
                     } else {
                         astPrebuffer.reset()
                     }
-                    activeTurnJobs.remove(jobRef)
+                    jobRef?.let { activeTurnJobs.remove(it) }
                     if (activeTurnCh === audioCh) {
                         activeTurnCh = null
                     }
-                    val remaining = activeListeningCount.decrementAndGet().coerceAtLeast(0)
-                    if (remaining == 0) {
-                        _metrics.update { it.copy(listeningActive = false) }
+                    // 仅当前代次且该代次已无任何活跃任务时才置 listeningActive = false，避免旧会话晚退误清新品忙碌态（修复 B04）
+                    if (turnEpoch == configEpoch.get()) {
+                        val stillActive = synchronized(activeTurnJobs) { activeTurnJobs.isNotEmpty() }
+                        if (!stillActive) {
+                            _metrics.update { it.copy(listeningActive = false) }
+                        }
                     }
                 }
             }
-            activeTurnJobs.add(jobRef)
+            jobRef = job
+            activeTurnJobs.add(job)
+            job.start()
             return audioCh
         }
 
         // 默认引擎：豆包 ASR + 火山方舟翻译（极速纯字幕，默认零 TTS 开销）
         val asrConfig = settings.effectiveAsrConfig()
         if (!asrConfig.isConfigured()) {
-            _metrics.update { it.copy(lastError = "请先在「设置 → 豆包语音服务」填入 API Key") }
+            myTurnDone.countDown()
+            _metrics.update {
+                it.copy(
+                    lastError = "请先在「设置 → 豆包语音服务」填入 API Key",
+                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                )
+            }
             audioCh.close()
             activeTurnCh = null
             return audioCh
         }
-        if (!settings.arkTranslation.isConfigured()) {
-            _metrics.update { it.copy(lastError = "请先在「设置 → 翻译引擎」填入火山方舟 API Key") }
+        if (!settings.arkTranslation.isConfigured() && textEngine is VolcArkTranslationEngine) {
+            myTurnDone.countDown()
+            _metrics.update {
+                it.copy(
+                    lastError = "请先在「设置 → 翻译引擎」填入火山方舟 API Key",
+                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                )
+            }
             audioCh.close()
             activeTurnCh = null
             return audioCh
         }
 
-        lateinit var jobRef: Job
-        jobRef = scope.launch(Dispatchers.IO) {
-            if (turnEpoch != configEpoch.get()) return@launch
-            activeListeningCount.incrementAndGet()
+        var jobRef: Job? = null
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            if (turnEpoch != configEpoch.get()) {
+                myTurnDone.countDown()
+                return@launch
+            }
             _metrics.update { it.copy(listeningActive = true, lastError = "") }
-            // 并行预取 + 顺序消费队列：即使短句比前面长句先译完，也严格按发言先后顺序呈现字幕与播报，绝不倒盖乱序
-            val orderedQueue = Channel<Deferred<Result<String>>>(capacity = 16)
+            // 并行预取 + 顺序消费队列：严格按回合与句内顺序配对原/译文并呈现，绝不出现 src2 + tr1 错配（修复 B02）
+            val orderedQueue = Channel<Pair<String, Deferred<Result<String>>>>(capacity = 16)
             val orderedConsumer = launch(Dispatchers.IO) {
-                for (deferred in orderedQueue) {
+                var orderAwaited = false
+                for ((srcClause, deferred) in orderedQueue) {
                     val res = try {
                         deferred.await()
                     } catch (ce: CancellationException) {
                         throw ce
                     }
-                    if (turnEpoch != configEpoch.get()) continue
+                    if (!orderAwaited) {
+                        orderAwaited = true
+                        if (prevTurnDone != null && prevTurnDone.count > 0L) {
+                            runCatching { prevTurnDone.await(REMOTE_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
+                        }
+                    }
+                    if (turnEpoch != configEpoch.get() || !claimOrCheckRemoteTurnOrder(turnSeq)) continue
                     res.onSuccess { trText ->
-                        if (trText.isNotEmpty() && turnEpoch == configEpoch.get()) {
+                        if (trText.isNotEmpty() && turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
+                            recordDownlinkSuccess()
                             _metrics.update {
                                 it.copy(
+                                    sourceSubtitle = srcClause,
                                     translatedSubtitle = trText,
                                     lastError = "",
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
                             if (settingsFlow.value.remoteSpeakTranslation && headsetConnectedFlow.value) {
@@ -529,9 +665,16 @@ class RemoteTranslationPipeline(
                             }
                         }
                     }.onFailure { t ->
-                        if (turnEpoch == configEpoch.get()) {
+                        if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                             Log.w(TAG, "REMOTE_ARK_ERR: ${t.message}")
-                            _metrics.update { it.copy(lastError = t.message ?: "对方字幕翻译失败") }
+                            _metrics.update {
+                                it.copy(
+                                    sourceSubtitle = srcClause,
+                                    lastError = t.message ?: "对方字幕翻译失败",
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
+                            }
+                            recordDownlinkFailure(t.message ?: "翻译服务异常")
                         }
                     }
                 }
@@ -545,15 +688,27 @@ class RemoteTranslationPipeline(
                     sourceLang = remoteSrc,
                     onPreview = { text ->
                         val cleaned = text.trim()
-                        if (turnEpoch == configEpoch.get() && cleaned.isNotEmpty()) {
-                            _metrics.update { it.copy(sourceSubtitle = cleaned) }
+                        if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get() && cleaned.isNotEmpty()) {
+                            _metrics.update {
+                                it.copy(
+                                    sourceSubtitle = cleaned,
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
+                            }
                         }
                     },
                     onDefiniteClause = { clause ->
                         val cleaned = clause.trim()
                         if (cleaned.isEmpty() || turnEpoch != configEpoch.get()) return@runAsrStream
-                        _metrics.update { it.copy(sourceSubtitle = cleaned) }
-                        val job = async(Dispatchers.IO) {
+                        if (turnSeq >= highestCommittedTurnSeq.get()) {
+                            _metrics.update {
+                                it.copy(
+                                    sourceSubtitle = cleaned,
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
+                            }
+                        }
+                        val trJob = async(Dispatchers.IO) {
                             runCatching {
                                 textEngine.translate(
                                     TranslationRequest(
@@ -564,24 +719,36 @@ class RemoteTranslationPipeline(
                                 ).translatedText.trim()
                             }
                         }
-                        if (!orderedQueue.trySend(job).isSuccess) {
-                            orderedQueue.tryReceive().getOrNull()?.cancel()
-                            orderedQueue.trySend(job)
+                        if (!orderedQueue.trySend(cleaned to trJob).isSuccess) {
+                            orderedQueue.tryReceive().getOrNull()?.second?.cancel()
+                            orderedQueue.trySend(cleaned to trJob)
                         }
                     },
                 )
             } catch (te: TimeoutCancellationException) {
-                if (turnEpoch == configEpoch.get()) {
+                if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                     Log.w(TAG, "REMOTE_ASR_TIMEOUT: ${te.message}")
-                    _metrics.update { it.copy(lastError = "对方语音识别超时") }
+                    _metrics.update {
+                        it.copy(
+                            lastError = "对方语音识别超时",
+                            subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                        )
+                    }
+                    recordDownlinkFailure("识别超时")
                 }
             } catch (ce: CancellationException) {
                 orderedConsumer.cancel()
                 throw ce
             } catch (t: Throwable) {
-                if (turnEpoch == configEpoch.get()) {
+                if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                     Log.w(TAG, "REMOTE_ASR_ERR: ${t.message}")
-                    _metrics.update { it.copy(lastError = t.message ?: "对方语音识别失败") }
+                    _metrics.update {
+                        it.copy(
+                            lastError = t.message ?: "对方语音识别失败",
+                            subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                        )
+                    }
+                    recordDownlinkFailure(t.message ?: "识别服务异常")
                 }
             } finally {
                 orderedQueue.close()
@@ -590,22 +757,33 @@ class RemoteTranslationPipeline(
                 } else {
                     orderedConsumer.cancel()
                 }
-                activeTurnJobs.remove(jobRef)
+                myTurnDone.countDown()
+                jobRef?.let { activeTurnJobs.remove(it) }
                 if (activeTurnCh === audioCh) {
                     activeTurnCh = null
                 }
-                val remaining = activeListeningCount.decrementAndGet().coerceAtLeast(0)
-                if (remaining == 0) {
-                    _metrics.update { it.copy(listeningActive = false) }
+                if (turnEpoch == configEpoch.get()) {
+                    val stillActive = synchronized(activeTurnJobs) { activeTurnJobs.isNotEmpty() }
+                    if (!stillActive) {
+                        _metrics.update { it.copy(listeningActive = false) }
+                    }
                 }
             }
         }
-        activeTurnJobs.add(jobRef)
+        jobRef = job
+        activeTurnJobs.add(job)
+        job.start()
         return audioCh
     }
 
     private fun invalidateAllTurns() {
         configEpoch.incrementAndGet()
+        highestCommittedTurnSeq.set(0L)
+        consecutiveFailureCount.set(0)
+        synchronized(turnOrderLock) {
+            lastTurnDone?.countDown()
+            lastTurnDone = null
+        }
         activeTurnCh?.close()
         activeTurnCh = null
         val snapshot = synchronized(activeTurnJobs) {
@@ -616,7 +794,6 @@ class RemoteTranslationPipeline(
         snapshot.forEach { it.cancel() }
         activeSpeakTurnJob?.cancel()
         activeSpeakTurnJob = null
-        activeListeningCount.set(0)
     }
 
     private fun abortActiveTurn() {
@@ -668,5 +845,9 @@ class RemoteTranslationPipeline(
         // 420ms 起播水位（20,160B）：跨过豆包 3.0（375ms）与同传 2.0（255ms）首包后的云端块间空洞，确保开声流畅不卡顿
         private const val REMOTE_STREAM_PREBUFFER_BYTES = 24_000 * 2 * 420 / 1000
         private const val MAX_REMOTE_SPEAK_BYTES = 24_000 * 2 * 25
+        /** 同代次下行相邻回合的有界等待上限：正常抖动严格 1->2 配对，超限跳过绝不出现 src2+tr1 错配。 */
+        internal const val REMOTE_ORDER_WAIT_MS = 1_800L
+        /** 开启「屏蔽对方原声」时，连续下行异常达到此次数即自动恢复对方原声防持续失声。 */
+        private const val AUTO_RESTORE_FAILURE_THRESHOLD = 2
     }
 }

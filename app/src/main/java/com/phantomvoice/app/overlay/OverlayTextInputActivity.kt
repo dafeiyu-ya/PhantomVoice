@@ -30,6 +30,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import com.phantomvoice.app.data.SceneMode
+import com.phantomvoice.app.data.VoiceMode
+import com.phantomvoice.app.service.EngineRunState
+import com.phantomvoice.app.service.PhantomRuntimeHub
 import com.phantomvoice.app.service.VoiceChangerService
 import kotlin.math.max
 import kotlin.math.min
@@ -476,18 +480,43 @@ class OverlayTextInputActivity : ComponentActivity() {
     }
 
     private fun submitSynthesis() {
-        val text = editText.text?.toString()?.trim().orEmpty()
-        if (text.isBlank()) {
+        val rawText = editText.text?.toString()?.trim().orEmpty()
+        if (rawText.isBlank()) {
             editText.hint = "请先输入或粘贴需要变声的文字…"
             return
         }
-        // 成功提交合成后清空草稿，避免下次打开仍残留已发送过的文本
-        savedDraft = ""
+        val text = if (rawText.length > MAX_TEXT_LENGTH) rawText.take(MAX_TEXT_LENGTH) else rawText
+        // 提交时实时核对最新运行时状态（避免输入期间引擎已停止、来电退让、切离录发或处于闭麦时丢稿，修复 D04）
+        val snap = PhantomRuntimeHub.snapshot.value
+        if (snap.runState != EngineRunState.RUNNING) {
+            engineRunning = false
+            syncEngineStateUi()
+            savedDraft = text
+            titleView.text = "引擎未运行 · 草稿已保留"
+            return
+        }
+        if (snap.sceneMode != SceneMode.RECORD_SEND) {
+            savedDraft = text
+            titleView.text = "请先切回「录音发送」场景"
+            return
+        }
+        if (snap.mode == VoiceMode.MUTE) {
+            savedDraft = text
+            titleView.text = "当前已闭麦 · 请先解除闭麦再合成"
+            return
+        }
         val intent = Intent(this, VoiceChangerService::class.java).apply {
             action = VoiceChangerService.ACTION_SYNTHESIZE_TEXT
             putExtra(VoiceChangerService.EXTRA_TEXT, text)
         }
-        runCatching { startService(intent) }
+        val dispatched = runCatching { startService(intent) }.isSuccess
+        if (!dispatched) {
+            savedDraft = text
+            titleView.text = "提交失败 · 草稿已保留，请重试"
+            return
+        }
+        // 仅确认服务已受理后再清空草稿并收起浮卡
+        savedDraft = ""
         dismissSmoothly()
     }
 
@@ -521,6 +550,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         const val EXTRA_VOICE_NAME = "extra_voice_name"
         const val EXTRA_INITIAL_TEXT = "extra_initial_text"
         const val EXTRA_ENGINE_RUNNING = "extra_engine_running"
+        private const val MAX_TEXT_LENGTH = 1500
 
         private val EMOTION_TAGS = listOf("[轻笑]", "[叹气]", "[耳语]", "[开心]", "[委屈]", "[惊讶]")
 

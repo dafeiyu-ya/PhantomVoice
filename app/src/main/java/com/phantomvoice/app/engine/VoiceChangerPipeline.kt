@@ -6,6 +6,7 @@ import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.data.isLiveStreaming
+import com.phantomvoice.app.doubao.AsrEndReason
 import com.phantomvoice.app.doubao.ClauseSplitMode
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
 import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
@@ -19,10 +20,14 @@ import com.phantomvoice.app.translation.VolcLiveInterpret2Engine
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -82,6 +87,8 @@ data class PipelineMetrics(
     val stagedRequestSeq: Long = 0L,
     /** 最近一次已落定（成功、失败或取消）的请求序号，供 MCP 精准关联结果。 */
     val stagedSettledSeq: Long = 0L,
+    /** 仅当本条语音在目标应用中自然完整灌完时为 true；新请求失败/取消保留旧稿降级回 DONE 时为 false（修复 A03）。 */
+    val stagedCompletedNaturally: Boolean = false,
 )
 
 private data class QueuedClause(
@@ -96,6 +103,7 @@ private class StreamingSpeechTurn(
     val enqueuedAtMs: Long,
     val epoch: Long,
     val prebufferBytes: Int,
+    val turnSeq: Long = 0L,
     val chunks: Channel<ByteArray> = Channel(Channel.UNLIMITED),
 )
 
@@ -128,6 +136,7 @@ class VoiceChangerPipeline(
     private val onInject16k: (ByteArray) -> Unit,
     private val onClearQueue: () -> Unit,
     private val onStagedInjectComplete: () -> Unit = {},
+    private val onMonitorUnsafeRoute: () -> Unit = {},
     private val translationEngine: TextTranslationEngine = VolcArkTranslationEngine { settingsFlow.value.arkTranslation },
     private val liveInterpret2Engine: RealtimeSpeechTranslationEngine = VolcLiveInterpret2Engine { settingsFlow.value.effectiveLiveInterpret2Config() },
     private val ttsStreamOverride: (suspend (com.phantomvoice.app.data.DoubaoEndpointConfig, String, String, suspend (ByteArray) -> Unit) -> Unit)? = null,
@@ -146,6 +155,7 @@ class VoiceChangerPipeline(
     private val monitorPlayer = LocalMonitorPlayer(
         isCommunicationMode = isCommunicationMode,
         requireHeadsetRoute = { settingsFlow.value.sceneMode != SceneMode.RECORD_SEND },
+        onUnsafeRouteDetected = onMonitorUnsafeRoute,
     )
     private val ttsPool = DoubaoTtsConnectionPool()
     private var mainJob: Job? = null
@@ -153,6 +163,8 @@ class VoiceChangerPipeline(
     private var settingsObserverJob: Job? = null
     private var ttsWorkerJob: Job? = null
     private var playbackWorkerJob: Job? = null
+    @Volatile
+    private var activeTranslationJob: Deferred<*>? = null
     @Volatile
     private var activeTtsTurnJob: Job? = null
     @Volatile
@@ -162,6 +174,10 @@ class VoiceChangerPipeline(
     @Volatile
     private var ast2SentenceAnchorMs: Long = 0L
     private val configEpoch = AtomicLong(0L)
+    private val turnSeqCounter = AtomicLong(0L)
+    private val highestCommittedTurnSeq = AtomicLong(0L)
+    private val turnOrderLock = Any()
+    private var lastTurnDone: CountDownLatch? = null
     private val activeAsrJobs = Collections.synchronizedSet(HashSet<Job>())
     private var activeAsrAudioCh: Channel<ByteArray>? = null
     private var ttsQueue: Channel<QueuedClause>? = null
@@ -172,6 +188,10 @@ class VoiceChangerPipeline(
     private val stagedLock = Any()
     private val stagedClipIdSeq = AtomicLong(0L)
     private val stagedRequestSeqCounter = AtomicLong(0L)
+    @Volatile
+    private var activeStagedOwnerSeq: Long = 0L
+    @Volatile
+    private var stagedCompletedNaturally: Boolean = false
     @Volatile
     private var stagedRecordCh: Channel<ByteArray>? = null
     @Volatile
@@ -214,11 +234,15 @@ class VoiceChangerPipeline(
         splitMode: ClauseSplitMode,
         sourceLang: String = "zh",
         onPreview: (String) -> Unit,
-        onDefiniteClause: (String) -> Unit,
+        onDefiniteClause: suspend (String) -> Unit,
+        onSessionEnd: (AsrEndReason) -> Unit = {},
     ) {
         val override = asrStreamOverride
         if (override != null) {
-            override(config, audioFrames, endpointSilenceMs, splitMode, onPreview, onDefiniteClause)
+            override(config, audioFrames, endpointSilenceMs, splitMode, onPreview) { clause ->
+                kotlinx.coroutines.runBlocking { onDefiniteClause(clause) }
+            }
+            onSessionEnd(AsrEndReason.FINAL_PACKET)
         } else {
             DoubaoStreamingClients.runAsrStream(
                 config = config,
@@ -228,6 +252,7 @@ class VoiceChangerPipeline(
                 sourceLang = sourceLang,
                 onPreview = onPreview,
                 onDefiniteClause = onDefiniteClause,
+                onSessionEnd = onSessionEnd,
             )
         }
     }
@@ -235,16 +260,29 @@ class VoiceChangerPipeline(
     private fun liveConfigSignature(settings: PhantomSettings): String =
         "${settings.sceneMode}|${settings.translationEngine}|${settings.translationSourceLang}|${settings.translationTargetLang}|${settings.liveInterpret2.denoise}"
 
-    /**
-     * 递增配置代次并立即清理全部在途实时任务与残留音频，彻底隔离跨回合/跨语言串音，
-     * 同时独立于麦克风帧到达即时生效（如闭麦、切模式、切换语种）。
-     */
+    /** 同代次回合单调水位校验：阻止慢到达的早回合倒序回写或补播（修复 B02）。 */
+    private fun claimOrCheckTurnOrder(turnSeq: Long): Boolean {
+        while (true) {
+            val cur = highestCommittedTurnSeq.get()
+            if (turnSeq < cur) return false
+            if (turnSeq == cur) return true
+            if (highestCommittedTurnSeq.compareAndSet(cur, turnSeq)) return true
+        }
+    }
+
     private fun invalidateLiveEpoch(
         clearStagedTransient: Boolean,
         prewarmIfNeeded: Boolean,
     ) {
         configEpoch.incrementAndGet()
+        highestCommittedTurnSeq.set(0L)
+        synchronized(turnOrderLock) {
+            lastTurnDone?.countDown()
+            lastTurnDone = null
+        }
         abortAllAsrTurns()
+        activeTranslationJob?.cancel()
+        activeTranslationJob = null
         activeTtsTurnJob?.cancel()
         activeTtsTurnJob = null
         activePlaybackJob?.cancel()
@@ -254,6 +292,9 @@ class VoiceChangerPipeline(
         onClearQueue()
         monitorPlayer.flush()
         if (clearStagedTransient) {
+            synchronized(stagedLock) {
+                activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
+            }
             cancelStagedTransientWork()
             restoreStableStagedState()
         }
@@ -341,9 +382,10 @@ class VoiceChangerPipeline(
                     continue
                 }
 
-                // 实时翻译模式下：等待已并行预取的译文（保序消费 + 代次校验防旧语种回写）
+                // 实时翻译模式下：等待已并行预取的译文（保序消费 + 切语种时立即可取消防旧请求阻塞新句，修复 B03）
                 val speakText = if (item.translationJob != null) {
                     _metrics.update { it.copy(translatingActive = true, lastError = "") }
+                    activeTranslationJob = item.translationJob
                     val trResult = try {
                         item.translationJob.await()
                     } catch (te: TimeoutCancellationException) {
@@ -357,6 +399,10 @@ class VoiceChangerPipeline(
                             _metrics.update { it.copy(translatingActive = false) }
                         }
                         continue
+                    } finally {
+                        if (activeTranslationJob === item.translationJob) {
+                            activeTranslationJob = null
+                        }
                     }
                     val tr = trResult.getOrElse { t ->
                         Log.w(TAG, "TRANSLATE_ERR: ${t.message}")
@@ -836,40 +882,54 @@ class VoiceChangerPipeline(
     // 录音发送模式（SceneMode.RECORD_SEND）对外控制接口
     // =========================================================================
 
-    private fun settleStagedFailure(reqSeq: Long, errorMessage: String) {
-        val prev = stagedClip
-        val disarmedState = if (prev != null) StagedClipState.DONE else StagedClipState.IDLE
-        stagedLastStableState = disarmedState
-        _metrics.update {
-            it.copy(
-                asrActive = false,
-                ttsActive = false,
-                vadSpeaking = false,
-                stagedState = disarmedState,
-                stagedText = prev?.text.orEmpty(),
-                stagedDurationMs = prev?.durationMs ?: 0,
-                stagedRemainingMs = 0,
-                stagedRecordingMs = 0,
-                stagedHasClip = prev != null,
-                stagedClipId = prev?.clipId ?: 0L,
-                stagedSpeakerId = prev?.speakerId.orEmpty(),
-                stagedSettledSeq = maxOf(it.stagedSettledSeq, reqSeq),
-                lastError = errorMessage,
-            )
+    private fun disarmAndClaimStagedSeq(reqSeq: Long) {
+        cancelStagedTransientWork()
+        onClearQueue()
+        monitorPlayer.flush()
+        synchronized(stagedLock) {
+            activeStagedOwnerSeq = reqSeq
+            stagedCompletedNaturally = false
+            stagedLastStableState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
         }
     }
 
-    /** 开始录制一段待发送的变声语音条（先完整识别与合成缓存，再 0ms 灌入微信/QQ）。 */
-    fun startRecordClip() {
-        val reqSeq = stagedRequestSeqCounter.incrementAndGet()
-        if (modeFlow.value != VoiceMode.AI_CHANGE) {
+    private fun settleStagedFailure(reqSeq: Long, errorMessage: String) {
+        synchronized(stagedLock) {
+            // 事务所有权校验：若已被清空/取消或更新请求接管，迟到失败绝不覆盖当前状态（修复 A03）
+            if (reqSeq != activeStagedOwnerSeq) return
+            val prev = stagedClip
+            val disarmedState = if (prev != null) StagedClipState.DONE else StagedClipState.IDLE
+            stagedLastStableState = disarmedState
+            stagedCompletedNaturally = false
             _metrics.update {
                 it.copy(
-                    stagedRequestSeq = reqSeq,
-                    stagedSettledSeq = reqSeq,
-                    lastError = "当前处于原声/闭麦模式，请切回 AI 变声后再录制",
+                    asrActive = false,
+                    ttsActive = false,
+                    vadSpeaking = false,
+                    stagedState = disarmedState,
+                    stagedText = prev?.text.orEmpty(),
+                    stagedDurationMs = prev?.durationMs ?: 0,
+                    stagedRemainingMs = 0,
+                    stagedRecordingMs = 0,
+                    stagedHasClip = prev != null,
+                    stagedClipId = prev?.clipId ?: 0L,
+                    stagedSpeakerId = prev?.speakerId.orEmpty(),
+                    stagedRequestSeq = maxOf(it.stagedRequestSeq, reqSeq),
+                    stagedSettledSeq = maxOf(it.stagedSettledSeq, reqSeq),
+                    stagedCompletedNaturally = false,
+                    lastError = errorMessage,
                 )
             }
+        }
+    }
+
+    /** 开始录制一段待发送的变声语音条（先完整识别与合成缓存，再自动灌入目标应用）。 */
+    fun startRecordClip() {
+        val reqSeq = stagedRequestSeqCounter.incrementAndGet()
+        // 接受替换意图即先同步撤销旧稿 READY 自动待发资格，绝不因本地校验早退而误发旧稿（修复 A01）
+        disarmAndClaimStagedSeq(reqSeq)
+        if (modeFlow.value != VoiceMode.AI_CHANGE) {
+            settleStagedFailure(reqSeq, "当前处于原声/闭麦模式，请先切回 AI 变声后再录制")
             return
         }
         val settings = settingsFlow.value
@@ -878,24 +938,16 @@ class VoiceChangerPipeline(
         if ((!asrConfig.isConfigured() && asrStreamOverride == null) ||
             (!ttsConfig.isConfigured() && ttsStreamOverride == null)
         ) {
-            _metrics.update {
-                it.copy(
-                    stagedRequestSeq = reqSeq,
-                    stagedSettledSeq = reqSeq,
-                    lastError = "请先在「设置 → 豆包语音服务」填入火山引擎 API Key",
-                )
-            }
+            settleStagedFailure(reqSeq, "请先在「设置 → 豆包语音服务」填入火山引擎 API Key")
             return
         }
-        cancelStagedTransientWork()
-        onClearQueue()
-        monitorPlayer.flush()
-
-        // 发起新录制时立即解除旧语音条的 READY 自动发送态，防止失败或取消时误发旧缓存（修复 A1）
-        stagedLastStableState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
 
         val ch = Channel<ByteArray>(capacity = 512)
         synchronized(stagedLock) {
+            if (activeStagedOwnerSeq != reqSeq) {
+                ch.close()
+                return
+            }
             stagedRecordCh = ch
             stagedRecordStartedAtMs = System.currentTimeMillis()
             stagedRecordHasSpeech = false
@@ -906,6 +958,7 @@ class VoiceChangerPipeline(
                 stagedState = StagedClipState.RECORDING,
                 stagedRecordingMs = 0,
                 stagedRequestSeq = reqSeq,
+                stagedCompletedNaturally = false,
                 asrActive = true,
                 liveSubtitle = "",
                 lastError = "",
@@ -915,7 +968,7 @@ class VoiceChangerPipeline(
 
         stagedJob = scope.launch(Dispatchers.IO) {
             val clauses = ArrayList<String>()
-            var latestPreview = ""
+            var asrEndReason = AsrEndReason.STREAM_CLOSED_WITHOUT_FINAL
             try {
                 invokeAsrStream(
                     config = asrConfig,
@@ -924,8 +977,7 @@ class VoiceChangerPipeline(
                     splitMode = ClauseSplitMode.NONE,
                     onPreview = { text ->
                         val cleaned = text.trim()
-                        if (cleaned.isNotEmpty()) {
-                            latestPreview = cleaned
+                        if (cleaned.isNotEmpty() && activeStagedOwnerSeq == reqSeq) {
                             _metrics.update {
                                 it.copy(
                                     liveSubtitle = cleaned,
@@ -936,7 +988,7 @@ class VoiceChangerPipeline(
                     },
                     onDefiniteClause = { clause ->
                         val cleaned = clause.trim()
-                        if (cleaned.isNotEmpty()) {
+                        if (cleaned.isNotEmpty() && activeStagedOwnerSeq == reqSeq) {
                             clauses.add(cleaned)
                             val joined = clauses.joinToString("")
                             _metrics.update {
@@ -946,6 +998,9 @@ class VoiceChangerPipeline(
                                 )
                             }
                         }
+                    },
+                    onSessionEnd = { reason ->
+                        asrEndReason = reason
                     },
                 )
             } catch (te: TimeoutCancellationException) {
@@ -963,11 +1018,26 @@ class VoiceChangerPipeline(
                     if (stagedRecordCh === ch) {
                         stagedRecordCh = null
                     }
+                    if (activeStagedOwnerSeq == reqSeq) {
+                        _metrics.update { it.copy(asrActive = false, vadSpeaking = false) }
+                    }
                 }
-                _metrics.update { it.copy(asrActive = false, vadSpeaking = false) }
             }
 
-            val finalText = clauses.joinToString("").trim().ifEmpty { latestPreview.trim() }
+            // A02 硬护栏：录音发送必须收到服务端完整终包（FINAL_PACKET）才允许自动合成待发，
+            // 超时或异常断连时绝不将未定稿的临时草稿静默转正灌入目标应用！
+            if (asrEndReason != AsrEndReason.FINAL_PACKET) {
+                val msg = if (asrEndReason == AsrEndReason.POST_FINAL_TIMEOUT) {
+                    "识别收尾超时未收到最终确认，已中止自动待发，请重试或改用文字合成"
+                } else {
+                    "识别连接提前中断未收到最终确认，已中止自动待发，请重试"
+                }
+                Log.w(TAG, "STAGED_ASR_INCOMPLETE reqSeq=$reqSeq reason=$asrEndReason")
+                settleStagedFailure(reqSeq, msg)
+                return@launch
+            }
+
+            val finalText = clauses.joinToString("").trim()
             if (finalText.isEmpty()) {
                 Log.i(TAG, "STAGED_RECORD_EMPTY")
                 settleStagedFailure(reqSeq, "未识别到人声，请重试")
@@ -987,6 +1057,9 @@ class VoiceChangerPipeline(
 
     /** 取消当前预录/合成/灌入动作，恢复到最近一次安全稳定态（绝不把 DONE 复活成 READY）。 */
     fun cancelRecordOrInject() {
+        synchronized(stagedLock) {
+            activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
+        }
         cancelStagedTransientWork()
         onClearQueue()
         monitorPlayer.flush()
@@ -996,38 +1069,31 @@ class VoiceChangerPipeline(
     /** 文字直转语音条（或对识别文本改字后重新合成），可直接用于微信语音条灌入，也供 MCP `speak_text` 复用。 */
     fun synthesizeTextClip(text: String) {
         val reqSeq = stagedRequestSeqCounter.incrementAndGet()
+        // 接受替换意图即先同步解除旧语音条 READY 自动发送态，杜绝校验早退或启动窗口内误发旧稿（修复 A01）
+        disarmAndClaimStagedSeq(reqSeq)
         val cleaned = text.trim()
         if (cleaned.isEmpty()) {
-            _metrics.update {
-                it.copy(
-                    stagedRequestSeq = reqSeq,
-                    stagedSettledSeq = reqSeq,
-                    lastError = "请输入要合成的文字",
-                )
-            }
+            settleStagedFailure(reqSeq, "请输入要合成的文字")
             return
         }
         val ttsConfig = settingsFlow.value.effectiveTtsConfig()
         if (!ttsConfig.isConfigured() && ttsStreamOverride == null) {
-            _metrics.update {
-                it.copy(
-                    stagedRequestSeq = reqSeq,
-                    stagedSettledSeq = reqSeq,
-                    lastError = "请先在「设置 → 豆包语音服务」填入火山引擎 API Key",
-                )
-            }
+            settleStagedFailure(reqSeq, "请先在「设置 → 豆包语音服务」填入火山引擎 API Key")
             return
         }
-        cancelStagedTransientWork()
-        onClearQueue()
-        monitorPlayer.flush()
-        // 发起新文字合成时立即解除旧语音条的 READY 自动发送态，杜绝失败后误发旧音频（修复 A1）
-        stagedLastStableState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
-        _metrics.update {
-            it.copy(
-                stagedRequestSeq = reqSeq,
-                lastError = "",
-            )
+        synchronized(stagedLock) {
+            if (activeStagedOwnerSeq != reqSeq) return
+            _metrics.update {
+                it.copy(
+                    stagedState = StagedClipState.SYNTHESIZING,
+                    stagedText = cleaned,
+                    stagedRemainingMs = 0,
+                    stagedRequestSeq = reqSeq,
+                    stagedCompletedNaturally = false,
+                    ttsActive = true,
+                    lastError = "",
+                )
+            }
         }
         stagedJob = scope.launch(Dispatchers.IO) {
             synthesizeAndStageLocked(cleaned, reqSeq)
@@ -1055,46 +1121,73 @@ class VoiceChangerPipeline(
         }
     }
 
-    /** 将已灌完（DONE）的缓存片段重新置为 READY，支持一键再发一条同样的话。 */
-    fun rearmStagedClip() {
-        val clip = stagedClip ?: return
-        val dur = clip.durationMs.coerceAtLeast(1)
-        stagedLastStableState = StagedClipState.READY
-        _metrics.update {
-            it.copy(
-                stagedState = StagedClipState.READY,
-                stagedText = clip.text,
-                stagedDurationMs = dur,
-                stagedRemainingMs = dur,
-                stagedHasClip = clip.pcm24k.isNotEmpty(),
-                stagedClipId = clip.clipId,
-                stagedSpeakerId = clip.speakerId,
-                lastError = "",
-            )
+    /** 将已保留/灌完（DONE）的缓存片段重新置为 READY；若无片段或正处于录制/合成/灌入则拒绝并返回 false（修复 A03/E01）。 */
+    fun rearmStagedClip(): Boolean {
+        synchronized(stagedLock) {
+            val clip = stagedClip ?: return false
+            val curState = _metrics.value.stagedState
+            if (curState == StagedClipState.RECORDING ||
+                curState == StagedClipState.SYNTHESIZING ||
+                curState == StagedClipState.INJECTING
+            ) {
+                return false
+            }
+            val dur = clip.durationMs.coerceAtLeast(1)
+            val rearmSeq = stagedRequestSeqCounter.incrementAndGet()
+            activeStagedOwnerSeq = rearmSeq
+            stagedLastStableState = StagedClipState.READY
+            stagedCompletedNaturally = false
+            _metrics.update {
+                it.copy(
+                    stagedState = StagedClipState.READY,
+                    stagedText = clip.text,
+                    stagedDurationMs = dur,
+                    stagedRemainingMs = dur,
+                    stagedHasClip = clip.pcm24k.isNotEmpty(),
+                    stagedClipId = clip.clipId,
+                    stagedSpeakerId = clip.speakerId,
+                    stagedRequestSeq = maxOf(it.stagedRequestSeq, rearmSeq),
+                    stagedSettledSeq = maxOf(it.stagedSettledSeq, rearmSeq),
+                    stagedCompletedNaturally = false,
+                    lastError = "",
+                )
+            }
+            return true
         }
     }
 
-    /** 清空当前缓存的变声语音条。 */
+    /** 清空当前缓存的变声语音条，并立即递增事务所有权代次阻止任何迟到旧任务回写（修复 A03）。 */
     fun clearStagedClip() {
+        val clearSeq = synchronized(stagedLock) {
+            stagedRequestSeqCounter.incrementAndGet().also { activeStagedOwnerSeq = it }
+        }
         cancelStagedTransientWork()
         onClearQueue()
         monitorPlayer.flush()
-        stagedClip = null
-        stagedLastStableState = StagedClipState.IDLE
-        val settled = stagedRequestSeqCounter.get()
-        _metrics.update {
-            it.copy(
-                stagedState = StagedClipState.IDLE,
-                stagedText = "",
-                stagedDurationMs = 0,
-                stagedRemainingMs = 0,
-                stagedRecordingMs = 0,
-                stagedHasClip = false,
-                stagedClipId = 0L,
-                stagedSpeakerId = "",
-                stagedSettledSeq = maxOf(it.stagedSettledSeq, settled),
-                lastError = "",
-            )
+        synchronized(stagedLock) {
+            if (activeStagedOwnerSeq != clearSeq) return
+            stagedClip = null
+            stagedLastStableState = StagedClipState.IDLE
+            stagedCompletedNaturally = false
+            _metrics.update {
+                it.copy(
+                    asrActive = false,
+                    ttsActive = false,
+                    vadSpeaking = false,
+                    stagedState = StagedClipState.IDLE,
+                    stagedText = "",
+                    stagedDurationMs = 0,
+                    stagedRemainingMs = 0,
+                    stagedRecordingMs = 0,
+                    stagedHasClip = false,
+                    stagedClipId = 0L,
+                    stagedSpeakerId = "",
+                    stagedRequestSeq = maxOf(it.stagedRequestSeq, clearSeq),
+                    stagedSettledSeq = maxOf(it.stagedSettledSeq, clearSeq),
+                    stagedCompletedNaturally = false,
+                    lastError = "",
+                )
+            }
         }
     }
 
@@ -1168,13 +1261,18 @@ class VoiceChangerPipeline(
                 // 等待子进程环形缓冲内残余 ~160ms 音频完全播完进目标 App
                 delay(STAGED_TAIL_DRAIN_MS)
                 Log.i(TAG, "STAGED_INJECT_DONE clipId=${clip.clipId} totalMs=$totalMs")
-                stagedLastStableState = StagedClipState.DONE
-                _metrics.update {
-                    it.copy(
-                        stagedState = StagedClipState.DONE,
-                        stagedRemainingMs = 0,
-                        ttsActive = false,
-                    )
+                synchronized(stagedLock) {
+                    if (stagedClip?.clipId != clip.clipId) return@launch
+                    stagedLastStableState = StagedClipState.DONE
+                    stagedCompletedNaturally = true
+                    _metrics.update {
+                        it.copy(
+                            stagedState = StagedClipState.DONE,
+                            stagedRemainingMs = 0,
+                            stagedCompletedNaturally = true,
+                            ttsActive = false,
+                        )
+                    }
                 }
                 onStagedInjectComplete()
             } catch (ce: CancellationException) {
@@ -1193,29 +1291,33 @@ class VoiceChangerPipeline(
         stagedInjectJob = null
         onClearQueue()
         monitorPlayer.flush()
-        val clip = stagedClip
-        val nextState = when {
-            rearmForRetry && clip != null -> StagedClipState.READY
-            clip != null -> StagedClipState.DONE
-            else -> StagedClipState.IDLE
-        }
-        stagedLastStableState = nextState
-        _metrics.update {
-            it.copy(
-                ttsActive = false,
-                stagedState = nextState,
-                stagedText = clip?.text.orEmpty(),
-                stagedDurationMs = clip?.durationMs ?: 0,
-                stagedRemainingMs = if (rearmForRetry && clip != null) clip.durationMs else 0,
-                stagedHasClip = clip != null,
-                stagedClipId = clip?.clipId ?: 0L,
-                stagedSpeakerId = clip?.speakerId.orEmpty(),
-            )
+        synchronized(stagedLock) {
+            val clip = stagedClip
+            val nextState = when {
+                rearmForRetry && clip != null -> StagedClipState.READY
+                clip != null -> StagedClipState.DONE
+                else -> StagedClipState.IDLE
+            }
+            stagedLastStableState = nextState
+            stagedCompletedNaturally = false
+            _metrics.update {
+                it.copy(
+                    ttsActive = false,
+                    stagedState = nextState,
+                    stagedText = clip?.text.orEmpty(),
+                    stagedDurationMs = clip?.durationMs ?: 0,
+                    stagedRemainingMs = if (rearmForRetry && clip != null) clip.durationMs else 0,
+                    stagedHasClip = clip != null,
+                    stagedClipId = clip?.clipId ?: 0L,
+                    stagedSpeakerId = clip?.speakerId.orEmpty(),
+                    stagedCompletedNaturally = false,
+                )
+            }
         }
     }
 
     /** 响应子进程感知到的白名单目标 App 录音状态变化（零 Hook `AudioRecordingCallback`）。 */
-    fun onTargetRecordingChanged(recording: Boolean) {
+    fun onTargetRecordingChanged(recording: Boolean, ambiguousMultipleTargets: Boolean = false) {
         val settings = settingsFlow.value
         if (settings.sceneMode != SceneMode.RECORD_SEND) return
         if (modeFlow.value != VoiceMode.AI_CHANGE) return
@@ -1223,6 +1325,14 @@ class VoiceChangerPipeline(
         val curState = _metrics.value.stagedState
         if (recording) {
             if (curState == StagedClipState.READY) {
+                // A04 通用保护：同时检测到两个及以上白名单应用都在录音时暂停自动灌入防串台，单一应用保持原顺手体验
+                if (ambiguousMultipleTargets) {
+                    Log.w(TAG, "STAGED_INJECT_PAUSED_AMBIGUOUS_MULTI_TARGET")
+                    _metrics.update {
+                        it.copy(lastError = "检测到多个白名单应用同时在录音，已暂停自动灌入防串台，请先关闭其中一个")
+                    }
+                    return
+                }
                 startInjectStagedClip(triggeredByTargetApp = true)
             }
         } else {
@@ -1244,14 +1354,17 @@ class VoiceChangerPipeline(
         var overflowed = false
         val buffer = ByteArrayOutputStream(96 * 1024)
 
-        _metrics.update {
-            it.copy(
-                stagedState = StagedClipState.SYNTHESIZING,
-                stagedText = text,
-                liveSubtitle = text,
-                ttsActive = true,
-                lastError = "",
-            )
+        synchronized(stagedLock) {
+            if (activeStagedOwnerSeq != reqSeq) return
+            _metrics.update {
+                it.copy(
+                    stagedState = StagedClipState.SYNTHESIZING,
+                    stagedText = text,
+                    liveSubtitle = text,
+                    ttsActive = true,
+                    lastError = "",
+                )
+            }
         }
         Log.i(TAG, "STAGED_TTS_START reqSeq=$reqSeq chars=${text.length} speaker=$speakerId")
 
@@ -1261,6 +1374,7 @@ class VoiceChangerPipeline(
                 speakerId = speakerId,
                 text = text,
                 onAudio24k = { chunk ->
+                    if (activeStagedOwnerSeq != reqSeq) return@invokeTtsStream
                     if (firstChunkMs == 0L) {
                         firstChunkMs = (System.currentTimeMillis() - startAt).coerceAtLeast(1L)
                         _metrics.update { it.copy(firstAudioLatencyMs = firstChunkMs) }
@@ -1272,6 +1386,7 @@ class VoiceChangerPipeline(
                     }
                 },
             )
+            if (activeStagedOwnerSeq != reqSeq) return
             if (overflowed) {
                 Log.w(TAG, "STAGED_TTS_OVERFLOW reqSeq=$reqSeq maxBytes=$MAX_STAGED_PCM_BYTES")
                 settleStagedFailure(reqSeq, "语音超过 60 秒上限，请缩短内容后重新合成")
@@ -1283,31 +1398,37 @@ class VoiceChangerPipeline(
                 return
             }
             val durationMs = (pcm.size.toLong() * 1000L / PCM_24K_BYTES_PER_SEC).toInt().coerceAtLeast(100)
-            val newClipId = stagedClipIdSeq.incrementAndGet()
-            val committed = StagedClip(
-                clipId = newClipId,
-                text = text,
-                speakerId = speakerId,
-                pcm24k = pcm,
-                durationMs = durationMs,
-            )
-            stagedClip = committed
-            stagedLastStableState = StagedClipState.READY
-            Log.i(TAG, "STAGED_TTS_READY reqSeq=$reqSeq clipId=$newClipId bytes=${pcm.size} durationMs=$durationMs firstMs=$firstChunkMs")
-            _metrics.update {
-                it.copy(
-                    ttsActive = false,
-                    lastSpokenClause = text,
-                    stagedState = StagedClipState.READY,
-                    stagedText = text,
-                    stagedDurationMs = durationMs,
-                    stagedRemainingMs = durationMs,
-                    stagedHasClip = true,
-                    stagedClipId = newClipId,
-                    stagedSpeakerId = speakerId,
-                    stagedSettledSeq = maxOf(it.stagedSettledSeq, reqSeq),
-                    lastError = "",
+            // 事务提交临界区：严格校验 reqSeq == activeStagedOwnerSeq，防止清空/新请求后旧任务晚提交复活旧稿（修复 A03）
+            synchronized(stagedLock) {
+                if (activeStagedOwnerSeq != reqSeq) return
+                val newClipId = stagedClipIdSeq.incrementAndGet()
+                val committed = StagedClip(
+                    clipId = newClipId,
+                    text = text,
+                    speakerId = speakerId,
+                    pcm24k = pcm,
+                    durationMs = durationMs,
                 )
+                stagedClip = committed
+                stagedLastStableState = StagedClipState.READY
+                stagedCompletedNaturally = false
+                Log.i(TAG, "STAGED_TTS_READY reqSeq=$reqSeq clipId=$newClipId bytes=${pcm.size} durationMs=$durationMs firstMs=$firstChunkMs")
+                _metrics.update {
+                    it.copy(
+                        ttsActive = false,
+                        lastSpokenClause = text,
+                        stagedState = StagedClipState.READY,
+                        stagedText = text,
+                        stagedDurationMs = durationMs,
+                        stagedRemainingMs = durationMs,
+                        stagedHasClip = true,
+                        stagedClipId = newClipId,
+                        stagedSpeakerId = speakerId,
+                        stagedSettledSeq = maxOf(it.stagedSettledSeq, reqSeq),
+                        stagedCompletedNaturally = false,
+                        lastError = "",
+                    )
+                }
             }
         } catch (te: TimeoutCancellationException) {
             Log.w(TAG, "STAGED_TTS_TIMEOUT: ${te.message}")
@@ -1318,7 +1439,11 @@ class VoiceChangerPipeline(
             Log.w(TAG, "STAGED_TTS_ERR: ${t.message}")
             settleStagedFailure(reqSeq, t.message ?: "豆包合成失败")
         } finally {
-            _metrics.update { it.copy(ttsActive = false) }
+            synchronized(stagedLock) {
+                if (activeStagedOwnerSeq == reqSeq) {
+                    _metrics.update { it.copy(ttsActive = false) }
+                }
+            }
         }
     }
 
@@ -1338,29 +1463,34 @@ class VoiceChangerPipeline(
     }
 
     private fun restoreStableStagedState() {
-        val clip = stagedClip
-        val stableState = when {
-            clip == null -> StagedClipState.IDLE
-            stagedLastStableState == StagedClipState.READY -> StagedClipState.READY
-            else -> StagedClipState.DONE
-        }
-        stagedLastStableState = stableState
-        val settled = stagedRequestSeqCounter.get()
-        _metrics.update {
-            it.copy(
-                asrActive = false,
-                ttsActive = false,
-                vadSpeaking = false,
-                stagedState = stableState,
-                stagedText = clip?.text.orEmpty(),
-                stagedDurationMs = clip?.durationMs ?: 0,
-                stagedRemainingMs = if (stableState == StagedClipState.READY && clip != null) clip.durationMs else 0,
-                stagedRecordingMs = 0,
-                stagedHasClip = clip != null,
-                stagedClipId = clip?.clipId ?: 0L,
-                stagedSpeakerId = clip?.speakerId.orEmpty(),
-                stagedSettledSeq = maxOf(it.stagedSettledSeq, settled),
-            )
+        synchronized(stagedLock) {
+            val clip = stagedClip
+            val stableState = when {
+                clip == null -> StagedClipState.IDLE
+                stagedLastStableState == StagedClipState.READY -> StagedClipState.READY
+                else -> StagedClipState.DONE
+            }
+            stagedLastStableState = stableState
+            val completedFlag = stableState == StagedClipState.DONE && stagedCompletedNaturally
+            val settled = stagedRequestSeqCounter.get()
+            _metrics.update {
+                it.copy(
+                    asrActive = false,
+                    ttsActive = false,
+                    vadSpeaking = false,
+                    stagedState = stableState,
+                    stagedText = clip?.text.orEmpty(),
+                    stagedDurationMs = clip?.durationMs ?: 0,
+                    stagedRemainingMs = if (stableState == StagedClipState.READY && clip != null) clip.durationMs else 0,
+                    stagedRecordingMs = 0,
+                    stagedHasClip = clip != null,
+                    stagedClipId = clip?.clipId ?: 0L,
+                    stagedSpeakerId = clip?.speakerId.orEmpty(),
+                    stagedRequestSeq = maxOf(it.stagedRequestSeq, settled),
+                    stagedSettledSeq = maxOf(it.stagedSettledSeq, settled),
+                    stagedCompletedNaturally = completedFlag,
+                )
+            }
         }
     }
 
@@ -1376,14 +1506,22 @@ class VoiceChangerPipeline(
         val asrAudioCh = Channel<ByteArray>(capacity = 256)
         activeAsrAudioCh = asrAudioCh
         val turnEpoch = configEpoch.get()
+        val turnSeq = turnSeqCounter.incrementAndGet()
+        val myTurnDone = CountDownLatch(1)
+        val prevTurnDone = synchronized(turnOrderLock) {
+            val prev = lastTurnDone
+            lastTurnDone = myTurnDone
+            prev
+        }
 
-        // 引擎分支 A：火山引擎豆包同声传译 2.0 端到端语音同传（流式分片直出 + 240ms 起播水位）
+        // 引擎分支 A：火山引擎豆包同声传译 2.0 端到端语音同传（流式分片直出 + 同代保序防倒播）
         if (settings.sceneMode == SceneMode.TRANSLATE &&
             settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
         ) {
             if (!settings.effectiveLiveInterpret2Config().isConfigured() &&
                 liveInterpret2Engine is VolcLiveInterpret2Engine
             ) {
+                myTurnDone.countDown()
                 _metrics.update { it.copy(lastError = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填入火山引擎 API Key") }
                 asrAudioCh.close()
                 activeAsrAudioCh = null
@@ -1392,23 +1530,32 @@ class VoiceChangerPipeline(
             val startedAt = System.currentTimeMillis()
             ast2SentenceActive = true
             ast2SentenceAnchorMs = startedAt
-            lateinit var jobRef: Job
-            jobRef = scope.launch(Dispatchers.IO) {
+            var jobRef: Job? = null
+            val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 var latestTranslated = ""
                 var firstTranslatedAt = 0L
                 var currentAstTurn: StreamingSpeechTurn? = null
                 var currentAstBytes = 0
+                var orderAwaited = false
+                fun ensureTurnOrderReady(): Boolean {
+                    if (!orderAwaited) {
+                        orderAwaited = true
+                        if (prevTurnDone != null && prevTurnDone.count > 0L) {
+                            runCatching { prevTurnDone.await(SAME_EPOCH_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
+                        }
+                    }
+                    return turnEpoch == configEpoch.get() && claimOrCheckTurnOrder(turnSeq)
+                }
                 if (turnEpoch == configEpoch.get()) {
                     _metrics.update {
                         it.copy(
                             asrActive = true,
                             translatingActive = true,
-                            lastTranslatedText = "",
                             lastError = "",
                         )
                     }
                 }
-                Log.i(TAG, "AST2_START epoch=$turnEpoch ${settings.translationSourceLang}->${settings.translationTargetLang}")
+                Log.i(TAG, "AST2_START epoch=$turnEpoch seq=$turnSeq ${settings.translationSourceLang}->${settings.translationTargetLang}")
                 try {
                     val (ast2Src, ast2Tgt) = com.phantomvoice.app.translation.TranslationLanguages.resolveOutgoingPair(
                         settings.translationSourceLang,
@@ -1422,47 +1569,45 @@ class VoiceChangerPipeline(
                         mode = "s2s",
                         streamAudioChunks = true,
                         onSourceSubtitle = { src ->
-                            if (turnEpoch != configEpoch.get()) return@runSession
-                            if (src.isNotEmpty()) {
-                                if (!ast2SentenceActive) {
-                                    ast2SentenceActive = true
-                                    ast2SentenceAnchorMs = System.currentTimeMillis()
-                                    firstTranslatedAt = 0L
-                                }
-                                _metrics.update {
-                                    it.copy(
-                                        liveSubtitle = src,
-                                        asrActive = true,
-                                        translatingActive = true,
-                                    )
-                                }
+                            if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
+                            if (turnSeq < highestCommittedTurnSeq.get()) return@runSession
+                            if (!ast2SentenceActive) {
+                                ast2SentenceActive = true
+                                ast2SentenceAnchorMs = System.currentTimeMillis()
+                                firstTranslatedAt = 0L
+                            }
+                            _metrics.update {
+                                it.copy(
+                                    liveSubtitle = src,
+                                    asrActive = true,
+                                    translatingActive = true,
+                                )
                             }
                         },
                         onTranslatedSubtitle = { tr ->
-                            if (turnEpoch != configEpoch.get()) return@runSession
-                            if (tr.isNotEmpty()) {
-                                if (!ast2SentenceActive) {
-                                    ast2SentenceActive = true
-                                    ast2SentenceAnchorMs = System.currentTimeMillis()
-                                    firstTranslatedAt = 0L
-                                }
-                                latestTranslated = tr
-                                if (firstTranslatedAt == 0L) {
-                                    firstTranslatedAt = System.currentTimeMillis()
-                                }
-                                _metrics.update {
-                                    it.copy(
-                                        lastTranslatedText = tr,
-                                        translatingActive = true,
-                                        lastTranslationLatencyMs = (firstTranslatedAt - ast2SentenceAnchorMs).coerceAtLeast(1L),
-                                    )
-                                }
+                            if (turnEpoch != configEpoch.get() || tr.isEmpty()) return@runSession
+                            if (!ensureTurnOrderReady()) return@runSession
+                            if (!ast2SentenceActive) {
+                                ast2SentenceActive = true
+                                ast2SentenceAnchorMs = System.currentTimeMillis()
+                                firstTranslatedAt = 0L
+                            }
+                            latestTranslated = tr
+                            if (firstTranslatedAt == 0L) {
+                                firstTranslatedAt = System.currentTimeMillis()
+                            }
+                            _metrics.update {
+                                it.copy(
+                                    lastTranslatedText = tr,
+                                    translatingActive = true,
+                                    lastTranslationLatencyMs = (firstTranslatedAt - ast2SentenceAnchorMs).coerceAtLeast(1L),
+                                )
                             }
                         },
                         onTranslatedAudio24k = { chunk24k ->
-                            if (turnEpoch != configEpoch.get()) return@runSession
-                            if (chunk24k.isNotEmpty() &&
-                                modeFlow.value == VoiceMode.AI_CHANGE &&
+                            if (turnEpoch != configEpoch.get() || chunk24k.isEmpty()) return@runSession
+                            if (!ensureTurnOrderReady()) return@runSession
+                            if (modeFlow.value == VoiceMode.AI_CHANGE &&
                                 settingsFlow.value.sceneMode == SceneMode.TRANSLATE
                             ) {
                                 val remainingCap = (MAX_LIVE_SENTENCE_PCM_BYTES - currentAstBytes).coerceAtLeast(0)
@@ -1473,6 +1618,7 @@ class VoiceChangerPipeline(
                                         enqueuedAtMs = ast2SentenceAnchorMs,
                                         epoch = turnEpoch,
                                         prebufferBytes = LIVE_AST2_PREBUFFER_BYTES,
+                                        turnSeq = turnSeq,
                                     ).also {
                                         currentAstTurn = it
                                         enqueueSpeechTurn(speechQueue, it)
@@ -1497,24 +1643,26 @@ class VoiceChangerPipeline(
                             }
                         },
                     )
-                    Log.i(TAG, "AST2_DONE epoch=$turnEpoch elapsedMs=${System.currentTimeMillis() - startedAt}")
+                    Log.i(TAG, "AST2_DONE epoch=$turnEpoch seq=$turnSeq elapsedMs=${System.currentTimeMillis() - startedAt}")
                 } catch (te: TimeoutCancellationException) {
                     Log.w(TAG, "AST2_TIMEOUT: ${te.message}")
-                    if (turnEpoch == configEpoch.get()) {
+                    if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         _metrics.update { it.copy(lastError = "同声传译 2.0 超时") }
                     }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     Log.w(TAG, "AST2_ERR: ${t.message}")
-                    if (turnEpoch == configEpoch.get()) {
+                    if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         _metrics.update { it.copy(lastError = t.message ?: "同声传译 2.0 失败") }
                     }
                 } finally {
-                    activeAsrJobs.remove(jobRef)
+                    myTurnDone.countDown()
+                    jobRef?.let { activeAsrJobs.remove(it) }
                     currentAstTurn?.chunks?.close()
                     currentAstTurn = null
-                    if (turnEpoch == configEpoch.get()) {
+                    val stillActive = synchronized(activeAsrJobs) { activeAsrJobs.isNotEmpty() }
+                    if (turnEpoch == configEpoch.get() && !stillActive) {
                         ast2SentenceActive = false
                         _metrics.update { it.copy(asrActive = false, translatingActive = false) }
                     }
@@ -1523,12 +1671,15 @@ class VoiceChangerPipeline(
                     }
                 }
             }
-            activeAsrJobs.add(jobRef)
+            jobRef = job
+            activeAsrJobs.add(job)
+            job.start()
             return asrAudioCh
         }
 
         val asrConfig = settings.effectiveAsrConfig()
         if (!asrConfig.isConfigured() && asrStreamOverride == null) {
+            myTurnDone.countDown()
             _metrics.update { it.copy(lastError = "请先在「设置 → 豆包语音服务」填入 API Key") }
             asrAudioCh.close()
             activeAsrAudioCh = null
@@ -1542,26 +1693,25 @@ class VoiceChangerPipeline(
             }
         }
 
-        // 不阻塞等待上一轮 TTS；追踪全部并行 ASR 任务集合，切模式/切语种时一次性精准失效并取消（修复 A3）
+        // 不阻塞等待上一轮 TTS；追踪全部并行 ASR 任务集合，先登记后启动，切模式/切语种时一次性精准失效并取消（修复 A3/B04）
         val startedAt = System.currentTimeMillis()
-        // 实时对话启用全量增量分句；实时翻译启用「仅句末强标点」安全切分，连说多句提前译且绝不切碎外语从句
         val splitMode = when {
             settings.sceneMode == SceneMode.TRANSLATE -> ClauseSplitMode.STRONG_PUNCT_ONLY
             settings.realtimeIncrementalEnabled -> ClauseSplitMode.FULL_INCREMENTAL
             else -> ClauseSplitMode.NONE
         }
-        lateinit var jobRef: Job
-        jobRef = scope.launch(Dispatchers.IO) {
+        var jobRef: Job? = null
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            var orderAwaited = false
             if (turnEpoch == configEpoch.get()) {
                 _metrics.update {
                     it.copy(
                         asrActive = true,
-                        lastTranslatedText = if (settings.sceneMode == SceneMode.TRANSLATE) "" else it.lastTranslatedText,
                         lastError = "",
                     )
                 }
             }
-            Log.i(TAG, "ASR_START epoch=$turnEpoch endpointMs=${settings.endpointSilenceMs} splitMode=$splitMode scene=${settings.sceneMode}")
+            Log.i(TAG, "ASR_START epoch=$turnEpoch seq=$turnSeq endpointMs=${settings.endpointSilenceMs} splitMode=$splitMode scene=${settings.sceneMode}")
             try {
                 val asrSourceLang = if (settings.sceneMode == SceneMode.TRANSLATE) {
                     settings.translationSourceLang
@@ -1575,14 +1725,21 @@ class VoiceChangerPipeline(
                     splitMode = splitMode,
                     sourceLang = asrSourceLang,
                     onPreview = { text ->
-                        if (turnEpoch != configEpoch.get()) return@invokeAsrStream
+                        if (turnEpoch != configEpoch.get() || turnSeq < highestCommittedTurnSeq.get()) return@invokeAsrStream
                         _metrics.update { it.copy(liveSubtitle = text) }
                     },
                     onDefiniteClause = { clause ->
                         if (turnEpoch != configEpoch.get()) return@invokeAsrStream
                         val trimmed = clause.trim()
                         if (trimmed.isNotEmpty()) {
-                            Log.i(TAG, "ASR_CLAUSE epoch=$turnEpoch len=${trimmed.length} elapsedMs=${System.currentTimeMillis() - startedAt}")
+                            if (!orderAwaited) {
+                                orderAwaited = true
+                                if (prevTurnDone != null && prevTurnDone.count > 0L) {
+                                    runCatching { prevTurnDone.await(SAME_EPOCH_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
+                                }
+                            }
+                            if (turnEpoch != configEpoch.get() || !claimOrCheckTurnOrder(turnSeq)) return@invokeAsrStream
+                            Log.i(TAG, "ASR_CLAUSE epoch=$turnEpoch seq=$turnSeq len=${trimmed.length} elapsedMs=${System.currentTimeMillis() - startedAt}")
                             val curSettings = settingsFlow.value
                             val translationJob = if (curSettings.sceneMode == SceneMode.TRANSLATE) {
                                 if (!curSettings.arkTranslation.isConfigured() &&
@@ -1628,22 +1785,24 @@ class VoiceChangerPipeline(
                         }
                     },
                 )
-                Log.i(TAG, "ASR_DONE epoch=$turnEpoch elapsedMs=${System.currentTimeMillis() - startedAt}")
+                Log.i(TAG, "ASR_DONE epoch=$turnEpoch seq=$turnSeq elapsedMs=${System.currentTimeMillis() - startedAt}")
             } catch (te: TimeoutCancellationException) {
                 Log.w(TAG, "ASR_TIMEOUT: ${te.message}")
-                if (turnEpoch == configEpoch.get()) {
+                if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                     _metrics.update { it.copy(lastError = "豆包识别超时") }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 Log.w(TAG, "ASR_ERR: ${t.message}")
-                if (turnEpoch == configEpoch.get()) {
+                if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                     _metrics.update { it.copy(lastError = t.message ?: "豆包识别失败") }
                 }
             } finally {
-                activeAsrJobs.remove(jobRef)
-                if (turnEpoch == configEpoch.get()) {
+                myTurnDone.countDown()
+                jobRef?.let { activeAsrJobs.remove(it) }
+                val stillActive = synchronized(activeAsrJobs) { activeAsrJobs.isNotEmpty() }
+                if (turnEpoch == configEpoch.get() && !stillActive) {
                     _metrics.update { it.copy(asrActive = false) }
                 }
                 if (activeAsrAudioCh === asrAudioCh) {
@@ -1651,7 +1810,9 @@ class VoiceChangerPipeline(
                 }
             }
         }
-        activeAsrJobs.add(jobRef)
+        jobRef = job
+        activeAsrJobs.add(job)
+        job.start()
         return asrAudioCh
     }
 
@@ -1785,5 +1946,7 @@ class VoiceChangerPipeline(
         private const val STAGED_TAIL_DRAIN_MS = 240L
         private const val MAX_STAGED_RECORD_MS = 55_000
         private const val MAX_STAGED_PCM_BYTES = PCM_24K_BYTES_PER_SEC * 60 // 最长 60 秒语音条
+        /** 同配置代次内相邻回合的有界等待上限：正常抖动严格 1->2 保序，超时自动跳过绝不倒播。 */
+        internal const val SAME_EPOCH_ORDER_WAIT_MS = 1_800L
     }
 }
