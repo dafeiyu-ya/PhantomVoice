@@ -295,17 +295,19 @@ object AudioBridgeChildMain {
         }
 
         // 4. 注册白名单 AudioPolicy（r_submix 环回注入，零 Hook）
-        val policyHandle = try {
-            registerWhitelistAudioPolicy(ctx, audioManager, targetUids, muteRemoteCommVoice)
-        } catch (t: Throwable) {
-            if (a11yApplied.getAndSet(false)) {
-                setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
-            }
-            if (useOplusVip) {
-                setOplusRecordPriority(audioManager, expectedHostUid, 0)
-            }
-            throw t
-        }
+        val policyHandleRef = AtomicReference(
+            try {
+                registerWhitelistAudioPolicy(ctx, audioManager, targetUids, muteRemoteCommVoice)
+            } catch (t: Throwable) {
+                if (a11yApplied.getAndSet(false)) {
+                    setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
+                }
+                if (useOplusVip) {
+                    setOplusRecordPriority(audioManager, expectedHostUid, 0)
+                }
+                throw t
+            },
+        )
         val running = AtomicBoolean(true)
         val remoteCaptureActive = AtomicBoolean(false)
         val stopReason = AtomicReference<String?>(null)
@@ -364,7 +366,7 @@ object AudioBridgeChildMain {
 
         fun cleanupSystemPolicies() {
             if (policyUnregistered.compareAndSet(false, true)) {
-                runCatching { policyHandle.unregister(audioManager) }
+                runCatching { policyHandleRef.getAndSet(null)?.unregister(audioManager) }
             }
             if (a11yApplied.getAndSet(false)) {
                 setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
@@ -484,7 +486,33 @@ object AudioBridgeChildMain {
                 updateActiveTargetRecording(audioManager.activeRecordingConfigurations, pushOnChange = false)
             }
 
-            val track = policyHandle.createAudioTrackSource(ctx)
+            // 先初始化第二条白名单播放回环捕获轨：
+            // 若用户开启了「屏蔽对方原声（纯 ROUTE_FLAG_LOOP_BACK）」但内录轨未能初始化，
+            // 必须立即撤销纯回环并降级回 LOOP_BACK_AND_RENDER，绝不让对方通话原声变成静音黑洞。
+            var activePolicy = policyHandleRef.get()
+                ?: throw IllegalStateException("AudioPolicy missing before start")
+            var remoteRecord = runCatching { activePolicy.createAudioRecordSink(ctx) }.getOrNull()
+            if (remoteRecord == null || remoteRecord.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { remoteRecord?.release() }
+                remoteRecord = null
+                if (muteRemoteCommVoice) {
+                    System.err.println("PV_BRIDGE_WARN: 屏蔽对方原声内录轨初始化失败，已自动降级恢复对方原声路由")
+                    runCatching { activePolicy.unregister(audioManager) }
+                    activePolicy = registerWhitelistAudioPolicy(ctx, audioManager, targetUids, muteRemoteCommVoice = false)
+                    policyHandleRef.set(activePolicy)
+                    remoteRecord = runCatching { activePolicy.createAudioRecordSink(ctx) }.getOrNull()
+                    if (remoteRecord != null && remoteRecord.state != AudioRecord.STATE_INITIALIZED) {
+                        runCatching { remoteRecord?.release() }
+                        remoteRecord = null
+                    }
+                }
+            }
+            if (remoteRecord != null) {
+                remoteRecordRef.set(remoteRecord)
+                remoteCaptureReadyFlag.set(true)
+            }
+
+            val track = activePolicy.createAudioTrackSource(ctx)
             if (track.state != AudioTrack.STATE_INITIALIZED) {
                 throw IllegalStateException("createAudioTrackSource not initialized: ${track.state}")
             }
@@ -566,15 +594,6 @@ object AudioBridgeChildMain {
                 }
             } else {
                 null
-            }
-
-            // 可选挂载第二条白名单播放回环捕获轨（仅匹配 targetUids，且 LOOP_BACK_AND_RENDER 不影响耳机原声）
-            val remoteRecord = runCatching { policyHandle.createAudioRecordSink(ctx) }.getOrNull()
-            if (remoteRecord != null && remoteRecord.state == AudioRecord.STATE_INITIALIZED) {
-                remoteRecordRef.set(remoteRecord)
-                remoteCaptureReadyFlag.set(true)
-            } else {
-                runCatching { remoteRecord?.release() }
             }
 
             // 启动即清除一次 VOICE_COMMUNICATION 系统首选采集设备，确保后续实时语音通话直达 AudioPolicyMix（r_submix）

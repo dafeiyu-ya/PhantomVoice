@@ -171,6 +171,7 @@ class LocalMonitorPlayer(
     private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
     private val running = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
+    private val flushGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private val unsafeRouteHits = java.util.concurrent.atomic.AtomicInteger(0)
     private val upsampler = PcmUpsamplerTo48kStereo()
     @Volatile
@@ -191,6 +192,7 @@ class LocalMonitorPlayer(
     }
 
     fun flush() {
+        flushGeneration.incrementAndGet()
         queue.clear()
         runCatching {
             activeTrack?.pause()
@@ -223,24 +225,65 @@ class LocalMonitorPlayer(
             val prebuffer24kBytes = PCM_24K_BYTES_PER_SEC * prebufferMs.coerceAtLeast(0) / 1000
             var playing = false
             var idleSilenceElapsedMs = 0L
+            var seenFlushGen = flushGeneration.get()
             try {
                 while (running.get()) {
+                    val flushNow = flushGeneration.get()
+                    if (flushNow != seenFlushGen) {
+                        seenFlushGen = flushNow
+                        playing = false
+                        idleSilenceElapsedMs = 0L
+                        upsampler.reset()
+                        isPlaying.set(false)
+                    }
                     // 播放中按 40ms 步进轮询并补静音保活，满 idlePauseTimeoutMs 再优雅 stop()（零欠载、零二次拉起咔嗒）
                     val chunk = queue.poll(if (playing) IDLE_KEEPALIVE_STEP_MS else 250L)
+                    val flushAfterPoll = flushGeneration.get()
+                    if (flushAfterPoll != seenFlushGen) {
+                        seenFlushGen = flushAfterPoll
+                        playing = false
+                        idleSilenceElapsedMs = 0L
+                        upsampler.reset()
+                        isPlaying.set(false)
+                        continue
+                    }
                     if (chunk == null) {
                         if (playing) {
+                            val t = activeTrack
+                            if (!shouldEmitIdleKeepalive(
+                                    playing = playing,
+                                    isPlayingFlag = isPlaying.get(),
+                                    flushGen = flushGeneration.get(),
+                                    seenFlushGen = seenFlushGen,
+                                    playState = t?.playState ?: AudioTrack.PLAYSTATE_STOPPED,
+                                )
+                            ) {
+                                playing = false
+                                idleSilenceElapsedMs = 0L
+                                upsampler.reset()
+                                isPlaying.set(false)
+                                continue
+                            }
                             idleSilenceElapsedMs += IDLE_KEEPALIVE_STEP_MS
                             if (idleSilenceElapsedMs >= idlePauseTimeoutMs) {
-                                activeTrack?.let { t ->
-                                    runCatching { t.stop() }
+                                t?.let { trackToStop ->
+                                    runCatching { trackToStop.stop() }
                                 }
                                 upsampler.reset()
                                 playing = false
                                 idleSilenceElapsedMs = 0L
                                 isPlaying.set(false)
                             } else {
-                                activeTrack?.let { t ->
-                                    runCatching { t.write(idleSilenceStep, 0, idleSilenceStep.size, AudioTrack.WRITE_BLOCKING) }
+                                // 非阻塞写入保活静音，彻底杜绝外部 flush() 并发 pause() 导致的 WRITE_BLOCKING 死锁
+                                t?.let { trackToKeep ->
+                                    runCatching {
+                                        trackToKeep.write(
+                                            idleSilenceStep,
+                                            0,
+                                            idleSilenceStep.size,
+                                            AudioTrack.WRITE_NON_BLOCKING,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -267,7 +310,10 @@ class LocalMonitorPlayer(
                             }
                             if (stillUnsafe) {
                                 flush()
+                                seenFlushGen = flushGeneration.get()
                                 playing = false
+                                idleSilenceElapsedMs = 0L
+                                upsampler.reset()
                                 runCatching { onUnsafeRouteDetected() }
                                 continue
                             } else {
@@ -415,6 +461,21 @@ class LocalMonitorPlayer(
         private const val DEFAULT_IDLE_PAUSE_TIMEOUT_MS = 850L
         private const val IDLE_KEEPALIVE_STEP_MS = 40L
         private const val MONITOR_HW_BUFFER_BYTES = 48_000 * 2 * 2 * 320 / 1000 // 320ms @ 48k stereo
+
+        /**
+         * 校验是否允许向 AudioTrack 喂入 40ms 静音保活帧：
+         * 必须同时满足工作线程在播、外部未 flush、且 AudioTrack 实际处于 PLAYSTATE_PLAYING。
+         */
+        internal fun shouldEmitIdleKeepalive(
+            playing: Boolean,
+            isPlayingFlag: Boolean,
+            flushGen: Int,
+            seenFlushGen: Int,
+            playState: Int,
+        ): Boolean = playing &&
+            isPlayingFlag &&
+            flushGen == seenFlushGen &&
+            playState == AudioTrack.PLAYSTATE_PLAYING
     }
 }
 

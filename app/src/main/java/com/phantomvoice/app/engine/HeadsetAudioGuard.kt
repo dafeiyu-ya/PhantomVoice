@@ -12,8 +12,8 @@ import com.phantomvoice.app.data.SceneMode
  */
 object HeadsetAudioGuard {
 
-    const val TIP_MONITOR_NEEDS_HEADSET = "请先佩戴耳机 · 外放防回声已禁止开启耳返"
-    const val TIP_REMOTE_SPEAK_NEEDS_HEADSET = "请先佩戴耳机 · 外放防回声已禁止开启语音播报"
+    const val TIP_MONITOR_NEEDS_HEADSET = "变声发给对方不受影响 · 仅监听耳返需佩戴耳机防啸叫"
+    const val TIP_REMOTE_SPEAK_NEEDS_HEADSET = "双语字幕可正常使用 · 仅语音播报需佩戴耳机防回声"
     const val TIP_MONITOR_OPENED = "耳返已开 · 监听你发出的声音"
 
     fun isHeadsetDeviceType(deviceType: Int): Boolean = when (deviceType) {
@@ -58,16 +58,15 @@ object HeadsetAudioGuard {
             settings.remoteSpeakTranslation &&
             settings.remoteMuteOriginalVoice
 
-    /** 代码层硬保护清洗：未连耳机时强制复位实时场景耳返与对方播报。 */
+    /** 代码层硬保护清洗：未连耳机时强制复位实时场景耳返与对方播报；关闭对方播报时同步复位消原声。 */
     fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {
-        if (headsetConnected) return settings
-        val nextMonitor = if (settings.sceneMode == SceneMode.RECORD_SEND) {
+        val nextMonitor = if (headsetConnected || settings.sceneMode == SceneMode.RECORD_SEND) {
             settings.localMonitorEnabled
         } else {
             false
         }
-        val nextRemoteSpeak = false
-        val nextMuteOriginal = false
+        val nextRemoteSpeak = if (headsetConnected) settings.remoteSpeakTranslation else false
+        val nextMuteOriginal = if (nextRemoteSpeak) settings.remoteMuteOriginalVoice else false
         if (nextMonitor == settings.localMonitorEnabled &&
             nextRemoteSpeak == settings.remoteSpeakTranslation &&
             nextMuteOriginal == settings.remoteMuteOriginalVoice

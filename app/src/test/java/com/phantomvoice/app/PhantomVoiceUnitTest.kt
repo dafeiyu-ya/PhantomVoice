@@ -930,4 +930,86 @@ class PhantomVoiceUnitTest {
         assertEquals(1, emitted.size)
         assertArrayEquals(byteArrayOf(42, 43, 44), emitted[0])
     }
+
+    @Test
+    fun localMonitorIdleKeepaliveGuardsAgainstPausedOrFlushedTrack() {
+        val playingState = android.media.AudioTrack.PLAYSTATE_PLAYING
+        val pausedState = android.media.AudioTrack.PLAYSTATE_PAUSED
+        val stoppedState = android.media.AudioTrack.PLAYSTATE_STOPPED
+
+        // 仅当正在播放、未被外部 flush 且 AudioTrack 处于 PLAYSTATE_PLAYING 时才允许喂静音保活
+        assertTrue(
+            com.phantomvoice.app.engine.LocalMonitorPlayer.shouldEmitIdleKeepalive(
+                playing = true,
+                isPlayingFlag = true,
+                flushGen = 3,
+                seenFlushGen = 3,
+                playState = playingState,
+            ),
+        )
+        // 外部调用 flush() 递增代次后必须立刻停止喂静音，避免向已暂停轨写入
+        assertFalse(
+            com.phantomvoice.app.engine.LocalMonitorPlayer.shouldEmitIdleKeepalive(
+                playing = true,
+                isPlayingFlag = true,
+                flushGen = 4,
+                seenFlushGen = 3,
+                playState = playingState,
+            ),
+        )
+        // isPlaying 标志已被 flush 清零时必须拒绝
+        assertFalse(
+            com.phantomvoice.app.engine.LocalMonitorPlayer.shouldEmitIdleKeepalive(
+                playing = true,
+                isPlayingFlag = false,
+                flushGen = 3,
+                seenFlushGen = 3,
+                playState = playingState,
+            ),
+        )
+        // 音轨处于 PAUSED / STOPPED 状态时绝不允许保活写入
+        assertFalse(
+            com.phantomvoice.app.engine.LocalMonitorPlayer.shouldEmitIdleKeepalive(
+                playing = true,
+                isPlayingFlag = true,
+                flushGen = 3,
+                seenFlushGen = 3,
+                playState = pausedState,
+            ),
+        )
+        assertFalse(
+            com.phantomvoice.app.engine.LocalMonitorPlayer.shouldEmitIdleKeepalive(
+                playing = true,
+                isPlayingFlag = true,
+                flushGen = 3,
+                seenFlushGen = 3,
+                playState = stoppedState,
+            ),
+        )
+    }
+
+    @Test
+    fun headsetGuardResetsMuteOriginalVoiceWhenRemoteSpeakDisabledEvenWithHeadset() {
+        val withSpeakOn = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteSpeakTranslation = true,
+            remoteMuteOriginalVoice = true,
+        )
+        // 佩戴耳机且开启播报时保留消原声
+        val kept = HeadsetAudioGuard.sanitizeSettings(withSpeakOn, headsetConnected = true)
+        assertTrue(kept.remoteSpeakTranslation)
+        assertTrue(kept.remoteMuteOriginalVoice)
+
+        // 即使仍佩戴耳机，只要外部（如 MCP）关闭了播报，必须同步复位消原声，防止配置脱节
+        val speakTurnedOff = withSpeakOn.copy(remoteSpeakTranslation = false)
+        val cleaned = HeadsetAudioGuard.sanitizeSettings(speakTurnedOff, headsetConnected = true)
+        assertFalse(cleaned.remoteSpeakTranslation)
+        assertFalse(cleaned.remoteMuteOriginalVoice)
+
+        // 断开耳机时两者一并关闭
+        val unplugged = HeadsetAudioGuard.sanitizeSettings(withSpeakOn, headsetConnected = false)
+        assertFalse(unplugged.remoteSpeakTranslation)
+        assertFalse(unplugged.remoteMuteOriginalVoice)
+    }
 }

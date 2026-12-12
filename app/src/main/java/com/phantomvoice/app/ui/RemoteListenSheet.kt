@@ -279,7 +279,7 @@ internal fun RemoteListenSheetOverlay(
                             text = if (canSpeak) {
                                 "在耳机里朗读对方译文（默认仅字幕不挡脚步声）"
                             } else {
-                                "未连接耳机 · 外放防回声硬保护已禁止开启"
+                                "未连耳机可正常看悬浮字幕 · 戴耳机后可开语音播报与屏蔽原声"
                             },
                             color = InkFaint,
                             fontSize = 11.sp,

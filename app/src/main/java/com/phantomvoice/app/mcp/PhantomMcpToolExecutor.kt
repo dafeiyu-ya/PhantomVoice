@@ -105,6 +105,7 @@ class PhantomMcpToolExecutor(
                     .put("remote_source_lang", settings.remoteSourceLang)
                     .put("remote_target_lang", settings.remoteTargetLang)
                     .put("remote_speak_translation", settings.remoteSpeakTranslation)
+                    .put("remote_mute_original_voice", settings.remoteMuteOriginalVoice)
                     .put("remote_capture_ready", runtime.telemetry.remoteCaptureReady)
                     .put("last_latency_ms", runtime.metrics.lastTranslationLatencyMs)
                     .apply {

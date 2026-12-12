@@ -1211,7 +1211,8 @@ class VoiceChangerService : Service() {
         val monitorNeedsReset = settingsState.value.localMonitorEnabled &&
             settingsState.value.sceneMode != SceneMode.RECORD_SEND
         val remoteSpeakOn = settingsState.value.remoteSpeakTranslation
-        if (prev && (monitorNeedsReset || remoteSpeakOn)) {
+        val bridgeMutingOriginal = activeMuteRemoteOriginal
+        if ((prev && (monitorNeedsReset || remoteSpeakOn)) || bridgeMutingOriginal) {
             headsetDisconnectGuardJob?.cancel()
             headsetDisconnectGuardJob = scope.launch {
                 delay(800L)
@@ -1219,14 +1220,23 @@ class VoiceChangerService : Service() {
                 val curSettings = settingsState.value
                 val curMonitorReset = curSettings.localMonitorEnabled && curSettings.sceneMode != SceneMode.RECORD_SEND
                 val curRemoteSpeakOn = curSettings.remoteSpeakTranslation
-                if (!curMonitorReset && !curRemoteSpeakOn) return@launch
+                val curBridgeMuting = activeMuteRemoteOriginal
+                if (!curMonitorReset && !curRemoteSpeakOn && !curBridgeMuting) return@launch
                 if (curMonitorReset) pipeline?.flushMonitor()
                 if (curRemoteSpeakOn) remotePipeline?.flushVoicePlayer()
-                settingsStore.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+                val sanitized = HeadsetAudioGuard.sanitizeSettings(curSettings, headsetConnected = false)
+                val settingsChanged = sanitized != curSettings
+                if (settingsChanged) {
+                    settingsStore.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+                } else if (curBridgeMuting && bridgeHost != null && !yieldedForCall) {
+                    // 兜底：若配置本身未产生 diff 但音频桥仍挂着纯回环屏蔽原声，强制重建桥恢复对方原声
+                    launchBridgeAndPipeline(curSettings)
+                }
                 val tip = when {
                     curMonitorReset && curRemoteSpeakOn -> "检测到耳机已断开，已自动关闭耳返与对方语音播报防回声"
                     curRemoteSpeakOn -> "检测到耳机已断开，已自动关闭对方语音播报防回声（字幕继续显示）"
-                    else -> "检测到耳机已断开，已自动关闭耳返防啸叫"
+                    curMonitorReset -> "检测到耳机已断开，已自动关闭耳返防啸叫"
+                    else -> "检测到耳机已断开，已恢复对方原声通路"
                 }
                 PhantomRuntimeHub.update {
                     it.copy(
