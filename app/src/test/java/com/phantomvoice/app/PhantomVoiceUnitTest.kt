@@ -6,6 +6,7 @@ import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
 import com.phantomvoice.app.bridge.ShizukuAvailability
 import com.phantomvoice.app.bridge.ShizukuStatus
 import com.phantomvoice.app.bridge.ShortRingBuffer
+import com.phantomvoice.app.data.ArkTranslationConfig
 import com.phantomvoice.app.data.BridgeBackendMode
 import com.phantomvoice.app.data.CustomVoicePreset
 import com.phantomvoice.app.data.DoubaoEndpointConfig
@@ -20,6 +21,7 @@ import com.phantomvoice.app.doubao.DoubaoAsrCodec
 import com.phantomvoice.app.doubao.DoubaoHttp
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
 import com.phantomvoice.app.doubao.IncrementalClauseEmitter
+import com.phantomvoice.app.engine.AdaptiveStreamPrebuffer
 import com.phantomvoice.app.engine.ByteBoundedAudioQueue
 import com.phantomvoice.app.engine.HeadsetAudioGuard
 import com.phantomvoice.app.engine.PipelineMetrics
@@ -724,6 +726,29 @@ class PhantomVoiceUnitTest {
         assertNull(
             StartPreflightGuard.evaluate(rootSettings, null, rootAvailable = true),
         )
+
+        // 5. 实时翻译（方舟引擎）已填豆包 03 密钥但缺方舟 Key -> 拦截并引导去设置；补齐方舟 Key 后放行
+        val arkMissing = base.copy(
+            sceneMode = SceneMode.TRANSLATE,
+            voiceMode = VoiceMode.AI_CHANGE,
+            translationEngine = TranslationEngineType.ARK_SEED_TRANSLATION,
+            doubaoAsr = DoubaoEndpointConfig(apiKey = "doubao-key"),
+            arkTranslation = ArkTranslationConfig(apiKey = ""),
+        )
+        val arkBlocker = StartPreflightGuard.evaluate(
+            settings = arkMissing,
+            shizukuStatus = ShizukuStatus(ShizukuAvailability.READY, 2000, "ok"),
+            rootAvailable = true,
+        )
+        assertEquals(StartBlockerAction.GO_SETTINGS, arkBlocker?.primaryAction)
+        assertTrue(arkBlocker?.title?.contains("方舟") == true)
+        assertNull(
+            StartPreflightGuard.evaluate(
+                settings = arkMissing.copy(arkTranslation = ArkTranslationConfig(apiKey = "ark-key")),
+                shizukuStatus = ShizukuStatus(ShizukuAvailability.READY, 2000, "ok"),
+                rootAvailable = true,
+            ),
+        )
     }
 
     @Test
@@ -743,5 +768,61 @@ class PhantomVoiceUnitTest {
             "",
             DoubaoStreamingClients.computeRemainingTail("Hello, world!", "Hello world."),
         )
+    }
+
+    @Test
+    fun strongPunctOnlyEmitterPreservesCommasAndDecimalsWhileSplittingSentences() {
+        val emitter = IncrementalClauseEmitter(strongPunctOnly = true)
+        // 逗号与无标点长句均不硬切，保护翻译外语完整语序
+        assertNull(emitter.onPreview("兄弟们等我一下，我先去补个血再过来打团"))
+        assertNull(emitter.onPreview("兄弟们等我一下，我先去补个血再过来打团战别着急"))
+        // 小数点（如 3.5）绝不误判为英语句号
+        assertNull(emitter.onPreview("兄弟们等我一下，版本是3.50更新了"))
+        // 遇到句末强标点且已有 >= 2 确认后续字符时立即安全切出前句
+        assertEquals(
+            "兄弟们等我一下，版本是3.50更新了。",
+            emitter.onPreview("兄弟们等我一下，版本是3.50更新了。我们"),
+        )
+        // 收尾只吐剩余第二句，零重复
+        assertEquals(
+            "我们快去中路集合！",
+            emitter.flushTail("兄弟们等我一下，版本是3.50更新了。我们快去中路集合！"),
+        )
+        assertNull(emitter.flushTail("兄弟们等我一下，版本是3.50更新了。我们快去中路集合！"))
+    }
+
+    @Test
+    fun adaptiveStreamPrebufferHoldsUntilWatermarkAndFlushesShortTurnsImmediately() {
+        val emitted = ArrayList<ByteArray>()
+        val prebuf = AdaptiveStreamPrebuffer(
+            targetBytes = 10,
+            maxTotalBytes = 18,
+            onEmit = { emitted.add(it) },
+        )
+        // 低于起播水位先暂存
+        prebuf.push(byteArrayOf(1, 2, 3, 4))
+        assertTrue(emitted.isEmpty())
+        prebuf.push(byteArrayOf(5, 6, 7, 8, 9))
+        assertTrue(emitted.isEmpty())
+        // 达到 >= 10B 水位瞬间合并放出
+        prebuf.push(byteArrayOf(10, 11))
+        assertEquals(1, emitted.size)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), emitted[0])
+        // 放行后后续分片零等待直通，且严格遵守 maxTotalBytes 上限
+        prebuf.push(byteArrayOf(12, 13, 14, 15))
+        assertEquals(2, emitted.size)
+        assertArrayEquals(byteArrayOf(12, 13, 14, 15), emitted[1])
+        prebuf.push(byteArrayOf(16, 17, 18, 19, 20))
+        assertEquals(3, emitted.size)
+        assertArrayEquals(byteArrayOf(16, 17, 18), emitted[2])
+        prebuf.finish()
+
+        // 短句（< 水位）调用 finish() 立刻放出不干等
+        emitted.clear()
+        prebuf.push(byteArrayOf(42, 43, 44))
+        assertTrue(emitted.isEmpty())
+        prebuf.finish()
+        assertEquals(1, emitted.size)
+        assertArrayEquals(byteArrayOf(42, 43, 44), emitted[0])
     }
 }

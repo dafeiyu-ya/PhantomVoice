@@ -337,6 +337,7 @@ class VolcLiveInterpret2Engine(
         onSourceSubtitle: (String) -> Unit,
         onTranslatedSubtitle: (String) -> Unit,
         onTranslatedAudio24k: (ByteArray) -> Unit,
+        onTranslatedAudioSentenceEnd: () -> Unit,
     ) {
         val cfg = configProvider()
         if (!cfg.isConfigured()) {
@@ -445,6 +446,8 @@ class VolcLiveInterpret2Engine(
                     var lockedEncoding: String? = null
                     var sentenceRawRemainder = ByteArray(0)
 
+                    var sentenceHasEmittedAudio = false
+
                     fun emitDecodedChunk(raw: ByteArray, finalFlush: Boolean) {
                         if (raw.isEmpty()) return
                         val combined = if (sentenceRawRemainder.isNotEmpty()) {
@@ -472,26 +475,34 @@ class VolcLiveInterpret2Engine(
                             lockedEncoding = detected
                         }
                         if (pcm16.isNotEmpty()) {
+                            sentenceHasEmittedAudio = true
                             onTranslatedAudio24k(pcm16)
                         }
                     }
 
                     fun flushSentenceAudio() {
-                        if (sentenceRawBuf.size() <= 0 && sentenceRawRemainder.isEmpty()) return
-                        val raw = sentenceRawBuf.toByteArray()
-                        sentenceRawBuf.reset()
-                        if (streamAudioChunks) {
-                            emitDecodedChunk(raw, finalFlush = true)
-                            sentenceRawRemainder = ByteArray(0)
-                            return
+                        val hasPending = sentenceRawBuf.size() > 0 || sentenceRawRemainder.isNotEmpty()
+                        if (hasPending) {
+                            val raw = sentenceRawBuf.toByteArray()
+                            sentenceRawBuf.reset()
+                            if (streamAudioChunks) {
+                                emitDecodedChunk(raw, finalFlush = true)
+                                sentenceRawRemainder = ByteArray(0)
+                            } else {
+                                val (pcm16, detectedEncoding) = decodeAst2AudioToPcm16Le(raw)
+                                Log.i(
+                                    TAG,
+                                    "AST2_TTS_SENTENCE rawBytes=${raw.size} encoding=$detectedEncoding outPcm16Bytes=${pcm16.size}",
+                                )
+                                if (pcm16.isNotEmpty()) {
+                                    sentenceHasEmittedAudio = true
+                                    onTranslatedAudio24k(pcm16)
+                                }
+                            }
                         }
-                        val (pcm16, detectedEncoding) = decodeAst2AudioToPcm16Le(raw)
-                        Log.i(
-                            TAG,
-                            "AST2_TTS_SENTENCE rawBytes=${raw.size} encoding=$detectedEncoding outPcm16Bytes=${pcm16.size}",
-                        )
-                        if (pcm16.isNotEmpty()) {
-                            onTranslatedAudio24k(pcm16)
+                        if (sentenceHasEmittedAudio) {
+                            sentenceHasEmittedAudio = false
+                            onTranslatedAudioSentenceEnd()
                         }
                     }
 

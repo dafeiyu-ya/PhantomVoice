@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.2.0** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.2.1** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
@@ -125,7 +125,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    M["Physical Mic 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\nEnergy VAD + 400ms Pre-roll + Echo Gate"]
+    M["Physical Mic 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\nDual-Threshold Hysteresis VAD + 400ms Pre-roll"]
     VAD -->|"Passthrough"| INJ["AudioBridgeHost\n24k/16k → 48kHz Inject"]
     VAD -->|"Mute"| SIL["Silence / Comfort Noise"]
     VAD -->|"Realtime Chat / Record & Send"| ASR["Doubao Streaming ASR\nBigModel Async"]
@@ -138,7 +138,7 @@ flowchart TD
 
     VAD -->|"Translate · Engine B (AST 2.0)"| AST["VolcLiveInterpret2Engine\nProtobuf End-to-End Voice Cloning\nFloat32 → PCM16"]
 
-    TTS --> PACE["Sentence Buffer + 40ms Paced Pump"]
+    TTS --> PACE["400ms Adaptive Stream Prebuffer + 40ms Paced Pump"]
     AST --> PACE
     PACE --> INJ
     PACE -. "Optional (Headset-Gated)" .-> MON["LocalMonitorPlayer\nLow-Latency Monitor"]

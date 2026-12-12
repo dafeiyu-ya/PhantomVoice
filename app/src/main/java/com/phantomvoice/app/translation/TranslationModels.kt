@@ -212,5 +212,6 @@ interface RealtimeSpeechTranslationEngine {
         onSourceSubtitle: (String) -> Unit,
         onTranslatedSubtitle: (String) -> Unit,
         onTranslatedAudio24k: (ByteArray) -> Unit,
+        onTranslatedAudioSentenceEnd: () -> Unit = {},
     )
 }

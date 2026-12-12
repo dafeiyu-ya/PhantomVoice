@@ -684,6 +684,18 @@ class VoiceChangerService : Service() {
                     }
                     stopSelfSafely(keepErrorState = true)
                     return@launch
+                } else if (settings.sceneMode == SceneMode.TRANSLATE &&
+                    settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION &&
+                    !settings.arkTranslation.isConfigured()
+                ) {
+                    PhantomRuntimeHub.update {
+                        it.copy(
+                            runState = EngineRunState.ERROR,
+                            statusMessage = "请先在「设置 → 翻译引擎」填写火山方舟 API Key",
+                        )
+                    }
+                    stopSelfSafely(keepErrorState = true)
+                    return@launch
                 }
             }
 
@@ -1140,6 +1152,7 @@ class VoiceChangerService : Service() {
                     remoteListenEnabled = settingsState.value.remoteListenEnabled,
                     remoteSpeakTranslation = settingsState.value.remoteSpeakTranslation,
                     subtitleOverlayTouchLocked = settingsState.value.subtitleOverlayTouchLocked,
+                    overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
                     headsetConnected = currentHeadset,
                     bridgeBackendMode = settingsState.value.bridgeBackendMode,
                     statusMessage = "已停止（AudioPolicy 已注销，零残留）",
@@ -1332,56 +1345,56 @@ class VoiceChangerService : Service() {
 
         fun stop(context: Context) {
             val intent = Intent(context, VoiceChangerService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun switchMode(context: Context, mode: VoiceMode) {
             val intent = Intent(context, VoiceChangerService::class.java)
                 .setAction(ACTION_SET_MODE)
                 .putExtra(EXTRA_MODE, mode.name)
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun switchSceneMode(context: Context, sceneMode: SceneMode) {
             val intent = Intent(context, VoiceChangerService::class.java)
                 .setAction(ACTION_SET_SCENE_MODE)
                 .putExtra(EXTRA_SCENE_MODE, sceneMode.name)
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun startRecordClip(context: Context) {
-            context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_START))
+            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_START)) }
         }
 
         fun finishRecordClip(context: Context) {
-            context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_FINISH))
+            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_FINISH)) }
         }
 
         fun cancelRecordClip(context: Context) {
-            context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_CANCEL))
+            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_CANCEL)) }
         }
 
         fun synthesizeTextClip(context: Context, text: String) {
             val intent = Intent(context, VoiceChangerService::class.java)
                 .setAction(ACTION_SYNTHESIZE_TEXT)
                 .putExtra(EXTRA_TEXT, text)
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun previewStagedClip(context: Context) {
-            context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_PREVIEW_STAGED))
+            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_PREVIEW_STAGED)) }
         }
 
         fun injectStagedClip(context: Context) {
-            context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_INJECT_STAGED))
+            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_INJECT_STAGED)) }
         }
 
         fun rearmStagedClip(context: Context) {
-            context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_REARM_STAGED))
+            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_REARM_STAGED)) }
         }
 
         fun clearStagedClip(context: Context) {
-            context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_CLEAR_STAGED))
+            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_CLEAR_STAGED)) }
         }
     }
 }

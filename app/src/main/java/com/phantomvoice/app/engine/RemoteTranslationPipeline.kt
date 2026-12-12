@@ -4,6 +4,7 @@ import android.util.Log
 import com.phantomvoice.app.bridge.PcmMath
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
+import com.phantomvoice.app.doubao.ClauseSplitMode
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
 import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
 import com.phantomvoice.app.translation.RealtimeSpeechTranslationEngine
@@ -13,7 +14,6 @@ import com.phantomvoice.app.translation.TranslationLanguages
 import com.phantomvoice.app.translation.TranslationRequest
 import com.phantomvoice.app.translation.VolcArkTranslationEngine
 import com.phantomvoice.app.translation.VolcLiveInterpret2Engine
-import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -55,8 +55,13 @@ class RemoteTranslationPipeline(
     val metrics: StateFlow<RemoteTranslationMetrics> = _metrics.asStateFlow()
 
     private val ttsPool = DoubaoTtsConnectionPool()
-    // 沿用经蓝牙 SCO / A2DP 实机验证的 120ms 唤醒静音 + 100ms 预缓冲，并在 VoIP 通话态自动切入 SCO 通话输出轨
+    // 搭配上游 400ms 自适应流式防抖缓冲，使用 80ms 蓝牙唤醒静音 + 650ms 流式空闲收尾窗口，
+    // 兼顾流式低延迟与蓝牙 SCO/A2DP 零误停不断音
     private val remoteVoicePlayer = LocalMonitorPlayer(
+        leadSilenceMs = 80,
+        prebufferMs = 40,
+        prebufferMaxWaitMs = 60L,
+        idlePauseTimeoutMs = 650L,
         isCommunicationMode = isCommunicationMode,
     )
     private var mainJob: Job? = null
@@ -90,34 +95,50 @@ class RemoteTranslationPipeline(
                 }
                 val ttsConfig = cfg.effectiveTtsConfig()
                 if (!ttsConfig.isConfigured()) continue
-                val buf = ByteArrayOutputStream(64 * 1024)
+                var streamedBytes = 0
+                val prebuffer = AdaptiveStreamPrebuffer(
+                    targetBytes = REMOTE_STREAM_PREBUFFER_BYTES,
+                    maxTotalBytes = MAX_REMOTE_SPEAK_BYTES,
+                    onEmit = { pcm ->
+                        val live = settingsFlow.value
+                        if (pcm.isNotEmpty() &&
+                            live.sceneMode == SceneMode.TRANSLATE &&
+                            live.remoteListenEnabled &&
+                            live.remoteSpeakTranslation &&
+                            headsetConnectedFlow.value
+                        ) {
+                            streamedBytes += pcm.size
+                            remoteVoicePlayer.write24kMono(pcm)
+                        }
+                    },
+                )
                 try {
-                    // 整句攒齐后一次性写入本地播放器，彻底杜绝豆包 3.0 分片 300~600ms 抖动触发 260ms 误 pause/吞音；
-                    // 搭配开口预热 ttsPool 长连接，兼顾低延迟与蓝牙 SCO 100% 丝滑不断音。
+                    // 流式起播 + 400ms 防抖水位：攒够 400ms 即刻直推本地耳机，后续分片 0 等待续播，
+                    // 搭配 650ms 空闲收尾阈值与预热 ttsPool 长连接，兼顾极速首字与蓝牙 SCO 不断音。
                     ttsPool.synthesizeStream(
                         config = ttsConfig,
                         speakerId = cfg.speakerId,
                         text = text,
                         onAudio24k = { chunk ->
-                            if (buf.size() + chunk.size <= MAX_REMOTE_SPEAK_BYTES) {
-                                buf.write(chunk)
+                            val live = settingsFlow.value
+                            if (live.sceneMode == SceneMode.TRANSLATE &&
+                                live.remoteListenEnabled &&
+                                live.remoteSpeakTranslation &&
+                                headsetConnectedFlow.value
+                            ) {
+                                prebuffer.push(chunk)
                             }
                         },
                     )
-                    val pcm = buf.toByteArray()
-                    val live = settingsFlow.value
-                    if (pcm.isNotEmpty() &&
-                        live.sceneMode == SceneMode.TRANSLATE &&
-                        live.remoteListenEnabled &&
-                        live.remoteSpeakTranslation &&
-                        headsetConnectedFlow.value
-                    ) {
-                        Log.i(TAG, "REMOTE_SPEAK_PLAY bytes=${pcm.size} chars=${text.length}")
-                        remoteVoicePlayer.write24kMono(pcm)
+                    prebuffer.finish()
+                    if (streamedBytes > 0) {
+                        Log.i(TAG, "REMOTE_SPEAK_STREAM_DONE bytes=$streamedBytes chars=${text.length}")
                     }
                 } catch (ce: CancellationException) {
+                    prebuffer.reset()
                     throw ce
                 } catch (t: Throwable) {
+                    prebuffer.reset()
                     Log.w(TAG, "REMOTE_TTS_ERR: ${t.message}")
                     _metrics.value = _metrics.value.copy(
                         lastError = "对方译文播报失败：${t.message ?: "合成异常"}",
@@ -220,8 +241,15 @@ class RemoteTranslationPipeline(
                         prewarmDownlinkTtsIfNeeded(settings)
                     }
 
+                    val isAst2 = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
                     val silenceCloseMs = (settings.endpointSilenceMs + 180).coerceAtLeast(380).toLong()
-                    val silenceCloseFrames = (silenceCloseMs / FRAME_MS).toInt().coerceAtLeast(19)
+                    // 同传 2.0 在目标应用持续有音轨流时保持 4 秒热尾窗（连续对话 0 握手）；
+                    // 若目标应用完全停播（frame == null）仍按 silenceCloseMs 及时收句，不挂死尾句。
+                    val silenceCloseFrames = if (isAst2) {
+                        (AST2_REMOTE_WARM_TAIL_MS / FRAME_MS).toInt()
+                    } else {
+                        (silenceCloseMs / FRAME_MS).toInt().coerceAtLeast(19)
+                    }
 
                     if (frame == null) {
                         // 仅在连续 >= 180ms 真正无新帧（远大于 AudioFlinger 实测 41ms 正常批次抖动）时才视为目标 App 停流：
@@ -246,8 +274,10 @@ class RemoteTranslationPipeline(
 
                     lastFrameAtMs = now
                     val rms = PcmMath.computeRmsPcm16Le(frame)
-                    val threshold = minOf(settings.vadRmsThreshold, REMOTE_MAX_VAD_RMS).coerceAtLeast(REMOTE_MIN_VAD_RMS)
-                    val isSpeech = rms >= threshold
+                    // 下行纯数字内录与用户环境物理麦彻底解耦：独立起音 220 + 维持迟滞 130，不吞轻声尾音
+                    val isSpeechOnset = rms >= REMOTE_VAD_ONSET_RMS
+                    val isSpeechSustain = rms >= REMOTE_VAD_SUSTAIN_RMS
+                    val isSpeech = if (activeTurnCh == null) isSpeechOnset else isSpeechSustain
                     if (isSpeech) {
                         lastRemoteSpeechAtMs = now
                     }
@@ -321,13 +351,25 @@ class RemoteTranslationPipeline(
             val mode = if (settings.remoteSpeakTranslation && headsetConnectedFlow.value) "s2s" else "s2t"
             activeTurnJob = scope.launch(Dispatchers.IO) {
                 _metrics.value = _metrics.value.copy(listeningActive = true, lastError = "")
+                val astPrebuffer = AdaptiveStreamPrebuffer(
+                    targetBytes = REMOTE_STREAM_PREBUFFER_BYTES,
+                    maxTotalBytes = MAX_REMOTE_SPEAK_BYTES,
+                    onEmit = { pcm ->
+                        if (settingsFlow.value.remoteSpeakTranslation &&
+                            headsetConnectedFlow.value &&
+                            pcm.isNotEmpty()
+                        ) {
+                            remoteVoicePlayer.write24kMono(pcm)
+                        }
+                    },
+                )
                 try {
                     liveInterpret2Engine.runSession(
                         sourceLang = remoteSrc,
                         targetLang = remoteTgt,
                         audioFrames16k = audioCh,
                         mode = mode,
-                        streamAudioChunks = false,
+                        streamAudioChunks = true,
                         onSourceSubtitle = { src ->
                             if (src.isNotEmpty()) {
                                 _metrics.value = _metrics.value.copy(sourceSubtitle = src)
@@ -343,16 +385,22 @@ class RemoteTranslationPipeline(
                                 headsetConnectedFlow.value &&
                                 pcm24k.isNotEmpty()
                             ) {
-                                remoteVoicePlayer.write24kMono(pcm24k)
+                                astPrebuffer.push(pcm24k)
                             }
+                        },
+                        onTranslatedAudioSentenceEnd = {
+                            astPrebuffer.finish()
                         },
                     )
                 } catch (ce: CancellationException) {
+                    astPrebuffer.reset()
                     throw ce
                 } catch (t: Throwable) {
+                    astPrebuffer.reset()
                     Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
                     _metrics.value = _metrics.value.copy(lastError = t.message ?: "对方语音同传失败")
                 } finally {
+                    astPrebuffer.finish()
                     if (activeTurnCh === audioCh) {
                         activeTurnCh = null
                         _metrics.value = _metrics.value.copy(listeningActive = false)
@@ -412,7 +460,7 @@ class RemoteTranslationPipeline(
                     config = asrConfig,
                     audioFrames = audioCh,
                     endpointSilenceMs = settings.endpointSilenceMs,
-                    enableIncrementalSplit = false,
+                    splitMode = ClauseSplitMode.STRONG_PUNCT_ONLY,
                     onPreview = { text ->
                         val cleaned = text.trim()
                         if (cleaned.isNotEmpty()) {
@@ -502,11 +550,13 @@ class RemoteTranslationPipeline(
         private const val FRAME_POLL_TIMEOUT_MS = 180L
         private const val IDLE_SPEECH_RESET_MS = 260L
         private const val PRE_ROLL_FRAMES = 20 // 400ms
-        private const val START_SPEECH_FRAMES = 4 // 80ms
+        private const val START_SPEECH_FRAMES = 3 // 60ms
         private const val MAX_TURN_MS = 20_000L // 收紧单回合上限，避免游戏持续背景音/枪声长拖流计费
-        private const val REMOTE_MIN_VAD_RMS = 160
-        private const val REMOTE_MAX_VAD_RMS = 320
+        private const val AST2_REMOTE_WARM_TAIL_MS = 3_000L // 同传 2.0 连续听译 3 秒热尾窗
+        private const val REMOTE_VAD_ONSET_RMS = 220 // 下行纯数字内录独立起音门限
+        private const val REMOTE_VAD_SUSTAIN_RMS = 130 // 下行发言态维持迟滞门限
         private const val REMOTE_ECHO_TAIL_GUARD_MS = 350L
+        private const val REMOTE_STREAM_PREBUFFER_BYTES = 24_000 * 2 * 400 / 1000 // 400ms 起播防抖水位（19,200B）
         private const val MAX_REMOTE_SPEAK_BYTES = 24_000 * 2 * 25
     }
 }

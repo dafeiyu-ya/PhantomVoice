@@ -7,7 +7,10 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -51,8 +54,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -64,7 +65,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -134,6 +137,7 @@ internal fun SettingsTab(
     val isTranslationConfigured = settings.isActiveTranslationConfigured()
 
     // 仅在首次进入时决定默认折叠态，避免用户输入第 1 个字符时卡片突然自动合上
+    var acousticsExpanded by remember { mutableStateOf(false) }
     var apiExpanded by remember { mutableStateOf(!isApiConfigured) }
     var arkExpanded by remember { mutableStateOf(false) }
 
@@ -457,87 +461,288 @@ internal fun SettingsTab(
             }
         }
 
-        // 02 · 声学与收音
+        // 02 · 声学与收音（默认折叠极简摘要，点开为人话三档场景预设，零工程师术语）
         Column {
+            val micPresetIdx = when {
+                settings.vadRmsThreshold <= 265 -> 0
+                settings.vadRmsThreshold <= 400 -> 1
+                else -> 2
+            }
+            val micEnvLabel = when (micPresetIdx) {
+                0 -> "灵敏"
+                1 -> "均衡"
+                else -> "抗噪"
+            }
+            val pacePresetIdx = when {
+                settings.endpointSilenceMs <= 340 -> 0
+                settings.endpointSilenceMs <= 520 -> 1
+                else -> 2
+            }
+            val paceLabel = when (pacePresetIdx) {
+                0 -> "极速"
+                1 -> "标准"
+                else -> "从容"
+            }
+            val engineRunning = runtime.runState == EngineRunState.RUNNING
+            val micTriggeredNow = engineRunning &&
+                (runtime.metrics.vadSpeaking || runtime.telemetry.micRms >= settings.vadRmsThreshold)
+
             SectionEyebrow("02 · 声学与收音")
             PaperCard(contentPadding = PaddingValues(0.dp)) {
-                // 实时断句停顿时间
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .heightIn(min = 60.dp)
+                        .warmTapClickable(pressedScale = 0.99f, pressedAlpha = 0.82f) {
+                            acousticsExpanded = !acousticsExpanded
+                        }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("实时断句停顿时间", color = InkMain, fontSize = 14.sp)
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(PaperLinen)
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        listOf(300, 400, 600, 800).forEach { ms ->
-                            val sel = settings.endpointSilenceMs == ms
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) PaperSheet else Color.Transparent)
-                                    .border(
-                                        0.6.dp,
-                                        if (sel) Hairline else Color.Transparent,
-                                        RoundedCornerShape(8.dp),
-                                    )
-                                    .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
-                                        onUpdate { it.copy(endpointSilenceMs = ms) }
-                                    }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    "${ms}ms",
-                                    color = if (sel) Terracotta else InkSub,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                CardInsetDivider()
-
-                // 开麦触发门限
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("开麦触发门限（VAD RMS）", color = InkMain, fontSize = 14.sp)
-                        Text(
-                            "${settings.vadRmsThreshold}",
-                            color = Terracotta,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        engineRunning && runtime.telemetry.silenced -> Rust
+                                        micTriggeredNow -> Terracotta
+                                        else -> Sage
+                                    },
+                                ),
                         )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "收音与断句",
+                                color = InkMain,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = if (acousticsExpanded) {
+                                    "默认已适配大多数场景，可按环境噪音与语速微调"
+                                } else {
+                                    "${micEnvLabel}收音 · ${paceLabel}节奏 · 点击微调"
+                                },
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    Slider(
-                        value = settings.vadRmsThreshold.toFloat(),
-                        onValueChange = { v -> onUpdate { it.copy(vadRmsThreshold = v.toInt()) } },
-                        valueRange = 120f..1000f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = Terracotta,
-                            activeTrackColor = Terracotta,
-                            inactiveTrackColor = PaperLinen,
-                        ),
+                    Icon(
+                        imageVector = if (acousticsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = InkFaint,
+                        modifier = Modifier.size(19.dp),
                     )
-                    Text("安静室内推荐 280~380，嘈杂环境可适当调高", color = InkFaint, fontSize = 11.5.sp)
+                }
+
+                AnimatedVisibility(visible = acousticsExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 1. 环境收音（三档人话预设 + 运行中微电平反馈条）
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("环境收音", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                if (engineRunning) {
+                                    Text(
+                                        text = when {
+                                            runtime.telemetry.silenced -> "麦克风被系统静音"
+                                            micTriggeredNow -> "正在收音"
+                                            else -> "环境安静"
+                                        },
+                                        color = when {
+                                            runtime.telemetry.silenced -> Rust
+                                            micTriggeredNow -> Terracotta
+                                            else -> InkFaint
+                                        },
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (micTriggeredNow) FontWeight.Medium else FontWeight.Normal,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(PaperLinen)
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                listOf(
+                                    Triple(0, "灵敏", 220),
+                                    Triple(1, "均衡", 320),
+                                    Triple(2, "抗噪", 480),
+                                ).forEach { (idx, label, rmsValue) ->
+                                    val sel = micPresetIdx == idx
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (sel) PaperSheet else Color.Transparent)
+                                            .border(
+                                                0.6.dp,
+                                                if (sel) Hairline else Color.Transparent,
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
+                                                onUpdate { it.copy(vadRmsThreshold = rmsValue) }
+                                            }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (sel) Terracotta else InkSub,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                        )
+                                    }
+                                }
+                            }
+                            if (engineRunning) {
+                                val meterScale = 900f
+                                val rawFraction = (runtime.telemetry.micRms / meterScale).coerceIn(0f, 1f)
+                                val animatedLevel by animateFloatAsState(
+                                    targetValue = rawFraction,
+                                    animationSpec = tween(durationMillis = 120),
+                                    label = "micMeterLevel",
+                                )
+                                val thresholdFraction = (settings.vadRmsThreshold / meterScale).coerceIn(0.08f, 0.92f)
+                                Canvas(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp),
+                                ) {
+                                    val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                                    drawRoundRect(
+                                        color = PaperLinen,
+                                        cornerRadius = radius,
+                                    )
+                                    val fillW = (size.width * animatedLevel).coerceAtLeast(0f)
+                                    if (fillW > 0.5f) {
+                                        drawRoundRect(
+                                            color = if (micTriggeredNow) Terracotta else Sage.copy(alpha = 0.75f),
+                                            size = Size(fillW, size.height),
+                                            cornerRadius = radius,
+                                        )
+                                    }
+                                    val tickX = size.width * thresholdFraction
+                                    drawLine(
+                                        color = InkSub.copy(alpha = 0.55f),
+                                        start = Offset(tickX, 0f),
+                                        end = Offset(tickX, size.height),
+                                        strokeWidth = 2.dp.toPx(),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "安静室内选灵敏，周围有风扇或人声选抗噪",
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 2. 说话断句节奏（三档人话预设）
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("说话断句节奏", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(PaperLinen)
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                listOf(
+                                    Triple(0, "极速", 300),
+                                    Triple(1, "标准", 400),
+                                    Triple(2, "从容", 700),
+                                ).forEach { (idx, label, msValue) ->
+                                    val sel = pacePresetIdx == idx
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (sel) PaperSheet else Color.Transparent)
+                                            .border(
+                                                0.6.dp,
+                                                if (sel) Hairline else Color.Transparent,
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
+                                                onUpdate { it.copy(endpointSilenceMs = msValue) }
+                                            }
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (sel) Terracotta else InkSub,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "急促报点选极速，慢语速防截断选从容（同声传译 2.0 自动断句）",
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 3. 长句边说边变开关
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text("长句边说边变", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = "实时对话中提前出声，关闭则等整句说完再变",
+                                    color = InkFaint,
+                                    fontSize = 11.5.sp,
+                                )
+                            }
+                            Switch(
+                                checked = settings.realtimeIncrementalEnabled,
+                                onCheckedChange = { on -> onUpdate { it.copy(realtimeIncrementalEnabled = on) } },
+                                colors = warmSwitchColors(),
+                            )
+                        }
+                    }
                 }
             }
         }

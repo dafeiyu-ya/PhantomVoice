@@ -5,11 +5,65 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Process
 import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
+import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+
+/**
+ * 自适应流式音频起播防抖缓冲（24kHz 单声道 16-bit PCM）：
+ * - 在流式合成刚吐出首批分片时先攒满 [targetBytes]（推荐 400ms = 19,200 字节）再一次性放行开播，
+ *   之后同一句的后续分片全部零等待直通输出；
+ * - 若整句短于防抖水位，在收到句末信号调用 [finish] 时立刻放出，杜绝短句额外干等。
+ */
+internal class AdaptiveStreamPrebuffer(
+    private val targetBytes: Int,
+    private val maxTotalBytes: Int = Int.MAX_VALUE,
+    private val onEmit: (ByteArray) -> Unit,
+) {
+    private val holdBuf = ByteArrayOutputStream(targetBytes.coerceAtLeast(4096))
+    private var released = false
+    private var totalAcceptedBytes = 0
+
+    fun push(chunk: ByteArray) {
+        if (chunk.isEmpty()) return
+        val remaining = (maxTotalBytes - totalAcceptedBytes).coerceAtLeast(0)
+        if (remaining <= 0) return
+        val slice = if (chunk.size <= remaining) chunk else chunk.copyOf(remaining)
+        totalAcceptedBytes += slice.size
+
+        if (released) {
+            onEmit(slice)
+            return
+        }
+        holdBuf.write(slice)
+        if (holdBuf.size() >= targetBytes) {
+            released = true
+            val ready = holdBuf.toByteArray()
+            holdBuf.reset()
+            if (ready.isNotEmpty()) {
+                onEmit(ready)
+            }
+        }
+    }
+
+    fun finish() {
+        if (!released && holdBuf.size() > 0) {
+            val ready = holdBuf.toByteArray()
+            holdBuf.reset()
+            onEmit(ready)
+        }
+        reset()
+    }
+
+    fun reset() {
+        holdBuf.reset()
+        released = false
+        totalAcceptedBytes = 0
+    }
+}
 
 /**
  * 按字节计量的线程安全有界 PCM 队列（用于实时耳返平滑防抖）：
@@ -99,15 +153,16 @@ internal class ByteBoundedAudioQueue(
 }
 
 /**
- * 异步低延迟本地耳返播放器（用于「实时对话」运行中实时监听）：
- * - 升采样至 48kHz 立体声 + `PERFORMANCE_MODE_LOW_LATENCY` + 240ms 硬件抗抖动缓冲；
- * - 起播前 100ms 抖动预缓冲（最长等 140ms）+ 15 秒字节上限队列，消除网络抖动与长句溢出断音；
- * - 句尾补 160ms 静音排空蓝牙 A2DP 编码缓冲并自动 pause，避免空转 underrun。
+ * 异步低延迟本地耳返 / 译文播报播放器：
+ * - 升采样至 48kHz 立体声 + 320ms 硬件抗抖动缓冲，兼容蓝牙 A2DP/SCO 与有线耳机；
+ * - 配合上游 400ms 流式起播防抖水位，仅保留精简 60~80ms 唤醒静音与 40ms 二次预缓冲，显著压低耳返延迟；
+ * - 放宽流式空闲收尾窗口（480~650ms），彻底避免豆包 3.0 块间抖动触发误 stop 吞音。
  */
 class LocalMonitorPlayer(
     private val leadSilenceMs: Int = DEFAULT_LEAD_SILENCE_MS,
     private val prebufferMs: Int = DEFAULT_PREBUFFER_MS,
     private val prebufferMaxWaitMs: Long = DEFAULT_PREBUFFER_MAX_WAIT_MS,
+    private val idlePauseTimeoutMs: Long = DEFAULT_IDLE_PAUSE_TIMEOUT_MS,
     private val isCommunicationMode: () -> Boolean = { false },
 ) {
     private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
@@ -162,8 +217,8 @@ class LocalMonitorPlayer(
             var playing = false
             try {
                 while (running.get()) {
-                    // 句尾空等 260ms 即补尾静音并优雅 stop()（播净硬件缓冲内全部剩余语音，绝不调 flush() 冲丢尾字）
-                    val chunk = queue.poll(if (playing) IDLE_PAUSE_TIMEOUT_MS else 250L)
+                    // 句尾空等满 idlePauseTimeoutMs 即补尾静音并优雅 stop()（播净硬件缓冲内全部剩余语音，绝不调 flush() 冲丢尾字）
+                    val chunk = queue.poll(if (playing) idlePauseTimeoutMs else 250L)
                     if (chunk == null) {
                         if (playing) {
                             activeTrack?.let { t ->
@@ -292,10 +347,10 @@ class LocalMonitorPlayer(
         // 24kHz 单声道 16-bit PCM = 48,000 bytes/s
         private const val PCM_24K_BYTES_PER_SEC = 24_000 * 2
         private const val MAX_QUEUE_24K_BYTES = PCM_24K_BYTES_PER_SEC * 15 // 最多容纳 15 秒缓冲，绝不因分片过多丢字
-        private const val DEFAULT_LEAD_SILENCE_MS = 120
-        private const val DEFAULT_PREBUFFER_MS = 100
-        private const val DEFAULT_PREBUFFER_MAX_WAIT_MS = 140L
-        private const val IDLE_PAUSE_TIMEOUT_MS = 260L
+        private const val DEFAULT_LEAD_SILENCE_MS = 60
+        private const val DEFAULT_PREBUFFER_MS = 40
+        private const val DEFAULT_PREBUFFER_MAX_WAIT_MS = 60L
+        private const val DEFAULT_IDLE_PAUSE_TIMEOUT_MS = 480L
         private const val MONITOR_HW_BUFFER_BYTES = 48_000 * 2 * 2 * 320 / 1000 // 320ms @ 48k stereo
     }
 }

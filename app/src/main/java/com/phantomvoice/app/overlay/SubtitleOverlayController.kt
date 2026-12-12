@@ -74,7 +74,7 @@ class SubtitleOverlayController(
             params.width = minOf((bounds.width() * 0.88f).toInt(), dpInt(380f))
             val minY = dpInt(36f)
             val maxY = (bounds.height() * 0.78f).toInt().coerceAtLeast(minY)
-            params.y = params.y.coerceIn(minY, maxY)
+            params.y = loadSavedSubtitleY(bounds).coerceIn(minY, maxY)
             runCatching { wm.updateViewLayout(root, params) }
         }
     }
@@ -166,7 +166,7 @@ class SubtitleOverlayController(
     private fun showOnMain() {
         if (shown) return
         val bounds = screenBounds()
-        val savedY = prefs.getInt(KEY_SUBTITLE_Y, (bounds.height() * 0.14f).toInt())
+        val savedY = loadSavedSubtitleY(bounds)
 
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -260,7 +260,7 @@ class SubtitleOverlayController(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (dragged) {
-                        prefs.edit().putInt(KEY_SUBTITLE_Y, params.y).apply()
+                        saveSubtitleY(screenBounds(), params.y)
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         onRequestLock()
                     }
@@ -309,12 +309,34 @@ class SubtitleOverlayController(
 
     private fun screenBounds(): Rect = wm.currentWindowMetrics.bounds
 
+    private fun subtitleYKey(bounds: Rect): String =
+        if (bounds.width() > bounds.height()) KEY_SUBTITLE_Y_LANDSCAPE else KEY_SUBTITLE_Y_PORTRAIT
+
+    private fun loadSavedSubtitleY(bounds: Rect): Int {
+        val key = subtitleYKey(bounds)
+        val defaultY = (bounds.height() * if (bounds.width() > bounds.height()) 0.09f else 0.14f).toInt()
+        if (prefs.contains(key)) {
+            return prefs.getInt(key, defaultY)
+        }
+        return if (bounds.width() <= bounds.height() && prefs.contains(KEY_SUBTITLE_Y)) {
+            prefs.getInt(KEY_SUBTITLE_Y, defaultY)
+        } else {
+            defaultY
+        }
+    }
+
+    private fun saveSubtitleY(bounds: Rect, yPx: Int) {
+        prefs.edit().putInt(subtitleYKey(bounds), yPx).apply()
+    }
+
     private fun dp(v: Float): Float = v * density
     private fun dpInt(v: Float): Int = (v * density + 0.5f).toInt()
 
     companion object {
         private const val PREFS_NAME = "phantomvoice_subtitle_overlay"
         private const val KEY_SUBTITLE_Y = "subtitle_y_px"
+        private const val KEY_SUBTITLE_Y_PORTRAIT = "subtitle_y_portrait_px"
+        private const val KEY_SUBTITLE_Y_LANDSCAPE = "subtitle_y_landscape_px"
         private const val AUTO_FADE_MS = 10_000L
 
         private const val LOCKED_FLAGS =

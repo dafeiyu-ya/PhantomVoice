@@ -6,7 +6,7 @@
 
 </div>
 
-> 本文档严格对应 **v2.2.0** 最新代码实现，面向希望理解零 Hook 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
+> 本文档严格对应 **v2.2.1** 最新代码实现，面向希望理解零 Hook 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
 
 ---
 
@@ -125,7 +125,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    M["物理麦克风 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\n能量 VAD + 400ms 开口预卷 + 外放回声门控"]
+    M["物理麦克风 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\n双门限迟滞 VAD + 400ms 开口预卷 + 外放回声门控"]
     VAD -->|"原声透传"| INJ["AudioBridgeHost\n24k/16k → 48kHz 注入"]
     VAD -->|"闭麦静音"| SIL["静音 / 舒适底噪"]
     VAD -->|"实时对话 / 录音发送"| ASR["豆包流式 ASR\nBigModel Async"]
@@ -138,7 +138,7 @@ flowchart TD
 
     VAD -->|"实时翻译 · 引擎 B（同传 2.0）"| AST["VolcLiveInterpret2Engine\n纯 Protobuf 端到端原声复刻\nFloat32 → PCM16 本地转码"]
 
-    TTS --> PACE["整句缓冲 + 40ms 节拍泵送"]
+    TTS --> PACE["400ms 自适应流式起播 + 40ms 节拍泵送"]
     AST --> PACE
     PACE --> INJ
     PACE -. "可选（耳机硬保护）" .-> MON["LocalMonitorPlayer\n低延迟耳返"]

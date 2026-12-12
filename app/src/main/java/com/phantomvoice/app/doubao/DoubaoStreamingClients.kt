@@ -22,13 +22,26 @@ import okhttp3.Request
 import org.json.JSONObject
 
 /**
- * 实时增量分句发射器（用于「实时对话模式」边说边变）：
- * - 在豆包 ASR 尚未等到停顿定稿前，监测实时预览文本中的自然标点断句（`，。！？；,.!?;`）或长句稳定前缀；
- * - 一旦某分句之后已继续吐出至少 2 个稳定后续字符，立刻将该分句提前推给 TTS 长连接合成，
- *   让对方在你话音未落时就开始听到变声，将实时对话主观延迟压低 40%~50%；
+ * ASR 实时增量分句模式：
+ * - [NONE]：仅按服务端 `definite=true` 与收尾归集（适合「录音发送」整段合成）。
+ * - [STRONG_PUNCT_ONLY]：仅在句末强标点（`。！？.!?`）且确认稳定后提前切分，绝不在逗号处硬切（适合「实时翻译」连说多句，兼顾低延迟与外语语序完整）。
+ * - [FULL_INCREMENTAL]：支持逗号/句末标点与无标点长句稳定前缀提前切分（适合「实时对话」极限边说边变）。
+ */
+enum class ClauseSplitMode {
+    NONE,
+    STRONG_PUNCT_ONLY,
+    FULL_INCREMENTAL,
+}
+
+/**
+ * 实时增量分句发射器：
+ * - 在豆包 ASR 尚未等到停顿定稿前，监测实时预览文本中的自然标点断句或长句稳定前缀；
+ * - 一旦某分句之后已继续吐出至少 2 个稳定后续字符，立刻将该分句提前推给下游翻译/TTS；
  * - 句末收尾时通过无标点字符偏移精确提取剩余尾部，杜绝重复播报或吞尾字。
  */
-internal class IncrementalClauseEmitter {
+internal class IncrementalClauseEmitter(
+    private val strongPunctOnly: Boolean = false,
+) {
     private var emittedCleanCount = 0
     private var lastCandidatePrefix = ""
     private var candidateStableTicks = 0
@@ -42,10 +55,18 @@ internal class IncrementalClauseEmitter {
         val remainder = sliceAfterCleanChars(full, emittedCleanCount)
         if (remainder.isEmpty()) return null
 
+        val punctSet = if (strongPunctOnly) STRONG_PUNCTUATION else CLAUSE_PUNCTUATION
         // 策略 1：标点边界提前发（标点前 >= 4 个有效字，且标点后已有 >= 2 个后续有效字确认不再回改）
         var splitIdx = -1
         for (i in remainder.indices) {
-            if (remainder[i] in CLAUSE_PUNCTUATION) {
+            val ch = remainder[i]
+            if (ch in punctSet) {
+                // 避免把小数点或版本号（如 3.5 / 2.0）误判为英语句号
+                if (ch == '.' && i > 0 && i + 1 < remainder.length &&
+                    remainder[i - 1].isDigit() && remainder[i + 1].isDigit()
+                ) {
+                    continue
+                }
                 val beforeClean = countCleanChars(remainder.substring(0, i + 1))
                 val afterClean = countCleanChars(remainder.substring(i + 1))
                 if (beforeClean >= MIN_PUNCT_CLAUSE_CHARS && afterClean >= MIN_CONFIRM_TRAILING_CHARS) {
@@ -64,7 +85,11 @@ internal class IncrementalClauseEmitter {
             }
         }
 
-        // 策略 2：无标点长句兜底（连续快说超过 18 字且前 12 字跨帧稳定，提前切分防止干等）
+        if (strongPunctOnly) {
+            return null
+        }
+
+        // 策略 2：无标点长句兜底（仅 FULL_INCREMENTAL 启用，连续快说超过 18 字且前 12 字跨帧稳定，提前切分防止干等）
         val remCleanLen = countCleanChars(remainder)
         if (remCleanLen >= LONG_CLAUSE_TRIGGER_CHARS) {
             val stableSlice = takeCleanChars(remainder, LONG_CLAUSE_EMIT_CHARS).trim()
@@ -105,6 +130,7 @@ internal class IncrementalClauseEmitter {
 
     companion object {
         private val CLAUSE_PUNCTUATION = setOf('，', '。', '！', '？', '；', ',', '.', '!', '?', ';')
+        private val STRONG_PUNCTUATION = setOf('。', '！', '？', '.', '!', '?')
         private const val MIN_PUNCT_CLAUSE_CHARS = 4
         private const val MIN_CONFIRM_TRAILING_CHARS = 2
         private const val LONG_CLAUSE_TRIGGER_CHARS = 18
@@ -366,15 +392,16 @@ object DoubaoStreamingClients {
     private const val TTS_SINGLE_TURN_TIMEOUT_MS = 20_000L
 
     /**
-     * 豆包大模型流式 ASR（带 3.5s 收尾看门狗 + 可选实时增量提前分句）：
-     * - `enableIncrementalSplit = true`（实时对话模式）：句中遇到自然标点或稳定长短语即立刻推送 [onDefiniteClause]，边说边变；
-     * - `enableIncrementalSplit = false`（录音发送模式）：仅按服务端 `definite = true` 整句归集，保证上下文纠错最准确。
+     * 豆包大模型流式 ASR（带 3.5s 收尾看门狗 + 分级增量提前分句）：
+     * - [ClauseSplitMode.FULL_INCREMENTAL]（实时对话）：标点与稳定长短语即刻推送，边说边变；
+     * - [ClauseSplitMode.STRONG_PUNCT_ONLY]（实时翻译）：仅在句末强标点安全切分，兼顾连说低延迟与外语语序完整；
+     * - [ClauseSplitMode.NONE]（录音发送）：仅按服务端 `definite = true` 整句归集。
      */
     suspend fun runAsrStream(
         config: DoubaoEndpointConfig,
         audioFrames: ReceiveChannel<ByteArray>,
         endpointSilenceMs: Int,
-        enableIncrementalSplit: Boolean = false,
+        splitMode: ClauseSplitMode = ClauseSplitMode.NONE,
         onPreview: (String) -> Unit,
         onDefiniteClause: suspend (String) -> Unit,
     ): String = withTimeout(ASR_MAX_SESSION_MS) {
@@ -414,14 +441,15 @@ object DoubaoStreamingClients {
                 val finalSent = AtomicBoolean(false)
                 val postFinalWatchdog = CompletableDeferred<Unit>()
 
+                // 零滞后实时发包：每帧立即送出，通道关闭时发送空尾包标明 isFinal=true，消除额外 20ms 滞后
                 val sender = launch {
-                    var pending: ByteArray? = null
                     for (chunk in audioFrames) {
-                        pending?.let { socket.sendBinary(DoubaoAsrCodec.audio(it, isFinal = false)) }
-                        pending = chunk
+                        if (chunk.isNotEmpty()) {
+                            socket.sendBinary(DoubaoAsrCodec.audio(chunk, isFinal = false))
+                        }
                     }
                     runCatching {
-                        socket.sendBinary(DoubaoAsrCodec.audio(pending ?: ByteArray(0), isFinal = true))
+                        socket.sendBinary(DoubaoAsrCodec.audio(ByteArray(0), isFinal = true))
                     }
                     finalSent.set(true)
                     postFinalWatchdog.complete(Unit)
@@ -438,7 +466,11 @@ object DoubaoStreamingClients {
                 var latestFullText = ""
                 var emittedUtteranceCount = 0
                 val emittedPrefixBuilder = StringBuilder()
-                val incrementalEmitter = if (enableIncrementalSplit) IncrementalClauseEmitter() else null
+                val incrementalEmitter = when (splitMode) {
+                    ClauseSplitMode.NONE -> null
+                    ClauseSplitMode.STRONG_PUNCT_ONLY -> IncrementalClauseEmitter(strongPunctOnly = true)
+                    ClauseSplitMode.FULL_INCREMENTAL -> IncrementalClauseEmitter(strongPunctOnly = false)
+                }
 
                 try {
                     for (bytes in socket.messages) {

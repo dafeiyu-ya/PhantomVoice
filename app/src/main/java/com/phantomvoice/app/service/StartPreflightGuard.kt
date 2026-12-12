@@ -49,13 +49,15 @@ object StartPreflightGuard {
 
         val usingStandaloneAst2 = settings.sceneMode == SceneMode.TRANSLATE &&
             settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
+        val usingArkTranslate = settings.sceneMode == SceneMode.TRANSLATE &&
+            settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
         if (settings.voiceMode == VoiceMode.AI_CHANGE) {
-            val configured = if (usingStandaloneAst2) {
+            val speechConfigured = if (usingStandaloneAst2) {
                 settings.effectiveLiveInterpret2Config().isConfigured()
             } else {
                 settings.effectiveAsrConfig().isConfigured() && settings.effectiveTtsConfig().isConfigured()
             }
-            if (!configured) {
+            if (!speechConfigured) {
                 val hint = if (usingStandaloneAst2) {
                     "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填写火山引擎 API Key 后再启动。"
                 } else {
@@ -64,6 +66,14 @@ object StartPreflightGuard {
                 return StartPreflightBlocker(
                     title = "尚未配置语音服务密钥",
                     message = hint,
+                    primaryLabel = "前往设置",
+                    primaryAction = StartBlockerAction.GO_SETTINGS,
+                )
+            }
+            if (usingArkTranslate && !settings.arkTranslation.isConfigured()) {
+                return StartPreflightBlocker(
+                    title = "尚未配置方舟翻译密钥",
+                    message = "当前实时翻译使用「火山方舟」引擎，请先在「设置 → 04 翻译引擎」填入火山方舟 API Key，或切换为「同声传译 2.0」后再启动。",
                     primaryLabel = "前往设置",
                     primaryAction = StartBlockerAction.GO_SETTINGS,
                 )

@@ -273,6 +273,8 @@ class PhantomMcpToolExecutor(
         }
         val usingStandaloneAst2 = updated.sceneMode == SceneMode.TRANSLATE &&
             updated.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
+        val usingArkTranslate = updated.sceneMode == SceneMode.TRANSLATE &&
+            updated.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
         if (updated.voiceMode == VoiceMode.AI_CHANGE) {
             if (usingStandaloneAst2) {
                 if (!updated.effectiveLiveInterpret2Config().isConfigured()) {
@@ -284,6 +286,11 @@ class PhantomMcpToolExecutor(
             } else if (!updated.effectiveAsrConfig().isConfigured() || !updated.effectiveTtsConfig().isConfigured()) {
                 return McpToolCallResult(
                     text = "无法启动：尚未在幻声AI「设置 → 豆包语音服务」填写火山引擎 API Key（出于安全原因，MCP 不提供密钥写入）。",
+                    isError = true,
+                )
+            } else if (usingArkTranslate && !updated.arkTranslation.isConfigured()) {
+                return McpToolCallResult(
+                    text = "无法启动：当前实时翻译使用「火山方舟」引擎，尚未在幻声AI「设置 → 04 翻译引擎」填写火山方舟 API Key（或先切换为同声传译 2.0）。",
                     isError = true,
                 )
             }
