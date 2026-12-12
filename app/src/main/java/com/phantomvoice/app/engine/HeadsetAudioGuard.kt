@@ -1,0 +1,62 @@
+package com.phantomvoice.app.engine
+
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import com.phantomvoice.app.data.PhantomSettings
+import com.phantomvoice.app.data.SceneMode
+
+/**
+ * 耳机连接检测与外放防回声硬保护策略（单一事实来源）：
+ * - 实时对话 / 实时翻译：未连接耳机时硬禁止开启「耳返」与「对方译文语音播报」，杜绝外放串麦啸叫/循环互译；
+ * - 录音发送：灌注走虚拟声卡且不采物理麦，外放开耳返完全安全无回声，任何状态均允许开启耳返。
+ */
+object HeadsetAudioGuard {
+
+    const val TIP_MONITOR_NEEDS_HEADSET = "请先佩戴耳机 · 外放防回声已禁止开启耳返"
+    const val TIP_REMOTE_SPEAK_NEEDS_HEADSET = "请先佩戴耳机 · 外放防回声已禁止开启语音播报"
+    const val TIP_MONITOR_OPENED = "耳返已开 · 监听你发出的声音"
+
+    fun isHeadsetOutputConnected(audioManager: AudioManager): Boolean {
+        val outputs = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
+            ?: return false
+        return outputs.any { dev ->
+            when (dev.type) {
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                -> true
+                else -> false
+            }
+        }
+    }
+
+    /** 当前场景与耳机状态下是否允许开启「耳返」。 */
+    fun canEnableMonitor(sceneMode: SceneMode, headsetConnected: Boolean): Boolean =
+        sceneMode == SceneMode.RECORD_SEND || headsetConnected
+
+    /** 当前耳机状态下是否允许开启「对方译文语音播报」。 */
+    fun canEnableRemoteSpeak(headsetConnected: Boolean): Boolean = headsetConnected
+
+    /** 代码层硬保护清洗：未连耳机时强制复位实时场景耳返与对方播报。 */
+    fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {
+        if (headsetConnected) return settings
+        val nextMonitor = if (settings.sceneMode == SceneMode.RECORD_SEND) {
+            settings.localMonitorEnabled
+        } else {
+            false
+        }
+        val nextRemoteSpeak = false
+        if (nextMonitor == settings.localMonitorEnabled &&
+            nextRemoteSpeak == settings.remoteSpeakTranslation
+        ) {
+            return settings
+        }
+        return settings.copy(
+            localMonitorEnabled = nextMonitor,
+            remoteSpeakTranslation = nextRemoteSpeak,
+        )
+    }
+}

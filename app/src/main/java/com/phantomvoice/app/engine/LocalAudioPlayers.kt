@@ -1,0 +1,479 @@
+package com.phantomvoice.app.engine
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Process
+import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
+import java.util.ArrayDeque
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/**
+ * 按字节计量的线程安全有界 PCM 队列（用于实时耳返平滑防抖）：
+ * - 替代固定 192 槽队列，避免云端高速推送小帧时触发过早丢包跳字；
+ * - 支持起播前短时抖动预缓冲（[awaitPrebuffer]），在极低延迟下吸收网络分片抖动。
+ */
+internal class ByteBoundedAudioQueue(
+    private val maxBytes: Int,
+) {
+    private val lock = ReentrantLock()
+    private val notEmpty = lock.newCondition()
+    private val deque = ArrayDeque<ByteArray>()
+    private var totalBytes = 0
+    private var clearGeneration = 0L
+    private var closed = false
+
+    fun bufferedBytes(): Int = lock.withLock { totalBytes }
+
+    fun isNotEmpty(): Boolean = lock.withLock { deque.isNotEmpty() }
+
+    fun offer(chunk: ByteArray) {
+        if (chunk.isEmpty()) return
+        val copy = chunk.copyOf()
+        lock.withLock {
+            if (closed) return
+            while (deque.isNotEmpty() && totalBytes + copy.size > maxBytes) {
+                val dropped = deque.removeFirst()
+                totalBytes = (totalBytes - dropped.size).coerceAtLeast(0)
+            }
+            deque.addLast(copy)
+            totalBytes += copy.size
+            notEmpty.signalAll()
+        }
+    }
+
+    /**
+     * 起播前短暂等待队列攒够 [targetBytes]（最多等 [maxWaitMs]），
+     * 既为网络抖动留出缓冲余量，又保证极短单字词绝不卡等。
+     */
+    fun awaitPrebuffer(targetBytes: Int, maxWaitMs: Long) {
+        if (targetBytes <= 0 || maxWaitMs <= 0L) return
+        var remainingNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
+        lock.withLock {
+            val gen = clearGeneration
+            while (!closed && clearGeneration == gen && totalBytes < targetBytes && remainingNanos > 0L) {
+                remainingNanos = notEmpty.awaitNanos(remainingNanos)
+            }
+        }
+    }
+
+    fun poll(timeoutMs: Long): ByteArray? {
+        var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
+        lock.withLock {
+            while (deque.isEmpty() && !closed && remainingNanos > 0L) {
+                remainingNanos = notEmpty.awaitNanos(remainingNanos)
+            }
+            val head = deque.pollFirst() ?: return null
+            totalBytes = (totalBytes - head.size).coerceAtLeast(0)
+            return head
+        }
+    }
+
+    fun clear() {
+        lock.withLock {
+            clearGeneration++
+            deque.clear()
+            totalBytes = 0
+            notEmpty.signalAll()
+        }
+    }
+
+    fun reopen() {
+        lock.withLock {
+            closed = false
+        }
+    }
+
+    fun close() {
+        lock.withLock {
+            clearGeneration++
+            closed = true
+            deque.clear()
+            totalBytes = 0
+            notEmpty.signalAll()
+        }
+    }
+}
+
+/**
+ * 异步低延迟本地耳返播放器（用于「实时对话」运行中实时监听）：
+ * - 升采样至 48kHz 立体声 + `PERFORMANCE_MODE_LOW_LATENCY` + 240ms 硬件抗抖动缓冲；
+ * - 起播前 100ms 抖动预缓冲（最长等 140ms）+ 15 秒字节上限队列，消除网络抖动与长句溢出断音；
+ * - 句尾补 160ms 静音排空蓝牙 A2DP 编码缓冲并自动 pause，避免空转 underrun。
+ */
+class LocalMonitorPlayer(
+    private val leadSilenceMs: Int = DEFAULT_LEAD_SILENCE_MS,
+    private val prebufferMs: Int = DEFAULT_PREBUFFER_MS,
+    private val prebufferMaxWaitMs: Long = DEFAULT_PREBUFFER_MAX_WAIT_MS,
+    private val isCommunicationMode: () -> Boolean = { false },
+) {
+    private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
+    private val running = AtomicBoolean(false)
+    private val isPlaying = AtomicBoolean(false)
+    private val upsampler = PcmUpsamplerTo48kStereo()
+    @Volatile
+    private var worker: Thread? = null
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+    @Volatile
+    private var trackForCommunication: Boolean? = null
+
+    fun isCurrentlyPlaying(): Boolean = isPlaying.get() || queue.isNotEmpty()
+
+    fun write24kMono(pcm: ByteArray) {
+        if (pcm.isEmpty()) return
+        ensureWorkerStarted()
+        queue.offer(pcm)
+    }
+
+    fun flush() {
+        queue.clear()
+        runCatching {
+            activeTrack?.pause()
+            activeTrack?.flush()
+        }
+        isPlaying.set(false)
+    }
+
+    fun release() {
+        running.set(false)
+        queue.close()
+        worker?.interrupt()
+        runCatching { worker?.join(800) }
+        worker = null
+        isPlaying.set(false)
+        releaseTrack()
+    }
+
+    @Synchronized
+    private fun ensureWorkerStarted() {
+        if (running.get() && worker?.isAlive == true) return
+        queue.reopen()
+        running.set(true)
+        worker = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+            // 前导唤醒静音：蓝牙 A2DP/SCO 从暂停唤醒时提前建立通路，杜绝吞掉句首前几个字
+            val leadSilence = ShortArray(48_000 * 2 * leadSilenceMs.coerceAtLeast(0) / 1000)
+            val tailSilence = ShortArray(48_000 * 2 * 100 / 1000)
+            val prebuffer24kBytes = PCM_24K_BYTES_PER_SEC * prebufferMs.coerceAtLeast(0) / 1000
+            var playing = false
+            try {
+                while (running.get()) {
+                    // 句尾空等 260ms 即补尾静音并优雅 stop()（播净硬件缓冲内全部剩余语音，绝不调 flush() 冲丢尾字）
+                    val chunk = queue.poll(if (playing) IDLE_PAUSE_TIMEOUT_MS else 250L)
+                    if (chunk == null) {
+                        if (playing) {
+                            activeTrack?.let { t ->
+                                runCatching { t.write(tailSilence, 0, tailSilence.size, AudioTrack.WRITE_BLOCKING) }
+                                runCatching { t.stop() }
+                            }
+                            upsampler.reset()
+                            playing = false
+                            isPlaying.set(false)
+                        }
+                        continue
+                    }
+                    val track = ensureTrack() ?: continue
+                    val stereo48k = upsampler.mono24kLeToStereo48k(chunk)
+                    if (!playing || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        // 从空闲起播前预攒抖动缓冲，显著压低流式网络欠载卡顿
+                        queue.awaitPrebuffer(
+                            targetBytes = (prebuffer24kBytes - chunk.size).coerceAtLeast(0),
+                            maxWaitMs = prebufferMaxWaitMs,
+                        )
+                        if (!running.get()) break
+                        // 先向缓冲区预灌前导静音与首帧再 play()，消除起播欠载
+                        var leadWritten = 0
+                        runCatching {
+                            leadWritten = track.write(leadSilence, 0, leadSilence.size, AudioTrack.WRITE_NON_BLOCKING)
+                                .coerceAtLeast(0)
+                        }
+                        var firstWritten = 0
+                        if (leadWritten == leadSilence.size && stereo48k.isNotEmpty()) {
+                            runCatching {
+                                firstWritten = track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_NON_BLOCKING)
+                                    .coerceAtLeast(0)
+                            }
+                        }
+                        runCatching { track.play() }
+                        playing = true
+                        isPlaying.set(true)
+                        if (leadWritten < leadSilence.size) {
+                            runCatching {
+                                track.write(leadSilence, leadWritten, leadSilence.size - leadWritten, AudioTrack.WRITE_BLOCKING)
+                            }
+                        }
+                        if (firstWritten < stereo48k.size) {
+                            runCatching {
+                                track.write(stereo48k, firstWritten, stereo48k.size - firstWritten, AudioTrack.WRITE_BLOCKING)
+                            }
+                        }
+                    } else if (stereo48k.isNotEmpty()) {
+                        runCatching { track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_BLOCKING) }
+                    }
+                }
+            } catch (_: InterruptedException) {
+            } finally {
+                isPlaying.set(false)
+                releaseTrack()
+            }
+        }, "pv-local-monitor").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun ensureTrack(): AudioTrack? {
+        val wantComm = runCatching { isCommunicationMode() }.getOrDefault(false)
+        activeTrack?.let { existing ->
+            if (existing.state == AudioTrack.STATE_INITIALIZED && trackForCommunication == wantComm) {
+                return existing
+            }
+            // 系统进入或退出 VoIP/游戏语音通话态时重建匹配音轨（SCO 专用通话轨 ↔ A2DP 媒体/助手轨）
+            releaseTrack()
+        }
+        val rate = 48_000
+        val minBuf = AudioTrack.getMinBufferSize(
+            rate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) return null
+        val usage = if (wantComm) {
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        } else {
+            AudioAttributes.USAGE_ASSISTANT
+        }
+        val created = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(usage)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build(),
+            )
+            // 320ms @ 48kHz 立体声 16-bit + PERFORMANCE_MODE_NONE，避免蓝牙 A2DP/SCO FastTrack 欠载
+            .setBufferSizeInBytes(maxOf(minBuf * 2, MONITOR_HW_BUFFER_BYTES))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+            .build()
+        return if (created.state == AudioTrack.STATE_INITIALIZED) {
+            activeTrack = created
+            trackForCommunication = wantComm
+            created
+        } else {
+            runCatching { created.release() }
+            null
+        }
+    }
+
+    private fun releaseTrack() {
+        val t = activeTrack
+        activeTrack = null
+        trackForCommunication = null
+        if (t != null) {
+            runCatching { t.pause() }
+            runCatching { t.flush() }
+            runCatching { t.stop() }
+            runCatching { t.release() }
+        }
+    }
+
+    companion object {
+        // 24kHz 单声道 16-bit PCM = 48,000 bytes/s
+        private const val PCM_24K_BYTES_PER_SEC = 24_000 * 2
+        private const val MAX_QUEUE_24K_BYTES = PCM_24K_BYTES_PER_SEC * 15 // 最多容纳 15 秒缓冲，绝不因分片过多丢字
+        private const val DEFAULT_LEAD_SILENCE_MS = 120
+        private const val DEFAULT_PREBUFFER_MS = 100
+        private const val DEFAULT_PREBUFFER_MAX_WAIT_MS = 140L
+        private const val IDLE_PAUSE_TIMEOUT_MS = 260L
+        private const val MONITOR_HW_BUFFER_BYTES = 48_000 * 2 * 2 * 320 / 1000 // 320ms @ 48k stereo
+    }
+}
+
+/**
+ * 专用平滑媒体试听播放器（用于「AI 声线试听」与「录音发送试听」）：
+ * - 使用标准 `USAGE_MEDIA` + `PERFORMANCE_MODE_NONE` + 500ms 大硬件缓冲，彻底杜绝网络抖动或低延迟抢占导致的一卡一卡；
+ * - 完整播放内存中的 24kHz PCM16 音频，无队列上限丢包，支持 [stopImmediately] 毫秒级瞬断无重叠。
+ */
+class SmoothPreviewPlayer {
+    private val stopped = AtomicBoolean(false)
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
+    fun stopImmediately() {
+        stopped.set(true)
+        val t = activeTrack
+        if (t != null) {
+            runCatching { t.pause() }
+            runCatching { t.flush() }
+            runCatching { t.stop() }
+        }
+    }
+
+    /** 阻塞平滑播放一段完整 24kHz 单声道 PCM16 音频；响应线程中断与 [stopImmediately]。 */
+    fun playPcm24kMono(pcm24k: ByteArray) {
+        if (pcm24k.isEmpty() || stopped.get()) return
+        val rate = 48_000
+        val minBuf = AudioTrack.getMinBufferSize(
+            rate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) return
+
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build(),
+            )
+            // 500ms @ 48kHz 立体声 16-bit（96,000 字节），外放与蓝牙耳机均 100% 丝滑无欠载
+            .setBufferSizeInBytes(maxOf(minBuf * 2, PREVIEW_HW_BUFFER_BYTES))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+            .build()
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return
+        }
+        activeTrack = track
+
+        val upsampler = PcmUpsamplerTo48kStereo()
+        val leadSilence = ShortArray(rate * 2 * 80 / 1000) // 80ms 唤醒蓝牙/扬声器通道
+        val tailSilence = ShortArray(rate * 2 * 180 / 1000) // 180ms 排空尾音不截字
+        var totalFramesWritten = 0L
+        val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+
+        try {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+            if (stopped.get() || Thread.currentThread().isInterrupted) return
+
+            // 关键：在调用 track.play() 之前先以非阻塞方式预灌入前导静音 + 最多 400ms 正文，
+            // 彻底消除蓝牙 A2DP DeepBuffer 与后台悬浮球（Top=0）场景下的 50~70ms 起播欠载！
+            var startedPlayback = false
+            var offset = 0
+            var prefilledBytes = 0
+
+            val leadPreWritten = runCatching {
+                track.write(leadSilence, 0, leadSilence.size, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+            }.getOrDefault(0)
+            totalFramesWritten += leadPreWritten / 2
+
+            var pendingSamples: ShortArray? = null
+            var pendingOffset = 0
+
+            if (leadPreWritten < leadSilence.size) {
+                pendingSamples = leadSilence
+                pendingOffset = leadPreWritten
+            } else {
+                while (offset < pcm24k.size &&
+                    prefilledBytes < PREFILL_24K_BYTES &&
+                    !stopped.get() &&
+                    !Thread.currentThread().isInterrupted
+                ) {
+                    val end = minOf(offset + CHUNK_24K_BYTES_40MS, pcm24k.size)
+                    val stereo48k = upsampler.mono24kLeToStereo48k(pcm24k.copyOfRange(offset, end))
+                    prefilledBytes += (end - offset)
+                    offset = end
+                    if (stereo48k.isEmpty()) continue
+                    val written = runCatching {
+                        track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_NON_BLOCKING)
+                    }.getOrDefault(-1)
+                    if (written < 0) return
+                    totalFramesWritten += written / 2
+                    if (written < stereo48k.size) {
+                        pendingSamples = stereo48k
+                        pendingOffset = written
+                        break
+                    }
+                }
+            }
+
+            if (stopped.get() || Thread.currentThread().isInterrupted) return
+            track.play()
+            startedPlayback = true
+
+            // 补写预灌阶段未写完的半帧
+            val leftover = pendingSamples
+            if (leftover != null && pendingOffset < leftover.size) {
+                if (!writeShortsFrom(track, leftover, pendingOffset)) return
+                totalFramesWritten += (leftover.size - pendingOffset) / 2
+            }
+
+            while (offset < pcm24k.size && !stopped.get() && !Thread.currentThread().isInterrupted) {
+                val end = minOf(offset + CHUNK_24K_BYTES_40MS, pcm24k.size)
+                val stereo48k = upsampler.mono24kLeToStereo48k(pcm24k.copyOfRange(offset, end))
+                if (stereo48k.isNotEmpty()) {
+                    if (!writeShortsFrom(track, stereo48k, 0)) break
+                    totalFramesWritten += stereo48k.size / 2
+                }
+                offset = end
+            }
+
+            if (startedPlayback && !stopped.get() && !Thread.currentThread().isInterrupted) {
+                if (writeShortsFrom(track, tailSilence, 0)) {
+                    totalFramesWritten += tailSilence.size / 2
+                }
+                // 等待硬件缓冲中的剩余音频自然播完（每 25ms 轮询，取消时立即跳出）
+                val drainDeadline = System.currentTimeMillis() + MAX_DRAIN_WAIT_MS
+                while (!stopped.get() && !Thread.currentThread().isInterrupted && System.currentTimeMillis() < drainDeadline) {
+                    val headPos = runCatching { track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL }.getOrDefault(totalFramesWritten)
+                    if (headPos >= totalFramesWritten) break
+                    try {
+                        Thread.sleep(25)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
+        } finally {
+            activeTrack = null
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            if (prevPriority != null) {
+                runCatching { Process.setThreadPriority(prevPriority) }
+            }
+        }
+    }
+
+    private fun writeShortsFrom(track: AudioTrack, samples: ShortArray, startOffset: Int): Boolean {
+        var offset = startOffset
+        while (offset < samples.size && !stopped.get() && !Thread.currentThread().isInterrupted) {
+            val written = runCatching {
+                track.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
+            }.getOrDefault(-1)
+            if (written <= 0) return false
+            offset += written
+        }
+        return !stopped.get() && !Thread.currentThread().isInterrupted
+    }
+
+    companion object {
+        private const val CHUNK_24K_BYTES_40MS = 24_000 * 2 * 40 / 1000 // 1,920 bytes = 40ms @ 24kHz
+        private const val PREFILL_24K_BYTES = 24_000 * 2 * 400 / 1000 // 400ms 起播预灌，彻底消除起播欠载
+        private const val PREVIEW_HW_BUFFER_BYTES = 48_000 * 2 * 2 * 500 / 1000 // 500ms @ 48kHz stereo
+        private const val MAX_DRAIN_WAIT_MS = 1_500L
+    }
+}

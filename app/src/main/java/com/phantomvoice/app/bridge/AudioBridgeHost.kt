@@ -1,0 +1,538 @@
+package com.phantomvoice.app.bridge
+
+import android.content.Context
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.os.Process
+import com.phantomvoice.app.data.BridgeBackendMode
+import com.phantomvoice.app.data.ProtectedPackages
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.Closeable
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 宿主侧音频桥管理器（统一支持 Root 与免 Root Shizuku 双后端）：
+ * 1. Root 模式：创建抽象命名空间 LocalServerSocket，经 KernelSU `su --ksu-no-new-privs 1000` 拉起 `uid=1000` 子进程，
+ *    校验 `SO_PEERCRED (uid == 1000)` 与常量时间 24 字节令牌；
+ * 2. Shizuku 模式：经 Shizuku 拉起 `uid=2000 (com.android.shell)` 子进程，使用进程私有匿名 stdio 管道直传二进制帧
+ *    （天然规避非 Root `u:r:shell:s0` 的 Socket SELinux 限制），校验常量时间 24 字节令牌，并在子进程内采集物理麦回传宿主。
+ */
+class AudioBridgeHost private constructor(
+    val backendMode: BridgeBackendMode,
+    val bridgeUid: Int,
+    val capturesMicInChild: Boolean,
+    private val process: java.lang.Process,
+    private val stdinOut: java.io.OutputStream,
+    private val socket: LocalSocket?,
+    private val output: DataOutputStream,
+    private val _telemetry: MutableStateFlow<BridgeTelemetry>,
+    private val _micFrames: Channel<ByteArray>,
+    private val _remotePlaybackFrames: Channel<ByteArray>,
+    private val readerThread: Thread,
+    private val onUnexpectedExit: (String) -> Unit,
+) : Closeable {
+
+    private val closed = AtomicBoolean(false)
+    private val writeLock = Any()
+    @Volatile
+    private var lastRemoteCaptureSent: Boolean? = null
+
+    val telemetry: StateFlow<BridgeTelemetry> get() = _telemetry.asStateFlow()
+    val micFrames: ReceiveChannel<ByteArray> get() = _micFrames
+    val remotePlaybackFrames: ReceiveChannel<ByteArray> get() = _remotePlaybackFrames
+    val isAlive: Boolean get() = !closed.get() && process.isAlive
+
+    fun sendInjectPcm24k(pcm24kMonoLe: ByteArray) {
+        if (closed.get() || pcm24kMonoLe.isEmpty()) return
+        synchronized(writeLock) {
+            runCatching {
+                AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_INJECT_PCM_24K, pcm24kMonoLe)
+            }.onFailure { closeInternal("write_24k_failed") }
+        }
+    }
+
+    fun sendInjectPcm16k(pcm16kMonoLe: ByteArray) {
+        if (closed.get() || pcm16kMonoLe.isEmpty()) return
+        synchronized(writeLock) {
+            runCatching {
+                AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_INJECT_PCM_16K, pcm16kMonoLe)
+            }.onFailure { closeInternal("write_16k_failed") }
+        }
+    }
+
+    fun clearInjectQueue() {
+        if (closed.get()) return
+        synchronized(writeLock) {
+            runCatching {
+                AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLEAR_QUEUE)
+            }
+        }
+    }
+
+    /** 按需开关白名单目标应用播放音轨回环内录（内部状态去重，仅状态变化时发送控制帧）。 */
+    fun setRemoteCaptureEnabled(enabled: Boolean) {
+        if (closed.get() || lastRemoteCaptureSent == enabled) return
+        synchronized(writeLock) {
+            if (closed.get() || lastRemoteCaptureSent == enabled) return
+            val ok = runCatching {
+                AudioBridgeProtocol.writeFrame(
+                    output,
+                    AudioBridgeProtocol.TYPE_SET_REMOTE_CAPTURE,
+                    byteArrayOf(if (enabled) 1 else 0),
+                )
+            }.isSuccess
+            if (ok) {
+                lastRemoteCaptureSent = enabled
+            }
+        }
+    }
+
+    override fun close() {
+        closeInternal("host_close")
+    }
+
+    private fun closeInternal(reason: String) {
+        if (!closed.compareAndSet(false, true)) return
+        synchronized(writeLock) {
+            runCatching { AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLOSE) }
+        }
+        runCatching { stdinOut.close() }
+        runCatching { socket?.close() }
+        _micFrames.close()
+        _remotePlaybackFrames.close()
+        runCatching {
+            if (!process.waitFor(1200, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly()
+            }
+        }
+        readerThread.interrupt()
+        if (reason != "host_close") {
+            onUnexpectedExit(reason)
+        }
+    }
+
+    companion object {
+        private const val CHILD_CLASS = "com.phantomvoice.app.bridge.AudioBridgeChildMain"
+        private const val HANDSHAKE_TIMEOUT_MS = 8_000
+
+        /**
+         * 启动前轻量 Root 可用性探测（零副作用、最长耗时 1.5s），用于在未授予 Root 时提前友好拦截。
+         */
+        fun probeRootAvailable(timeoutMs: Long = 1_500L): Boolean = runCatching {
+            val proc = ProcessBuilder(
+                "su",
+                "--ksu-no-new-privs",
+                "-g", "1000",
+                "-G", "1005",
+                "1000",
+                "id",
+                "-u",
+            ).redirectErrorStream(true).start()
+            val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                runCatching { proc.destroyForcibly() }
+                return@runCatching false
+            }
+            if (proc.exitValue() != 0) return@runCatching false
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            out == "1000"
+        }.getOrDefault(false)
+
+        fun start(
+            context: Context,
+            targetUids: List<Int>,
+            backendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
+            onCellularCallYield: () -> Unit,
+            onUnexpectedExit: (String) -> Unit,
+        ): AudioBridgeHost {
+            return when (backendMode) {
+                BridgeBackendMode.ROOT_KSU -> startRootBridge(
+                    context = context,
+                    targetUids = targetUids,
+                    onCellularCallYield = onCellularCallYield,
+                    onUnexpectedExit = onUnexpectedExit,
+                )
+                BridgeBackendMode.SHIZUKU -> startShizukuBridge(
+                    context = context,
+                    targetUids = targetUids,
+                    onCellularCallYield = onCellularCallYield,
+                    onUnexpectedExit = onUnexpectedExit,
+                )
+            }
+        }
+
+        private fun startShizukuBridge(
+            context: Context,
+            targetUids: List<Int>,
+            onCellularCallYield: () -> Unit,
+            onUnexpectedExit: (String) -> Unit,
+        ): AudioBridgeHost {
+            val status = ShizukuBridgeHelper.queryStatus(context)
+            if (!status.isReady) {
+                throw IOException(status.summary)
+            }
+            val forbiddenUids = resolveForbiddenUids(context)
+            val safeTargets = targetUids.filter { it >= 10_000 && it !in forbiddenUids }.distinct()
+            require(safeTargets.isNotEmpty()) { "请先在白名单中选择至少一个目标应用" }
+
+            val apkPath = context.applicationInfo.sourceDir
+            val tokenBytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
+            val authToken = tokenBytes.joinToString("") { "%02x".format(it) }
+
+            var process: java.lang.Process? = null
+            try {
+                val proc = ShizukuBridgeHelper.launchBridgeProcess(apkPath, CHILD_CLASS)
+                process = proc
+
+                val stderrBuf = startStderrCollector(proc)
+
+                val bootstrap = JSONObject()
+                    .put("transport", "stdio")
+                    .put("captureMicInChild", true)
+                    .put("authToken", authToken)
+                    .put("expectedHostUid", Process.myUid())
+                    .put("targetUids", JSONArray(safeTargets))
+                    .put("forbiddenUids", JSONArray(forbiddenUids.toList()))
+                    .toString() + "\n"
+                proc.outputStream.write(bootstrap.toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+
+                val handshakeTimeout = Thread({
+                    try {
+                        Thread.sleep((HANDSHAKE_TIMEOUT_MS + 2_000).toLong())
+                        runCatching { proc.destroyForcibly() }
+                    } catch (_: InterruptedException) {
+                    }
+                }, "pv-shizuku-handshake-timeout").apply {
+                    isDaemon = true
+                    start()
+                }
+
+                val input = DataInputStream(BufferedInputStream(proc.inputStream, 32 * 1024))
+                val output = DataOutputStream(BufferedOutputStream(proc.outputStream, 32 * 1024))
+
+                val authFrame = try {
+                    AudioBridgeProtocol.readFrameAfterSync(input)
+                } catch (e: IOException) {
+                    val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
+                    throw IOException(extractFriendlyChildError("Shizuku 音频桥握手失败", err), e)
+                } finally {
+                    handshakeTimeout.interrupt()
+                }
+                if (authFrame == null) {
+                    val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
+                    throw IOException(extractFriendlyChildError("Shizuku 音频桥启动前退出", err))
+                }
+                if (authFrame.type != AudioBridgeProtocol.TYPE_AUTH) {
+                    throw SecurityException("Shizuku 子进程首帧非法")
+                }
+                val authObj = JSONObject(authFrame.payload.toString(Charsets.UTF_8))
+                val peerToken = authObj.optString("token", "")
+                val peerUid = authObj.optInt("uid", -1)
+                if (!AudioBridgeProtocol.constantTimeEquals(authToken, peerToken)) {
+                    throw SecurityException("Shizuku 子进程认证令牌不匹配")
+                }
+                if (peerUid != 2000) {
+                    throw SecurityException(
+                        "Shizuku 音频桥需运行在 shell (uid=2000) 身份，当前为 uid=$peerUid；若您以 Root 启动了 Shizuku，请直接切换至 Root 模式或改用无线调试启动 Shizuku",
+                    )
+                }
+
+                AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_AUTH_OK)
+
+                return attachReaderAndCreateHost(
+                    backendMode = BridgeBackendMode.SHIZUKU,
+                    bridgeUid = peerUid,
+                    capturesMicInChild = true,
+                    proc = proc,
+                    socket = null,
+                    input = input,
+                    output = output,
+                    stderrBuf = stderrBuf,
+                    onCellularCallYield = onCellularCallYield,
+                    onUnexpectedExit = onUnexpectedExit,
+                )
+            } catch (t: Throwable) {
+                runCatching { process?.destroyForcibly() }
+                throw t
+            }
+        }
+
+        private fun startRootBridge(
+            context: Context,
+            targetUids: List<Int>,
+            onCellularCallYield: () -> Unit,
+            onUnexpectedExit: (String) -> Unit,
+        ): AudioBridgeHost {
+            val forbiddenUids = resolveForbiddenUids(context)
+            val safeTargets = targetUids.filter { it >= 10_000 && it !in forbiddenUids }.distinct()
+            require(safeTargets.isNotEmpty()) { "请先在白名单中选择至少一个目标应用" }
+
+            val apkPath = context.applicationInfo.sourceDir
+            val randomBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val randomHex = randomBytes.joinToString("") { "%02x".format(it) }
+            val socketName = "phantomvoice_bridge_$randomHex"
+            val tokenBytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
+            val authToken = tokenBytes.joinToString("") { "%02x".format(it) }
+
+            val serverSocket = LocalServerSocket(socketName)
+            var process: java.lang.Process? = null
+            var clientSocket: LocalSocket? = null
+            try {
+                // 使用 KernelSU su --ksu-no-new-privs 切换为 uid=1000（android）运行 app_process（64 位优先，32 位自动回退）
+                val appProcess = ShizukuBridgeHelper.resolveAppProcessPath()
+                val cmd = listOf(
+                    "su",
+                    "--ksu-no-new-privs",
+                    "-g", "1000",
+                    "-G", "1005",
+                    "1000",
+                    "env",
+                    "CLASSPATH=$apkPath",
+                    appProcess,
+                    "/system/bin",
+                    CHILD_CLASS,
+                )
+                val proc = ProcessBuilder(cmd).start()
+                process = proc
+
+                val stderrBuf = startStderrCollector(proc)
+
+                // 通过 stdin 发送引导配置（不含命令行泄露风险），并保持 stdin 打开作为存活心跳
+                val bootstrap = JSONObject()
+                    .put("transport", "socket")
+                    .put("captureMicInChild", false)
+                    .put("socketName", socketName)
+                    .put("authToken", authToken)
+                    .put("expectedHostUid", Process.myUid())
+                    .put("targetUids", JSONArray(safeTargets))
+                    .put("forbiddenUids", JSONArray(forbiddenUids.toList()))
+                    .toString() + "\n"
+                proc.outputStream.write(bootstrap.toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+
+                // 带超时的 accept
+                val acceptTimeout = Thread({
+                    try {
+                        Thread.sleep(HANDSHAKE_TIMEOUT_MS.toLong())
+                        runCatching { serverSocket.close() }
+                    } catch (_: InterruptedException) {
+                    }
+                }, "pv-accept-timeout").apply {
+                    isDaemon = true
+                    start()
+                }
+
+                val accepted = try {
+                    serverSocket.accept()
+                } catch (e: IOException) {
+                    val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
+                    throw IOException(extractFriendlyChildError("音频桥启动超时或 Root 未授权", err), e)
+                } finally {
+                    acceptTimeout.interrupt()
+                    runCatching { serverSocket.close() }
+                }
+                clientSocket = accepted
+                accepted.soTimeout = HANDSHAKE_TIMEOUT_MS
+
+                val creds = runCatching { accepted.peerCredentials }.getOrNull()
+                if (creds == null || creds.uid != 1000) {
+                    throw SecurityException("子进程 UID 校验失败（peer=${creds?.uid}）")
+                }
+
+                val input = DataInputStream(BufferedInputStream(accepted.inputStream, 32 * 1024))
+                val output = DataOutputStream(BufferedOutputStream(accepted.outputStream, 32 * 1024))
+
+                val authFrame = AudioBridgeProtocol.readFrame(input)
+                    ?: throw IOException("子进程认证前断开")
+                if (authFrame.type != AudioBridgeProtocol.TYPE_AUTH) {
+                    throw SecurityException("子进程首帧非法")
+                }
+                val authObj = JSONObject(authFrame.payload.toString(Charsets.UTF_8))
+                val peerToken = authObj.optString("token", "")
+                if (!AudioBridgeProtocol.constantTimeEquals(authToken, peerToken)) {
+                    throw SecurityException("子进程认证令牌不匹配")
+                }
+
+                AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_AUTH_OK)
+                // 认证通过后清零读超时（防止长会话 8 秒误断开）
+                accepted.soTimeout = 0
+
+                return attachReaderAndCreateHost(
+                    backendMode = BridgeBackendMode.ROOT_KSU,
+                    bridgeUid = 1000,
+                    capturesMicInChild = false,
+                    proc = proc,
+                    socket = accepted,
+                    input = input,
+                    output = output,
+                    stderrBuf = stderrBuf,
+                    onCellularCallYield = onCellularCallYield,
+                    onUnexpectedExit = onUnexpectedExit,
+                )
+            } catch (t: Throwable) {
+                runCatching { serverSocket.close() }
+                runCatching { clientSocket?.close() }
+                runCatching { process?.destroyForcibly() }
+                throw t
+            }
+        }
+
+        private fun startStderrCollector(proc: java.lang.Process): StringBuilder {
+            val stderrBuf = StringBuilder()
+            Thread({
+                runCatching {
+                    proc.errorStream.bufferedReader().useLines { lines ->
+                        lines.take(30).forEach { line ->
+                            synchronized(stderrBuf) {
+                                if (stderrBuf.length < 1024) stderrBuf.append(line).append('\n')
+                            }
+                        }
+                    }
+                }
+            }, "pv-child-stderr").apply {
+                isDaemon = true
+                start()
+            }
+            return stderrBuf
+        }
+
+        private fun extractFriendlyChildError(prefix: String, stderr: String): String {
+            if (stderr.isBlank()) return prefix
+            val fatal = stderr.lineSequence()
+                .firstOrNull { it.contains("PV_BRIDGE_FATAL:") }
+                ?.substringAfter("PV_BRIDGE_FATAL:")
+                ?.trim()
+                .orEmpty()
+            return if (fatal.isNotEmpty()) fatal else "$prefix：$stderr"
+        }
+
+        private fun attachReaderAndCreateHost(
+            backendMode: BridgeBackendMode,
+            bridgeUid: Int,
+            capturesMicInChild: Boolean,
+            proc: java.lang.Process,
+            socket: LocalSocket?,
+            input: DataInputStream,
+            output: DataOutputStream,
+            stderrBuf: StringBuilder,
+            onCellularCallYield: () -> Unit,
+            onUnexpectedExit: (String) -> Unit,
+        ): AudioBridgeHost {
+            val telemetryFlow = MutableStateFlow(BridgeTelemetry(state = "connecting", bridgeUid = bridgeUid))
+            val micFramesCh = Channel<ByteArray>(capacity = 64)
+            val remoteFramesCh = Channel<ByteArray>(capacity = 64)
+            val hostRef = java.util.concurrent.atomic.AtomicReference<AudioBridgeHost?>(null)
+            val yieldedByCall = AtomicBoolean(false)
+
+            val readerThread = Thread({
+                try {
+                    while (true) {
+                        val frame = AudioBridgeProtocol.readFrame(input) ?: break
+                        when (frame.type) {
+                            AudioBridgeProtocol.TYPE_MIC_PCM_16K -> {
+                                if (frame.payload.isNotEmpty() && !micFramesCh.trySend(frame.payload).isSuccess) {
+                                    micFramesCh.tryReceive()
+                                    micFramesCh.trySend(frame.payload)
+                                }
+                            }
+                            AudioBridgeProtocol.TYPE_REMOTE_PLAYBACK_PCM_16K -> {
+                                if (frame.payload.isNotEmpty() && !remoteFramesCh.trySend(frame.payload).isSuccess) {
+                                    remoteFramesCh.tryReceive()
+                                    remoteFramesCh.trySend(frame.payload)
+                                }
+                            }
+                            AudioBridgeProtocol.TYPE_TELEMETRY -> {
+                                val obj = runCatching {
+                                    JSONObject(frame.payload.toString(Charsets.UTF_8))
+                                }.getOrNull()
+                                if (obj != null) {
+                                    val t = BridgeTelemetry(
+                                        state = obj.optString("state", "running"),
+                                        micDevice = obj.optString("micDevice", "-"),
+                                        trackDevice = obj.optString("trackDevice", "-"),
+                                        silenced = obj.optBoolean("silenced", false),
+                                        micRms = obj.optInt("micRms", 0),
+                                        queueMs = obj.optInt("queueMs", 0),
+                                        targetRecording = obj.optBoolean("targetRecording", false),
+                                        recordingTargetUid = obj.optInt("recordingTargetUid", 0),
+                                        targetRecDevice = obj.optString("targetRecDevice", "-"),
+                                        remoteCaptureReady = obj.optBoolean("remoteCaptureReady", false),
+                                        bridgeUid = obj.optInt("bridgeUid", bridgeUid),
+                                        error = obj.optString("error", ""),
+                                    )
+                                    telemetryFlow.value = t
+                                    if (t.state == "cellular_call_yield") {
+                                        yieldedByCall.set(true)
+                                        onCellularCallYield()
+                                        break
+                                    }
+                                }
+                            }
+                            AudioBridgeProtocol.TYPE_CLOSE -> break
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    micFramesCh.close()
+                    remoteFramesCh.close()
+                    val reason = if (yieldedByCall.get()) {
+                        "host_close"
+                    } else {
+                        val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
+                        val fatal = err.lineSequence()
+                            .firstOrNull { it.contains("PV_BRIDGE_FATAL:") }
+                            ?.substringAfter("PV_BRIDGE_FATAL:")
+                            ?.trim()
+                            .orEmpty()
+                        fatal.ifEmpty { "child_disconnected" }
+                    }
+                    hostRef.get()?.closeInternal(reason)
+                }
+            }, "pv-host-reader")
+
+            val created = AudioBridgeHost(
+                backendMode = backendMode,
+                bridgeUid = bridgeUid,
+                capturesMicInChild = capturesMicInChild,
+                process = proc,
+                stdinOut = proc.outputStream,
+                socket = socket,
+                output = output,
+                _telemetry = telemetryFlow,
+                _micFrames = micFramesCh,
+                _remotePlaybackFrames = remoteFramesCh,
+                readerThread = readerThread,
+                onUnexpectedExit = onUnexpectedExit,
+            )
+            hostRef.set(created)
+            readerThread.start()
+            return created
+        }
+
+        private fun resolveForbiddenUids(context: Context): Set<Int> {
+            val pm = context.packageManager
+            val set = HashSet<Int>()
+            set.add(Process.myUid())
+            for (pkg in ProtectedPackages.forbidden) {
+                runCatching { pm.getApplicationInfo(pkg, 0).uid }
+                    .getOrNull()
+                    ?.let(set::add)
+            }
+            return set
+        }
+    }
+}

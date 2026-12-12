@@ -1,0 +1,336 @@
+package com.phantomvoice.app.overlay
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.phantomvoice.app.data.SceneMode
+import com.phantomvoice.app.service.EngineRunState
+import com.phantomvoice.app.service.RuntimeSnapshot
+import com.phantomvoice.app.translation.TranslationLanguages
+import kotlin.math.hypot
+
+/**
+ * 听对方双语悬浮字幕条：
+ * - Warm Minimalism 半透明暖纸胶囊（不挡游戏摇杆与聊天界面），默认开启 `FLAG_NOT_TOUCHABLE` 完全点击穿透；
+ * - 解锁拖动（`subtitleOverlayTouchLocked == false`）时转为可拖拽模式（陶土金边框 + 轻提示），松手记忆纵坐标，轻点一键重新锁定；
+ * - 静默 10 秒后自动淡出，避免无对话时占据视野；有新字幕立即柔顺淡入。
+ */
+class SubtitleOverlayController(
+    private val context: Context,
+    private val onRequestLock: () -> Unit,
+) {
+    private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val density = context.resources.displayMetrics.density
+
+    private var rootView: LinearLayout? = null
+    private var rootParams: WindowManager.LayoutParams? = null
+    private var headerText: TextView? = null
+    private var sourceText: TextView? = null
+    private var translatedText: TextView? = null
+    private var bgDrawable: GradientDrawable? = null
+
+    private var shown = false
+    private var isTouchLocked = true
+    private var lastSubtitleFingerprint = ""
+
+    private val autoFadeRunnable = Runnable {
+        if (isTouchLocked && shown) {
+            rootView?.animate()?.alpha(0f)?.setDuration(260L)?.start()
+        }
+    }
+
+    fun update(snapshot: RuntimeSnapshot) {
+        mainHandler.post { updateOnMain(snapshot) }
+    }
+
+    fun hide() {
+        mainHandler.post { hideOnMain() }
+    }
+
+    /** 响应横竖屏切换 / 折叠屏尺寸变化：自动更新字幕宽度并钳位纵坐标防止掉出屏幕。 */
+    fun onConfigurationChanged() {
+        mainHandler.post {
+            val root = rootView ?: return@post
+            val params = rootParams ?: return@post
+            if (!shown) return@post
+            val bounds = screenBounds()
+            if (bounds.width() <= 0 || bounds.height() <= 0) return@post
+            params.width = minOf((bounds.width() * 0.88f).toInt(), dpInt(380f))
+            val minY = dpInt(36f)
+            val maxY = (bounds.height() * 0.78f).toInt().coerceAtLeast(minY)
+            params.y = params.y.coerceIn(minY, maxY)
+            runCatching { wm.updateViewLayout(root, params) }
+        }
+    }
+
+    private fun updateOnMain(snapshot: RuntimeSnapshot) {
+        val shouldExist = snapshot.runState == EngineRunState.RUNNING &&
+            snapshot.sceneMode == SceneMode.TRANSLATE &&
+            snapshot.remoteListenEnabled &&
+            Settings.canDrawOverlays(context)
+
+        if (!shouldExist) {
+            hideOnMain()
+            return
+        }
+
+        if (!shown) {
+            showOnMain()
+        }
+        val root = rootView ?: return
+        val params = rootParams ?: return
+
+        val locked = snapshot.subtitleOverlayTouchLocked
+        if (locked != isTouchLocked) {
+            isTouchLocked = locked
+            applyTouchLockState(params, locked)
+            runCatching { wm.updateViewLayout(root, params) }
+        }
+
+        val (remoteSrc, remoteTgt) = TranslationLanguages.resolveRemotePair(
+            remoteSourceCode = snapshot.remoteSourceLang,
+            remoteTargetCode = snapshot.remoteTargetLang,
+            engineType = snapshot.translationEngine,
+        )
+        val pairLabel = if (remoteSrc == TranslationLanguages.AUTO) {
+            "多语自动→${TranslationLanguages.shortName(remoteTgt)}"
+        } else {
+            TranslationLanguages.shortPairLabel(remoteSrc, remoteTgt)
+        }
+        val speakTag = if (snapshot.remoteSpeakTranslation) " · 播报开" else ""
+        headerText?.text = if (!locked) {
+            "拖动调整位置 · 轻点锁定 · 对方 $pairLabel$speakTag"
+        } else if (snapshot.remoteListeningActive) {
+            "正在听对方 · $pairLabel$speakTag"
+        } else {
+            "对方字幕 · $pairLabel$speakTag"
+        }
+        headerText?.setTextColor(if (!locked) TERRACOTTA else INK_MUTED)
+
+        val src = snapshot.remoteSourceSubtitle.trim()
+        val tr = snapshot.remoteTranslatedSubtitle.trim()
+        val err = snapshot.remoteLastError.trim()
+
+        val hasContent = src.isNotEmpty() || tr.isNotEmpty() || err.isNotEmpty()
+        sourceText?.visibility = if (src.isNotEmpty()) View.VISIBLE else View.GONE
+        sourceText?.text = src
+
+        translatedText?.text = when {
+            err.isNotEmpty() && tr.isEmpty() -> err
+            tr.isNotEmpty() -> tr
+            !locked -> "对方说话后将在此实时显示双语字幕"
+            else -> "等待对方发言…"
+        }
+        translatedText?.setTextColor(if (err.isNotEmpty() && tr.isEmpty()) DANGER else INK_MAIN)
+
+        val fingerprint = "$src|$tr|$err|${snapshot.remoteListeningActive}"
+        if (!locked) {
+            mainHandler.removeCallbacks(autoFadeRunnable)
+            root.animate().cancel()
+            root.alpha = 1f
+        } else if (hasContent || snapshot.remoteListeningActive) {
+            if (fingerprint != lastSubtitleFingerprint || root.alpha < 0.99f) {
+                lastSubtitleFingerprint = fingerprint
+                root.animate().cancel()
+                root.animate().alpha(1f).setDuration(180L).start()
+            }
+            mainHandler.removeCallbacks(autoFadeRunnable)
+            mainHandler.postDelayed(autoFadeRunnable, AUTO_FADE_MS)
+        } else {
+            // 刚打开尚未收到语音：短暂轻提示 3.5 秒后自动淡隐，保持屏幕干净
+            if (lastSubtitleFingerprint.isEmpty()) {
+                lastSubtitleFingerprint = "__standby__"
+                root.alpha = 0.88f
+                mainHandler.removeCallbacks(autoFadeRunnable)
+                mainHandler.postDelayed(autoFadeRunnable, 3_500L)
+            }
+        }
+    }
+
+    private fun showOnMain() {
+        if (shown) return
+        val bounds = screenBounds()
+        val savedY = prefs.getInt(KEY_SUBTITLE_Y, (bounds.height() * 0.14f).toInt())
+
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16f)
+            setColor(SURFACE_BG)
+            setStroke(dpInt(1f), BORDER_NORMAL)
+        }
+        bgDrawable = bg
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = bg
+            setPadding(dpInt(14f), dpInt(9f), dpInt(14f), dpInt(10f))
+            elevation = dp(4f)
+        }
+
+        val header = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(INK_MUTED)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val srcTv = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(INK_SUB)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dpInt(2f), 0, 0)
+            visibility = View.GONE
+        }
+        val trTv = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(INK_MAIN)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(2f), 1f)
+            setPadding(0, dpInt(2f), 0, 0)
+        }
+
+        container.addView(header)
+        container.addView(srcTv)
+        container.addView(trTv)
+
+        val maxWidthPx = minOf((bounds.width() * 0.88f).toInt(), dpInt(380f))
+        val minY = dpInt(36f)
+        val maxInitY = (bounds.height() * 0.78f).toInt().coerceAtLeast(minY)
+        val params = WindowManager.LayoutParams(
+            maxWidthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            LOCKED_FLAGS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            windowAnimations = 0
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            x = 0
+            y = savedY.coerceIn(minY, maxInitY)
+        }
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startY = 0
+        var dragged = false
+        val touchSlop = dp(6f)
+
+        container.setOnTouchListener { _, event ->
+            if (isTouchLocked) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startY = params.y
+                    dragged = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragged && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        dragged = true
+                    }
+                    if (dragged) {
+                        val maxY = (screenBounds().height() * 0.82f).toInt().coerceAtLeast(dpInt(28f))
+                        params.y = (startY + dy.toInt()).coerceIn(dpInt(28f), maxY)
+                        runCatching { wm.updateViewLayout(container, params) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragged) {
+                        prefs.edit().putInt(KEY_SUBTITLE_Y, params.y).apply()
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        onRequestLock()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        runCatching {
+            wm.addView(container, params)
+            rootView = container
+            rootParams = params
+            headerText = header
+            sourceText = srcTv
+            translatedText = trTv
+            shown = true
+            isTouchLocked = true
+            lastSubtitleFingerprint = ""
+        }
+    }
+
+    private fun applyTouchLockState(params: WindowManager.LayoutParams, locked: Boolean) {
+        params.flags = if (locked) LOCKED_FLAGS else UNLOCKED_FLAGS
+        bgDrawable?.setStroke(
+            dpInt(if (locked) 1f else 1.5f),
+            if (locked) BORDER_NORMAL else TERRACOTTA,
+        )
+    }
+
+    private fun hideOnMain() {
+        mainHandler.removeCallbacks(autoFadeRunnable)
+        val view = rootView
+        rootView = null
+        rootParams = null
+        headerText = null
+        sourceText = null
+        translatedText = null
+        bgDrawable = null
+        shown = false
+        lastSubtitleFingerprint = ""
+        if (view != null) {
+            runCatching { wm.removeViewImmediate(view) }
+        }
+    }
+
+    private fun screenBounds(): Rect = wm.currentWindowMetrics.bounds
+
+    private fun dp(v: Float): Float = v * density
+    private fun dpInt(v: Float): Int = (v * density + 0.5f).toInt()
+
+    companion object {
+        private const val PREFS_NAME = "phantomvoice_subtitle_overlay"
+        private const val KEY_SUBTITLE_Y = "subtitle_y_px"
+        private const val AUTO_FADE_MS = 10_000L
+
+        private const val LOCKED_FLAGS =
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        private const val UNLOCKED_FLAGS =
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+        private val SURFACE_BG = Color.parseColor("#EBFDF9F3")
+        private val BORDER_NORMAL = Color.parseColor("#D9CCBA")
+        private val TERRACOTTA = Color.parseColor("#C86438")
+        private val INK_MAIN = Color.parseColor("#241F1A")
+        private val INK_SUB = Color.parseColor("#6E655C")
+        private val INK_MUTED = Color.parseColor("#8C8277")
+        private val DANGER = Color.parseColor("#B94A39")
+    }
+}

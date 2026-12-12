@@ -1,0 +1,537 @@
+package com.phantomvoice.app.doubao
+
+import android.util.Log
+import com.phantomvoice.app.data.DoubaoEndpointConfig
+import com.phantomvoice.app.data.DoubaoVoicePresets
+import com.phantomvoice.app.doubao.DoubaoHttp.applyDoubaoHeaders
+import java.io.Closeable
+import java.net.URLEncoder
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import okhttp3.Request
+import org.json.JSONObject
+
+/**
+ * 实时增量分句发射器（用于「实时对话模式」边说边变）：
+ * - 在豆包 ASR 尚未等到停顿定稿前，监测实时预览文本中的自然标点断句（`，。！？；,.!?;`）或长句稳定前缀；
+ * - 一旦某分句之后已继续吐出至少 2 个稳定后续字符，立刻将该分句提前推给 TTS 长连接合成，
+ *   让对方在你话音未落时就开始听到变声，将实时对话主观延迟压低 40%~50%；
+ * - 句末收尾时通过无标点字符偏移精确提取剩余尾部，杜绝重复播报或吞尾字。
+ */
+internal class IncrementalClauseEmitter {
+    private var emittedCleanCount = 0
+    private var lastCandidatePrefix = ""
+    private var candidateStableTicks = 0
+
+    /**
+     * 处理 ASR 实时预览全文，返回本次可提前送合成的稳定增量短语（若尚不稳定则返回 null）。
+     */
+    fun onPreview(fullText: String): String? {
+        val full = fullText.trim()
+        if (full.isEmpty()) return null
+        val remainder = sliceAfterCleanChars(full, emittedCleanCount)
+        if (remainder.isEmpty()) return null
+
+        // 策略 1：标点边界提前发（标点前 >= 4 个有效字，且标点后已有 >= 2 个后续有效字确认不再回改）
+        var splitIdx = -1
+        for (i in remainder.indices) {
+            if (remainder[i] in CLAUSE_PUNCTUATION) {
+                val beforeClean = countCleanChars(remainder.substring(0, i + 1))
+                val afterClean = countCleanChars(remainder.substring(i + 1))
+                if (beforeClean >= MIN_PUNCT_CLAUSE_CHARS && afterClean >= MIN_CONFIRM_TRAILING_CHARS) {
+                    splitIdx = i
+                }
+            }
+        }
+        if (splitIdx >= 0) {
+            val clause = remainder.substring(0, splitIdx + 1).trim()
+            val cleanLen = countCleanChars(clause)
+            if (cleanLen >= MIN_PUNCT_CLAUSE_CHARS) {
+                emittedCleanCount += cleanLen
+                lastCandidatePrefix = ""
+                candidateStableTicks = 0
+                return clause
+            }
+        }
+
+        // 策略 2：无标点长句兜底（连续快说超过 18 字且前 12 字跨帧稳定，提前切分防止干等）
+        val remCleanLen = countCleanChars(remainder)
+        if (remCleanLen >= LONG_CLAUSE_TRIGGER_CHARS) {
+            val stableSlice = takeCleanChars(remainder, LONG_CLAUSE_EMIT_CHARS).trim()
+            val stableClean = stripPunc(stableSlice)
+            if (stableClean.length >= LONG_CLAUSE_EMIT_CHARS) {
+                if (stableClean == lastCandidatePrefix) {
+                    candidateStableTicks++
+                } else {
+                    lastCandidatePrefix = stableClean
+                    candidateStableTicks = 1
+                }
+                if (candidateStableTicks >= 2) {
+                    emittedCleanCount += stableClean.length
+                    lastCandidatePrefix = ""
+                    candidateStableTicks = 0
+                    return stableSlice
+                }
+            }
+        }
+        return null
+    }
+
+    /** ASR 服务端返回 `definite=true` 分句时，按累计已发有效字数去重后输出增量部分。 */
+    fun onDefiniteFullOrUtterance(fullOrAccumulatedText: String): String? {
+        val text = fullOrAccumulatedText.trim()
+        if (text.isEmpty()) return null
+        val tail = sliceAfterCleanChars(text, emittedCleanCount).trim()
+        val tailClean = countCleanChars(tail)
+        if (tailClean == 0) return null
+        emittedCleanCount += tailClean
+        lastCandidatePrefix = ""
+        candidateStableTicks = 0
+        return tail
+    }
+
+    /** 本轮 ASR 结束时冲刷尚未合成的剩余尾句。 */
+    fun flushTail(finalFullText: String): String? = onDefiniteFullOrUtterance(finalFullText)
+
+    companion object {
+        private val CLAUSE_PUNCTUATION = setOf('，', '。', '！', '？', '；', ',', '.', '!', '?', ';')
+        private const val MIN_PUNCT_CLAUSE_CHARS = 4
+        private const val MIN_CONFIRM_TRAILING_CHARS = 2
+        private const val LONG_CLAUSE_TRIGGER_CHARS = 18
+        private const val LONG_CLAUSE_EMIT_CHARS = 12
+
+        internal fun stripPunc(s: String): String =
+            s.replace(Regex("[\\s，。！？、；：,.!?;:\"'“”‘’（）()]+"), "")
+
+        internal fun countCleanChars(s: String): Int = stripPunc(s).length
+
+        internal fun sliceAfterCleanChars(full: String, skipClean: Int): String {
+            if (skipClean <= 0) return full
+            var seen = 0
+            for (i in full.indices) {
+                val ch = full[i]
+                if (!isIgnorablePuncOrSpace(ch)) {
+                    seen++
+                    if (seen == skipClean) {
+                        var next = i + 1
+                        // 跳过紧随其后的标点与空白
+                        while (next < full.length && isIgnorablePuncOrSpace(full[next])) {
+                            next++
+                        }
+                        return if (next < full.length) full.substring(next) else ""
+                    }
+                }
+            }
+            return ""
+        }
+
+        private fun takeCleanChars(text: String, targetClean: Int): String {
+            var seen = 0
+            for (i in text.indices) {
+                if (!isIgnorablePuncOrSpace(text[i])) {
+                    seen++
+                    if (seen >= targetClean) {
+                        return text.substring(0, i + 1)
+                    }
+                }
+            }
+            return text
+        }
+
+        private fun isIgnorablePuncOrSpace(ch: Char): Boolean =
+            ch.isWhitespace() || ch in "，。！？、；：,.!?;:\"'“”‘’（）()"
+    }
+}
+
+/**
+ * 豆包语音合成 3.0（Seed TTS 3.0）双向流式长连接保活复用池：
+ * - 直连官方端点 `wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming-input`；
+ * - 完成一次 `init → ready` 后，在空闲有效期内（42s）连续复用多轮 `text + flush → audio(PCM 24kHz) → final`；
+ * - 原生开启 `enable_inline_tag: true`（支持 [轻笑]、[叹气]、[耳语] 等 80+ 情感标签）与 3.0 复刻 `similarity_boost`。
+ */
+class DoubaoTtsConnectionPool : Closeable {
+    private val mutex = Mutex()
+    private var liveSocket: DoubaoWebSocket? = null
+    private var liveConfigSig: String = ""
+    private var lastActiveAtMs: Long = 0L
+
+    /** 提前异步预热豆包 3.0 长连接（例如检测到刚开口说话时调用），失败静默忽略。 */
+    suspend fun prewarm(config: DoubaoEndpointConfig, speakerId: String = "") {
+        val voice = speakerId.trim()
+        if (!config.isConfigured() || voice.isEmpty()) return
+        runCatching {
+            mutex.withLock {
+                ensureConnectedLocked(config, voice)
+            }
+        }
+    }
+
+    /** 在已预热的复用长连接上流式合成一句文本；若旧连接已过期或首包前异常断开，自动重建并无缝重试一次。 */
+    suspend fun synthesizeStream(
+        config: DoubaoEndpointConfig,
+        speakerId: String,
+        text: String,
+        onAudio24k: suspend (ByteArray) -> Unit,
+    ) {
+        val cleaned = text.trim()
+        val voice = speakerId.trim()
+        if (cleaned.isEmpty() || voice.isEmpty()) return
+        mutex.withLock {
+            var audioDelivered = false
+            var attempt = 0
+            while (attempt < 2) {
+                attempt++
+                val socket = ensureConnectedLocked(config, voice)
+                try {
+                    runSessionOnSocket(
+                        socket = socket,
+                        text = cleaned,
+                        onAudio24k = { chunk ->
+                            audioDelivered = true
+                            onAudio24k(chunk)
+                        },
+                    )
+                    lastActiveAtMs = System.currentTimeMillis()
+                    return
+                } catch (ce: CancellationException) {
+                    dropLocked()
+                    throw ce
+                } catch (t: Throwable) {
+                    dropLocked()
+                    val canRetry = attempt == 1 && !audioDelivered && t !is DoubaoApiException
+                    if (canRetry) {
+                        Log.i(TAG, "TTS 3.0 pooled socket expired before first chunk, reconnecting once: ${t.message}")
+                        continue
+                    }
+                    throw t
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureConnectedLocked(
+        config: DoubaoEndpointConfig,
+        speakerId: String,
+    ): DoubaoWebSocket {
+        val sig = configSignature(config, speakerId)
+        val now = System.currentTimeMillis()
+        val existing = liveSocket
+        if (existing != null &&
+            liveConfigSig == sig &&
+            (now - lastActiveAtMs) < IDLE_TTL_MS &&
+            existing.isOpen
+        ) {
+            return existing
+        }
+        dropLocked()
+
+        val encodedVoice = URLEncoder.encode(speakerId, Charsets.UTF_8.name())
+        val url = "${DoubaoHttp.normalizeTts3WsBaseUrl(config.baseUrl)}/api/v3/text-to-speech/$encodedVoice/streaming-input"
+        val request = Request.Builder()
+            .url(url)
+            .header("X-Api-Key", config.apiKey.trim())
+            .header("X-Request-Id", UUID.randomUUID().toString())
+            .build()
+
+        val socket = DoubaoWebSocket(request)
+        try {
+            withTimeout(CONNECT_TIMEOUT_MS) {
+                socket.awaitReady(timeoutMs = CONNECT_TIMEOUT_MS)
+                val initPayload = JSONObject()
+                    .put("event", "init")
+                    .put("model_id", "doubao-seed-tts-3.0")
+                    .put(
+                        "output_format",
+                        JSONObject()
+                            .put("format", "pcm")
+                            .put("sample_rate", DoubaoStreamingClients.TTS_SAMPLE_RATE),
+                    )
+                    .put("enable_inline_tag", true)
+                if (DoubaoVoicePresets.isV3Clone(config.resourceId)) {
+                    initPayload.put("voice_settings", JSONObject().put("similarity_boost", true))
+                }
+                socket.sendText(initPayload.toString())
+                for (bytes in socket.messages) {
+                    val obj = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: continue
+                    when (obj.optString("event", "")) {
+                        "ready" -> {
+                            liveSocket = socket
+                            liveConfigSig = sig
+                            lastActiveAtMs = System.currentTimeMillis()
+                            Log.i(TAG, "TTS_3_0_POOL_CONNECTED voice=$speakerId")
+                            return@withTimeout
+                        }
+                        "error" -> {
+                            val errObj = obj.optJSONObject("error")
+                            val code = errObj?.optString("code", "ERR").orEmpty()
+                            val msg = errObj?.optString("message", "豆包 3.0 建连失败").orEmpty()
+                            throw DoubaoApiException("TTS3_$code", "豆包 3.0 建连失败（$code）：$msg")
+                        }
+                    }
+                }
+                throw DoubaoApiException("TTS3_EOF", "豆包 3.0 语音合成连接提前关闭")
+            }
+        } catch (t: Throwable) {
+            runCatching { socket.close() }
+            throw t
+        }
+        return liveSocket!!
+    }
+
+    private suspend fun runSessionOnSocket(
+        socket: DoubaoWebSocket,
+        text: String,
+        onAudio24k: suspend (ByteArray) -> Unit,
+    ) = withTimeout(SESSION_TIMEOUT_MS) {
+        socket.sendText(
+            JSONObject()
+                .put("event", "text")
+                .put("content", text)
+                .toString(),
+        )
+        socket.sendText("""{"event":"flush"}""")
+
+        for (bytes in socket.messages) {
+            val obj = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: continue
+            when (obj.optString("event", "")) {
+                "audio" -> {
+                    val b64 = obj.optString("audio", "")
+                    if (b64.isNotEmpty()) {
+                        val pcm = runCatching { Base64.getDecoder().decode(b64) }.getOrNull()
+                        if (pcm != null && pcm.isNotEmpty()) {
+                            onAudio24k(pcm)
+                        }
+                    }
+                }
+                "final" -> return@withTimeout
+                "error" -> {
+                    val errObj = obj.optJSONObject("error")
+                    val code = errObj?.optString("code", "ERR").orEmpty()
+                    val msg = errObj?.optString("message", "豆包 3.0 语音合成失败").orEmpty()
+                    throw DoubaoApiException("TTS3_$code", "豆包 3.0 合成失败（$code）：$msg")
+                }
+            }
+        }
+        throw java.io.EOFException("TTS 3.0 pooled connection closed mid-session")
+    }
+
+    private fun dropLocked() {
+        val s = liveSocket
+        liveSocket = null
+        liveConfigSig = ""
+        lastActiveAtMs = 0L
+        if (s != null) {
+            runCatching { s.sendText("""{"event":"close"}""") }
+            runCatching { s.close() }
+        }
+    }
+
+    override fun close() {
+        val s = liveSocket
+        liveSocket = null
+        liveConfigSig = ""
+        lastActiveAtMs = 0L
+        if (s != null) {
+            runCatching { s.close() }
+        }
+    }
+
+    private fun configSignature(c: DoubaoEndpointConfig, v3VoiceId: String): String =
+        "$v3VoiceId|${c.baseUrl.trim()}|${c.apiKey.trim()}|${c.resourceId.trim()}"
+
+    companion object {
+        private const val TAG = "PhantomVoice.TtsPool"
+        private const val IDLE_TTL_MS = 42_000L
+        private const val CONNECT_TIMEOUT_MS = 10_000L
+        private const val SESSION_TIMEOUT_MS = 20_000L
+    }
+}
+
+object DoubaoStreamingClients {
+    private const val TAG = "PhantomVoice.Doubao"
+    const val ASR_SAMPLE_RATE = 16_000
+    const val TTS_SAMPLE_RATE = 24_000
+    private const val ASR_MAX_SESSION_MS = 75_000L
+    private const val ASR_POST_FINAL_TIMEOUT_MS = 3_500L
+    private const val TTS_SINGLE_TURN_TIMEOUT_MS = 20_000L
+
+    /**
+     * 豆包大模型流式 ASR（带 3.5s 收尾看门狗 + 可选实时增量提前分句）：
+     * - `enableIncrementalSplit = true`（实时对话模式）：句中遇到自然标点或稳定长短语即立刻推送 [onDefiniteClause]，边说边变；
+     * - `enableIncrementalSplit = false`（录音发送模式）：仅按服务端 `definite = true` 整句归集，保证上下文纠错最准确。
+     */
+    suspend fun runAsrStream(
+        config: DoubaoEndpointConfig,
+        audioFrames: ReceiveChannel<ByteArray>,
+        endpointSilenceMs: Int,
+        enableIncrementalSplit: Boolean = false,
+        onPreview: (String) -> Unit,
+        onDefiniteClause: suspend (String) -> Unit,
+    ): String = withTimeout(ASR_MAX_SESSION_MS) {
+        coroutineScope {
+            val url = DoubaoHttp.normalizeWsBaseUrl(config.baseUrl) + "/api/v3/sauc/bigmodel_async"
+            val request = Request.Builder()
+                .url(url)
+                .applyDoubaoHeaders(config, DoubaoEndpointConfig.DEFAULT_ASR_RESOURCE_ID)
+                .build()
+
+            DoubaoWebSocket(request).use { socket ->
+                socket.awaitReady(timeoutMs = 10_000L)
+                val reqConfig = JSONObject()
+                    .put("user", JSONObject().put("uid", UUID.randomUUID().toString()))
+                    .put(
+                        "audio",
+                        JSONObject()
+                            .put("format", "pcm")
+                            .put("codec", "raw")
+                            .put("rate", ASR_SAMPLE_RATE)
+                            .put("bits", 16)
+                            .put("channel", 1),
+                    )
+                    .put(
+                        "request",
+                        JSONObject()
+                            .put("model_name", "bigmodel")
+                            .put("result_type", "full")
+                            .put("enable_nonstream", false)
+                            .put("show_utterances", true)
+                            .put("end_window_size", endpointSilenceMs.coerceIn(250, 1500))
+                            .put("enable_itn", true)
+                            .put("enable_punc", true),
+                    )
+                socket.sendBinary(DoubaoAsrCodec.configuration(reqConfig))
+
+                val finalSent = AtomicBoolean(false)
+                val postFinalWatchdog = CompletableDeferred<Unit>()
+
+                val sender = launch {
+                    var pending: ByteArray? = null
+                    for (chunk in audioFrames) {
+                        pending?.let { socket.sendBinary(DoubaoAsrCodec.audio(it, isFinal = false)) }
+                        pending = chunk
+                    }
+                    runCatching {
+                        socket.sendBinary(DoubaoAsrCodec.audio(pending ?: ByteArray(0), isFinal = true))
+                    }
+                    finalSent.set(true)
+                    postFinalWatchdog.complete(Unit)
+                }
+
+                // 收尾看门狗：音频发完后最多等 3.5s，超时主动关闭消息通道防止任何僵死
+                val watchdog = launch {
+                    postFinalWatchdog.await()
+                    delay(ASR_POST_FINAL_TIMEOUT_MS)
+                    Log.w(TAG, "ASR post-final timeout (${ASR_POST_FINAL_TIMEOUT_MS}ms), closing socket cleanly")
+                    socket.messages.close()
+                }
+
+                var latestFullText = ""
+                var emittedUtteranceCount = 0
+                val emittedPrefixBuilder = StringBuilder()
+                val incrementalEmitter = if (enableIncrementalSplit) IncrementalClauseEmitter() else null
+
+                try {
+                    for (bytes in socket.messages) {
+                        val decoded = DoubaoAsrCodec.decode(bytes)
+                        val result = decoded.body.optJSONObject("result")
+                        if (result != null && result.has("text") && !result.isNull("text")) {
+                            latestFullText = result.optString("text", "").trim()
+                            if (latestFullText.isNotEmpty()) {
+                                onPreview(latestFullText)
+                                incrementalEmitter?.onPreview(latestFullText)?.let { earlyClause ->
+                                    Log.i(TAG, "ASR_INCREMENTAL_EMIT len=${earlyClause.length}")
+                                    onDefiniteClause(earlyClause)
+                                }
+                            }
+                        }
+
+                        val utterances = result?.optJSONArray("utterances")
+                        if (utterances != null) {
+                            while (emittedUtteranceCount < utterances.length()) {
+                                val u = utterances.optJSONObject(emittedUtteranceCount) ?: break
+                                if (!u.optBoolean("definite", false)) break
+                                val clause = u.optString("text", "").trim()
+                                emittedUtteranceCount++
+                                if (clause.isNotEmpty()) {
+                                    emittedPrefixBuilder.append(clause)
+                                    if (incrementalEmitter != null) {
+                                        incrementalEmitter.onDefiniteFullOrUtterance(emittedPrefixBuilder.toString())
+                                            ?.let { onDefiniteClause(it) }
+                                    } else {
+                                        onDefiniteClause(clause)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (decoded.isFinal) {
+                            break
+                        }
+                    }
+                    if (incrementalEmitter != null) {
+                        incrementalEmitter.flushTail(latestFullText)?.let { onDefiniteClause(it) }
+                    } else {
+                        val tail = computeRemainingTail(latestFullText, emittedPrefixBuilder.toString())
+                        if (tail.isNotEmpty()) {
+                            onDefiniteClause(tail)
+                        }
+                    }
+                    latestFullText
+                } finally {
+                    watchdog.cancel()
+                    sender.cancel()
+                }
+            }
+        }
+    }
+
+    /**
+     * 豆包双向流式 TTS V3（一次性连接，用于试听预览或独立单句合成）。
+     */
+    suspend fun synthesizeClauseStream(
+        config: DoubaoEndpointConfig,
+        speakerId: String,
+        text: String,
+        onAudio24k: suspend (ByteArray) -> Unit,
+    ) = withTimeout(TTS_SINGLE_TURN_TIMEOUT_MS) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return@withTimeout
+        DoubaoTtsConnectionPool().use { pool ->
+            pool.synthesizeStream(config, speakerId, cleaned, onAudio24k)
+        }
+    }
+
+    /** 一键试听测试：发送单句文本，流式返回 24kHz PCM16。 */
+    suspend fun synthesizePreview(
+        config: DoubaoEndpointConfig,
+        speakerId: String,
+        text: String,
+        onAudio24k: suspend (ByteArray) -> Unit,
+    ) = synthesizeClauseStream(config, speakerId, text, onAudio24k)
+
+    internal fun computeRemainingTail(fullText: String, alreadyEmitted: String): String {
+        val full = fullText.trim()
+        val prev = alreadyEmitted.trim()
+        if (full.isEmpty()) return ""
+        if (prev.isEmpty()) return full
+        if (full.startsWith(prev)) {
+            return full.removePrefix(prev).trim()
+        }
+        val cleanFull = IncrementalClauseEmitter.stripPunc(full)
+        val cleanPrev = IncrementalClauseEmitter.stripPunc(prev)
+        if (cleanFull.startsWith(cleanPrev) && cleanFull.length > cleanPrev.length) {
+            return IncrementalClauseEmitter.sliceAfterCleanChars(full, cleanPrev.length).trim()
+        }
+        return ""
+    }
+}

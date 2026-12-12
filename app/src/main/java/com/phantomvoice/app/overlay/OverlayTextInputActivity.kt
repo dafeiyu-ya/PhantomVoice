@@ -1,0 +1,543 @@
+package com.phantomvoice.app.overlay
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.core.graphics.toColorInt
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationCompat
+import androidx.core.view.WindowInsetsCompat
+import com.phantomvoice.app.service.VoiceChangerService
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * 悬浮球与主页共用的「文字合成」透明暖纸多行输入浮卡：
+ * - 独立 `taskAffinity` + `excludeFromRecents`，拉起时绝不切出主 App，底层界面保持清晰可见；
+ * - 显式禁用横屏输入法全屏抽取模式（`IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN`），并自适应横竖屏紧凑尺寸与挖孔安全区；
+ * - 内置实时自动草稿记忆：误触外部收起、点「收起」或按返回键均完整保留已输入内容，仅在主动点「清空」或提交「合成变声」后清空；
+ * - 内置豆包 3.0 情感标签快插条（`[轻笑]` `[叹气]` `[耳语]` `[开心]` `[委屈]` `[惊讶]`），一键插入光标位置；
+ * - 120Hz `WindowInsetsAnimationCompat` 逐帧同步软键盘顶起与落回，且 100% 原生支持多行选区水滴拖动与系统复制/剪切/粘贴菜单。
+ */
+class OverlayTextInputActivity : ComponentActivity() {
+
+    private lateinit var rootView: FrameLayout
+    private lateinit var cardContainer: LinearLayout
+    private lateinit var headerRowView: LinearLayout
+    private lateinit var titleView: TextView
+    private lateinit var editText: EditText
+    private lateinit var emotionTagStrip: HorizontalScrollView
+    private lateinit var charCountView: TextView
+    private lateinit var pasteBtn: TextView
+    private lateinit var synthBtn: TextView
+
+    private var engineRunning = true
+    private var dismissing = false
+    private var statusTopPx = 0
+    private var navBottomPx = 0
+    private var cutoutLeftPx = 0
+    private var cutoutRightPx = 0
+    private var imeAnimating = false
+    private var entranceDone = false
+    private val resetPasteLabelRunnable = Runnable {
+        if (::pasteBtn.isInitialized) {
+            pasteBtn.text = "粘贴剪贴板"
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        }
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    dismissSmoothly()
+                }
+            },
+        )
+
+        val voiceName = intent.getStringExtra(EXTRA_VOICE_NAME).orEmpty().ifBlank { "豆包 3.0" }
+        val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
+        engineRunning = intent.getBooleanExtra(EXTRA_ENGINE_RUNNING, true)
+
+        // 优先恢复未提交的自动草稿，防止误触收起导致已输入文字丢失
+        val restoredText = savedDraft.ifEmpty { initialText }
+
+        val root = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(Color.TRANSPARENT)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnClickListener { dismissSmoothly() }
+        }
+        rootView = root
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(PAPER_WHITE.toColorInt(), dp(22f), HAIRLINE.toColorInt())
+            elevation = dp(14f)
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            )
+        }
+        cardContainer = card
+
+        // 1. 顶部编辑风眉标行：陶土圆点 + 标题 + 字数统计 + 收起
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        headerRowView = headerRow
+
+        val accentDot = View(this).apply {
+            val sz = dp(7f).toInt()
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply { rightMargin = dp(8f).toInt() }
+            background = roundedBg(TERRACOTTA.toColorInt(), dp(3.5f))
+        }
+
+        val titleTv = TextView(this).apply {
+            text = "文字合成 · $voiceName"
+            setTextColor(INK_MAIN.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("serif", Typeface.BOLD)
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleView = titleTv
+
+        val countTv = TextView(this).apply {
+            text = "${restoredText.length} 字"
+            setTextColor(INK_FAINT.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, 0, dp(10f).toInt(), 0)
+        }
+        charCountView = countTv
+
+        val closeBtn = TextView(this).apply {
+            text = "收起"
+            setTextColor(INK_SUB.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            background = roundedBg(PAPER_LINEN.toColorInt(), dp(12f))
+            setPadding(dp(10f).toInt(), dp(4f).toInt(), dp(10f).toInt(), dp(4f).toInt())
+            setOnClickListener { dismissSmoothly() }
+        }
+
+        headerRow.addView(accentDot)
+        headerRow.addView(titleTv)
+        headerRow.addView(countTv)
+        headerRow.addView(closeBtn)
+        card.addView(headerRow)
+
+        // 2. 多行原生可自由选区/拖动水滴/弹出复制剪切粘贴的暖纸输入框（横屏强制禁止输入法全屏白框模式）
+        val input = EditText(this).apply {
+            hint = "输入或粘贴要变声的文字（支持 3.0 情感标签如 [轻笑]）…"
+            setHintTextColor(INK_FAINT.toColorInt())
+            setTextColor(INK_MAIN.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setLineSpacing(dp(4f), 1.0f)
+            gravity = Gravity.TOP or Gravity.START
+            isSingleLine = false
+            isVerticalScrollBarEnabled = true
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+            background = roundedBg(PAPER_BG.toColorInt(), dp(14f), HAIRLINE.toColorInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+
+            if (restoredText.isNotEmpty()) {
+                setText(restoredText)
+                setSelection(restoredText.length)
+            }
+            addTextChangedListener(
+                object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) {
+                        val content = s?.toString().orEmpty()
+                        savedDraft = content
+                        charCountView.text = "${content.length} 字"
+                    }
+                },
+            )
+        }
+        editText = input
+        card.addView(input)
+
+        // 2.5 豆包 3.0 行内情感标签极简快插条（点一下直接插入光标处）
+        val tagScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(10f).toInt()
+            }
+        }
+        val tagRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        EMOTION_TAGS.forEachIndexed { idx, tag ->
+            val chip = TextView(this).apply {
+                text = tag
+                setTextColor(INK_SUB.toColorInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                background = roundedBg(PAPER_BG.toColorInt(), dp(11f), HAIRLINE.toColorInt())
+                setPadding(dp(9f).toInt(), dp(4f).toInt(), dp(9f).toInt(), dp(4f).toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (idx > 0) leftMargin = dp(6f).toInt()
+                }
+                setOnClickListener { insertAtCursor(tag) }
+            }
+            tagRow.addView(chip)
+        }
+        tagScroll.addView(tagRow)
+        emotionTagStrip = tagScroll
+        card.addView(tagScroll)
+
+        // 3. 底部快捷操作条：粘贴 · 清空  |  陶土橙「合成变声」主胶囊
+        val footerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        val paste = TextView(this).apply {
+            text = "粘贴剪贴板"
+            setTextColor(TERRACOTTA.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = roundedBg(TERRACOTTA_SOFT.toColorInt(), dp(14f))
+            setPadding(dp(12f).toInt(), dp(7f).toInt(), dp(12f).toInt(), dp(7f).toInt())
+            setOnClickListener { pasteClipboard() }
+        }
+        pasteBtn = paste
+
+        val clearBtn = TextView(this).apply {
+            text = "清空"
+            setTextColor(INK_SUB.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            background = roundedBg(PAPER_LINEN.toColorInt(), dp(14f))
+            setPadding(dp(12f).toInt(), dp(7f).toInt(), dp(12f).toInt(), dp(7f).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { leftMargin = dp(8f).toInt() }
+            setOnClickListener {
+                savedDraft = ""
+                editText.setText("")
+            }
+        }
+
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+
+        val synth = TextView(this).apply {
+            setTextColor(PAPER_WHITE.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(20f).toInt(), dp(8.5f).toInt(), dp(20f).toInt(), dp(8.5f).toInt())
+            setOnClickListener {
+                if (!engineRunning) {
+                    editText.hint = "请先在主页点击「启动变声引擎」后再合成…"
+                    return@setOnClickListener
+                }
+                submitSynthesis()
+            }
+        }
+        synthBtn = synth
+        syncEngineStateUi()
+
+        footerRow.addView(paste)
+        footerRow.addView(clearBtn)
+        footerRow.addView(spacer)
+        footerRow.addView(synth)
+        card.addView(footerRow)
+
+        root.addView(card)
+        setContentView(root)
+        applyOrientationMetrics()
+        // 默认不抢焦点、不强弹输入法；待用户点击输入框时再唤起键盘
+        root.requestFocus()
+
+        // 系统栏 + 挖孔安全区 + 静止态键盘偏移同步
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            statusTopPx = max(sysBars.top, cutout.top)
+            navBottomPx = sysBars.bottom
+            cutoutLeftPx = max(sysBars.left, cutout.left)
+            cutoutRightPx = max(sysBars.right, cutout.right)
+
+            applyOrientationMetrics()
+
+            if (!imeAnimating && entranceDone && !dismissing) {
+                val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                card.translationY = -computeSafeImeLift(imeBottom).toFloat()
+            }
+            insets
+        }
+
+        // Android 11+ 原生 120Hz 输入法动画逐帧联动：卡片紧贴输入法顶边缓慢丝滑顶起与落回
+        ViewCompat.setWindowInsetsAnimationCallback(
+            root,
+            object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+                    if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
+                        imeAnimating = true
+                    }
+                }
+
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+                ): WindowInsetsCompat {
+                    if (dismissing) return insets
+                    val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    card.translationY = -computeSafeImeLift(imeBottom).toFloat()
+                    return insets
+                }
+
+                override fun onEnd(animation: WindowInsetsAnimationCompat) {
+                    if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
+                        imeAnimating = false
+                    }
+                }
+            },
+        )
+
+        // 丝滑轻浮从底部滑出停稳（不强弹输入法）
+        card.alpha = 0f
+        card.translationY = dp(28f)
+        card.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(210L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction { entranceDone = true }
+            .start()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val voiceName = intent.getStringExtra(EXTRA_VOICE_NAME).orEmpty().ifBlank { "豆包 3.0" }
+        val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
+        engineRunning = intent.getBooleanExtra(EXTRA_ENGINE_RUNNING, true)
+        titleView.text = "文字合成 · $voiceName"
+        syncEngineStateUi()
+        if (savedDraft.isEmpty() && initialText.isNotEmpty() && editText.text.isNullOrEmpty()) {
+            editText.setText(initialText)
+            editText.setSelection(initialText.length)
+        }
+    }
+
+    override fun onDestroy() {
+        if (::pasteBtn.isInitialized) {
+            pasteBtn.removeCallbacks(resetPasteLabelRunnable)
+        }
+        super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyOrientationMetrics()
+        ViewCompat.requestApplyInsets(rootView)
+    }
+
+    private fun syncEngineStateUi() {
+        synthBtn.text = if (engineRunning) "合成变声" else "请先启动引擎"
+        synthBtn.background = roundedBg((if (engineRunning) TERRACOTTA else INK_FAINT).toColorInt(), dp(18f))
+    }
+
+    /**
+     * 自适应横竖屏紧凑度与安全区：
+     * - 竖屏：全宽 14dp 边距，3~6 行宽敞输入 + 3.0 情感标签快插条；
+     * - 横屏：居中限宽 540dp（避让左右挖孔），1~2 行紧凑高度，隐藏情感标签条确保键盘弹起不顶出屏幕！
+     */
+    private fun applyOrientationMetrics() {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val dm = resources.displayMetrics
+
+        val sideSafe = max(cutoutLeftPx, cutoutRightPx) + dp(14f).toInt()
+        val cardLp = cardContainer.layoutParams as FrameLayout.LayoutParams
+        if (isLandscape) {
+            val maxW = (dm.widthPixels - sideSafe * 2).coerceAtLeast(dp(260f).toInt())
+            cardLp.width = min(maxW, dp(540f).toInt())
+            cardLp.leftMargin = sideSafe
+            cardLp.rightMargin = sideSafe
+            cardLp.bottomMargin = navBottomPx + dp(8f).toInt()
+            cardContainer.setPadding(dp(16f).toInt(), dp(10f).toInt(), dp(16f).toInt(), dp(10f).toInt())
+            (headerRowView.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(7f).toInt()
+            editText.minLines = 1
+            editText.maxLines = 2
+            editText.setPadding(dp(12f).toInt(), dp(8f).toInt(), dp(12f).toInt(), dp(8f).toInt())
+            (editText.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(8f).toInt()
+            emotionTagStrip.visibility = View.GONE
+        } else {
+            cardLp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            cardLp.leftMargin = max(cutoutLeftPx, dp(14f).toInt())
+            cardLp.rightMargin = max(cutoutRightPx, dp(14f).toInt())
+            cardLp.bottomMargin = navBottomPx + dp(14f).toInt()
+            cardContainer.setPadding(dp(18f).toInt(), dp(15f).toInt(), dp(18f).toInt(), dp(15f).toInt())
+            (headerRowView.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(11f).toInt()
+            editText.minLines = 3
+            editText.maxLines = 6
+            editText.setPadding(dp(14f).toInt(), dp(12f).toInt(), dp(14f).toInt(), dp(12f).toInt())
+            (editText.layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(9f).toInt()
+            emotionTagStrip.visibility = View.VISIBLE
+        }
+        cardContainer.layoutParams = cardLp
+    }
+
+    private fun computeSafeImeLift(imeBottom: Int): Int {
+        val rawLift = max(0, imeBottom - navBottomPx)
+        val rootH = rootView.height
+        val cardH = cardContainer.height
+        if (rootH <= 0 || cardH <= 0) return rawLift
+        val baseMargin = (cardContainer.layoutParams as FrameLayout.LayoutParams).bottomMargin
+        val maxSafeLift = (rootH - cardH - baseMargin - statusTopPx - dp(6f).toInt()).coerceAtLeast(0)
+        return min(rawLift, maxSafeLift)
+    }
+
+    private fun insertAtCursor(snippet: String) {
+        val editable = editText.text ?: return
+        val start = editText.selectionStart.coerceAtLeast(0)
+        val end = editText.selectionEnd.coerceAtLeast(0)
+        val minPos = minOf(start, end)
+        val maxPos = maxOf(start, end)
+        editable.replace(minPos, maxPos, snippet)
+        editText.setSelection((minPos + snippet.length).coerceAtMost(editable.length))
+    }
+
+    private fun pasteClipboard() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = runCatching {
+            cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        }.getOrNull().orEmpty()
+        pasteBtn.removeCallbacks(resetPasteLabelRunnable)
+        if (text.isBlank()) {
+            pasteBtn.text = "剪贴板为空"
+            pasteBtn.postDelayed(resetPasteLabelRunnable, 1300L)
+            return
+        }
+        insertAtCursor(text)
+        pasteBtn.text = "已粘贴"
+        pasteBtn.postDelayed(resetPasteLabelRunnable, 1100L)
+    }
+
+    private fun submitSynthesis() {
+        val text = editText.text?.toString()?.trim().orEmpty()
+        if (text.isBlank()) {
+            editText.hint = "请先输入或粘贴需要变声的文字…"
+            return
+        }
+        // 成功提交合成后清空草稿，避免下次打开仍残留已发送过的文本
+        savedDraft = ""
+        val intent = Intent(this, VoiceChangerService::class.java).apply {
+            action = VoiceChangerService.ACTION_SYNTHESIZE_TEXT
+            putExtra(VoiceChangerService.EXTRA_TEXT, text)
+        }
+        runCatching { startService(intent) }
+        dismissSmoothly()
+    }
+
+    private fun dismissSmoothly() {
+        if (dismissing) return
+        dismissing = true
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(editText.windowToken, 0)
+        cardContainer.animate()
+            .alpha(0f)
+            .translationY(cardContainer.translationY + dp(20f))
+            .setDuration(140L)
+            .withEndAction {
+                finish()
+            }
+            .start()
+    }
+
+    private fun roundedBg(fillColor: Int, radiusPx: Float, strokeColor: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(fillColor)
+            if (strokeColor != null) setStroke(dp(0.8f).toInt().coerceAtLeast(1), strokeColor)
+        }
+
+    private fun dp(value: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
+
+    companion object {
+        const val EXTRA_VOICE_NAME = "extra_voice_name"
+        const val EXTRA_INITIAL_TEXT = "extra_initial_text"
+        const val EXTRA_ENGINE_RUNNING = "extra_engine_running"
+
+        private val EMOTION_TAGS = listOf("[轻笑]", "[叹气]", "[耳语]", "[开心]", "[委屈]", "[惊讶]")
+
+        /** 内存级草稿记忆：误触外部收起、点收起或按返回键后再次打开自动恢复，仅在「清空」或「合成变声」后清零。 */
+        @Volatile
+        private var savedDraft: String = ""
+
+        private const val PAPER_BG = "#FFF6F2EA"
+        private const val PAPER_WHITE = "#FFFFFCF7"
+        private const val PAPER_LINEN = "#EDE6DA"
+        private const val HAIRLINE = "#E2D9C9"
+        private const val TERRACOTTA = "#C85A32"
+        private const val TERRACOTTA_SOFT = "#F5E3DA"
+        private const val INK_MAIN = "#1F1C18"
+        private const val INK_SUB = "#6B6359"
+        private const val INK_FAINT = "#9E9589"
+    }
+}

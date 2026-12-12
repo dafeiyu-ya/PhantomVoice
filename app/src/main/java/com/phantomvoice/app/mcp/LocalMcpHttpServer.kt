@@ -1,0 +1,234 @@
+package com.phantomvoice.app.mcp
+
+import android.util.Log
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * 极轻量本机回环 HTTP/1.1 服务端（严格仅绑定 `127.0.0.1`，零第三方依赖）：
+ * - 专供 [McpProtocolRouter] 提供本地 Streamable HTTP MCP 接入；
+ * - 请求体上限 512 KB，连接读超时 15 秒，安全且极低内存占用。
+ */
+class LocalMcpHttpServer(
+    private val port: Int,
+    private val router: McpProtocolRouter,
+) : Closeable {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+    @Volatile
+    private var acceptJob: Job? = null
+
+    val boundPort: Int
+        get() = serverSocket?.localPort ?: port
+
+    fun start() {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val ss = ServerSocket(port, 16, loopback).apply {
+            reuseAddress = true
+        }
+        serverSocket = ss
+        acceptJob = scope.launch {
+            while (isActive && !ss.isClosed) {
+                val client = try {
+                    ss.accept()
+                } catch (_: SocketException) {
+                    break
+                } catch (t: Throwable) {
+                    if (!ss.isClosed) {
+                        Log.w(TAG, "accept error: ${t.message}")
+                    }
+                    break
+                }
+                launch {
+                    handleConnection(client)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleConnection(socket: Socket) {
+        socket.use { s ->
+            s.soTimeout = SOCKET_READ_TIMEOUT_MS
+            val input = BufferedInputStream(s.getInputStream())
+            val output = s.getOutputStream()
+            val req = try {
+                readHttpRequest(input)
+            } catch (_: SocketTimeoutException) {
+                return
+            } catch (tooLarge: PayloadTooLargeException) {
+                writeHttpResponse(
+                    output,
+                    McpHttpResponse(
+                        statusCode = 413,
+                        statusText = "Payload Too Large",
+                        headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                        body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"${tooLarge.message}"}}""",
+                    ),
+                )
+                return
+            } catch (_: Throwable) {
+                return
+            } ?: return
+
+            val response = try {
+                router.handle(req)
+            } catch (t: Throwable) {
+                McpHttpResponse(
+                    statusCode = 500,
+                    statusText = "Internal Server Error",
+                    headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                    body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}""",
+                )
+            }
+            runCatching { writeHttpResponse(output, response) }
+        }
+    }
+
+    private fun readHttpRequest(input: BufferedInputStream): McpHttpRequest? {
+        val requestLine = readAsciiLine(input) ?: return null
+        if (requestLine.isBlank()) return null
+        val parts = requestLine.split(' ')
+        if (parts.size < 2) return null
+        val method = parts[0].trim()
+        val path = parts[1].trim()
+
+        val headers = LinkedHashMap<String, String>()
+        var headerCount = 0
+        while (true) {
+            val line = readAsciiLine(input) ?: break
+            if (line.isEmpty()) break
+            headerCount++
+            if (headerCount > MAX_HEADERS) throw PayloadTooLargeException("Too many headers")
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val key = line.substring(0, colon).trim()
+                val value = line.substring(colon + 1).trim()
+                headers[key] = value
+            }
+        }
+
+        val transferEncoding = headers.entries.firstOrNull {
+            it.key.equals("transfer-encoding", ignoreCase = true)
+        }?.value.orEmpty()
+
+        val bodyBytes = if (transferEncoding.contains("chunked", ignoreCase = true)) {
+            readChunkedBody(input)
+        } else {
+            val contentLength = headers.entries.firstOrNull {
+                it.key.equals("content-length", ignoreCase = true)
+            }?.value?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            if (contentLength > MAX_BODY_BYTES) {
+                throw PayloadTooLargeException("Request body exceeds $MAX_BODY_BYTES bytes")
+            }
+            readExactBytes(input, contentLength)
+        }
+
+        return McpHttpRequest(
+            method = method,
+            path = path,
+            headers = headers,
+            body = bodyBytes.toString(Charsets.UTF_8),
+        )
+    }
+
+    private fun readAsciiLine(input: BufferedInputStream): String? {
+        val out = ByteArrayOutputStream(128)
+        var gotAny = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (gotAny) out.toString(Charsets.ISO_8859_1) else null
+            gotAny = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                if (out.size() >= MAX_LINE_BYTES) throw PayloadTooLargeException("Header line too long")
+                out.write(b)
+            }
+        }
+        return out.toString(Charsets.ISO_8859_1)
+    }
+
+    private fun readExactBytes(input: BufferedInputStream, length: Int): ByteArray {
+        if (length <= 0) return ByteArray(0)
+        val buf = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val n = input.read(buf, offset, length - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        return if (offset == length) buf else buf.copyOf(offset)
+    }
+
+    private fun readChunkedBody(input: BufferedInputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readAsciiLine(input)?.substringBefore(';')?.trim() ?: break
+            val chunkSize = sizeLine.toIntOrNull(16) ?: break
+            if (chunkSize == 0) {
+                // 跳过可能的 trailer 空行
+                while (true) {
+                    val trailer = readAsciiLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            if (out.size() + chunkSize > MAX_BODY_BYTES) {
+                throw PayloadTooLargeException("Chunked body exceeds $MAX_BODY_BYTES bytes")
+            }
+            val chunk = readExactBytes(input, chunkSize)
+            out.write(chunk)
+            readAsciiLine(input) // 跳过块尾 CRLF
+        }
+        return out.toByteArray()
+    }
+
+    private fun writeHttpResponse(output: OutputStream, response: McpHttpResponse) {
+        val bodyBytes = response.body.toByteArray(Charsets.UTF_8)
+        val sb = StringBuilder(256)
+        sb.append("HTTP/1.1 ").append(response.statusCode).append(' ').append(response.statusText).append("\r\n")
+        for ((k, v) in response.headers) {
+            sb.append(k).append(": ").append(v).append("\r\n")
+        }
+        sb.append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+        sb.append("Connection: close\r\n")
+        sb.append("\r\n")
+        output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        if (bodyBytes.isNotEmpty()) {
+            output.write(bodyBytes)
+        }
+        output.flush()
+    }
+
+    override fun close() {
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        acceptJob?.cancel()
+        acceptJob = null
+        scope.cancel()
+    }
+
+    private class PayloadTooLargeException(message: String) : Exception(message)
+
+    companion object {
+        private const val TAG = "PhantomVoice.McpHttp"
+        private const val SOCKET_READ_TIMEOUT_MS = 15_000
+        private const val MAX_BODY_BYTES = 512 * 1024
+        private const val MAX_LINE_BYTES = 8 * 1024
+        private const val MAX_HEADERS = 64
+    }
+}

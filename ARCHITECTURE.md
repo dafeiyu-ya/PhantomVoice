@@ -1,0 +1,199 @@
+<div align="center">
+
+# 幻声AI（PhantomVoice）系统架构文档
+
+**简体中文** · [English](./ARCHITECTURE_EN.md) · [返回 README](./README.md)
+
+</div>
+
+> 本文档严格对应 **v2.2.0** 最新代码实现，面向希望理解零 Hook 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
+
+---
+
+## 1. 模块分层与包结构
+
+整个项目为单模块 Android 应用（Kotlin + Jetpack Compose + Kotlin Coroutines，最小支持 Android 14 / API 34，`arm64-v8a`），按职责清晰划分为 9 个包：
+
+```text
+com.phantomvoice.app
+├── MainActivity.kt / PhantomVoiceApp.kt       # 宿主入口、Edge-to-Edge 与权限请求
+├── bridge/                                    # 零 Hook AudioPolicy 双后端音频桥与 IPC
+│   ├── AudioBridgeHost.kt                     # 宿主管控：拉起/守护/注销 Root 或 Shizuku 子进程
+│   ├── AudioBridgeChildMain.kt                # 独立受控子进程入口（uid=1000 / uid=2000）
+│   ├── AudioBridgeProtocol.kt                 # 二进制帧头协议（魔数、令牌、上下行音频与遥测）
+│   ├── ShizukuBridgeHelper.kt                 # Shizuku 安装/运行/授权状态查询与引导
+│   └── PcmResampler.kt                        # 16k/24k ↔ 48kHz 线性插值重采样与下抽取
+├── engine/                                    # 音频处理核心流水线与声学安全保护
+│   ├── VoiceChangerPipeline.kt                # 三场景状态机（实时对话 / 实时翻译 / 录音发送）
+│   ├── RemoteTranslationPipeline.kt           # 白名单下行内录 → 外语实时翻译 → 字幕 / 可选播报
+│   ├── HostMicCapture.kt                      # Root 模式宿主物理麦克风 16kHz 采集
+│   ├── LocalAudioPlayers.kt                   # SmoothPreviewPlayer（试听）与 LocalMonitorPlayer（耳返）
+│   └── HeadsetAudioGuard.kt                   # 耳机连接感知与外放防回声硬保护
+├── doubao/                                    # 火山引擎豆包语音底层流式协议
+│   ├── DoubaoCodecs.kt                        # 二进制帧编解码（BigModel ASR / Seed TTS 3.0）
+│   └── DoubaoStreamingClients.kt              # 流式 ASR、TTS 3.0 持久连接池与增量分句发射器
+├── translation/                               # 双向翻译双引擎解耦层
+│   ├── TranslationModels.kt                   # 语种规范化、双向语种对解析与统一接口模型
+│   ├── VolcArkTranslationEngine.kt            # 引擎 A：火山方舟 doubao-seed-translation（并行预取保序）
+│   └── VolcLiveInterpret2Engine.kt            # 引擎 B：豆包同声传译 2.0（纯 Protobuf WebSocket 原声复刻）
+├── service/                                   # 前台编排服务与状态总线
+│   ├── VoiceChangerService.kt                 # 主前台服务：统筹音频桥、流水线、浮窗与来电退让
+│   ├── PhantomRuntimeHub.kt                   # 跨界面/服务单向响应状态快照（RuntimeSnapshot）
+│   └── StartPreflightGuard.kt                 # 启动前白名单 / 密钥 / Shizuku / Root / 麦克风预检
+├── overlay/                                   # 独立 WindowManager 悬浮交互层
+│   ├── FloatingOverlayController.kt           # 三层解耦波浪悬浮球（微标窗 / 面板窗 / 固定圆球窗）
+│   ├── SubtitleOverlayController.kt           # 点击穿透暖纸双语悬浮字幕条（支持解锁拖动定位）
+│   └── OverlayTextInputActivity.kt            # 暖纸多行文字合成浮卡（含 3.0 情感标签快插）
+├── mcp/                                       # 本地回环 MCP 服务（AI Agent 语音联动）
+│   ├── McpServerService.kt                    # 独立轻量待命服务与可选 1px 透明防冻结锚点
+│   ├── LocalMcpHttpServer.kt                  # 纯标准库 127.0.0.1 HTTP 服务端 + 常量时间 Token 校验
+│   ├── McpProtocolRouter.kt                   # JSON-RPC 2.0 / Streamable HTTP 协议路由
+│   ├── PhantomMcpToolExecutor.kt              # 7 个业务工具执行与硬隔离校验
+│   ├── McpRuntimeHub.kt                       # MCP 运行状态快照
+│   └── McpEngineLaunchActivity.kt             # 后台 MCP 唤醒前台服务的受控透明跳板
+├── data/                                      # 持久化配置、音色库与白名单数据
+│   ├── PhantomSettings.kt                     # kotlinx.serialization 不可变配置模型
+│   ├── SettingsStore.kt                       # DataStore 持久化与参数边界清洗
+│   ├── DoubaoVoicePresets.kt                  # 69 款内置豆包 3.0 音色与自定义声音复刻管理
+│   └── AppWhitelistProvider.kt                # 第三方白名单扫描、系统硬隔离过滤与图标缓存
+└── ui/                                        # Warm Minimalism 暖纸编辑风 Compose 界面
+    ├── MainScreen.kt                          # 三页保活主框架（声控 / 应用 / 设置）与报头底栏
+    ├── TargetAppsTab.kt                       # 应用白名单搜索与三分组连续棉纸卡片
+    ├── SettingsTab.kt                         # 01–07 分章设置、诊断与开源联系入口
+    ├── ManualScreen.kt                        # 内置 4 章可滑动使用手册与原理图解
+    ├── VoicePickerSheet.kt                    # 音色抽屉、自定义 3.0 音色编辑器与内嵌试听
+    ├── RemoteListenSheet.kt                   # 听对方下行监听配置抽屉
+    ├── LanguagePickerSheet.kt                 # 四类双向语种独立选择抽屉
+    ├── EditorialBottomSheet.kt                # 统一物理跟手下滑关闭暖纸抽屉容器
+    ├── PhantomDesignTokens.kt                 # 色板、触控反馈与暖纸组件规范
+    └── PhantomViewModel.kt                    # UI 状态编排、预检、试听与连通性测试
+```
+
+---
+
+## 2. 零 Hook 双后端音频桥（`bridge/`）
+
+### 2.1 核心路由原理
+幻声AI 不向目标进程注入任何代码，而是利用 Android 系统原生 `AudioPolicy` 注册两条严格受控的 `r_submix` 动态混音轨：
+
+1. **上行虚拟麦克风轨（`MIX_ROLE_INJECTOR` + `ROUTE_FLAG_LOOP_BACK`）**：
+   - 规则限定 `RULE_MATCH_UID` 仅匹配用户勾选的第三方应用 UID（硬排除 `< 10000` 系统进程、本应用与隔离应用）；
+   - 当目标 App 打开麦克风录音时，系统 AudioFlinger 自动将其输入路由到本虚拟轨，子进程持续将合成的 48kHz 立体声 PCM16（空闲期输出 -78 dBFS 舒适底噪）注入其中。
+2. **下行白名单播放内录轨（`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER`）**：
+   - 仅在「实时翻译」且开启「听对方」时动态激活；
+   - 仅捕获白名单目标应用的下行播放音频（队友/对方人声），同时保持原声正常渲染到扬声器或耳机，抽样为 16kHz 单声道回传宿主送入下行翻译链路。
+3. **系统事件感知与自动退让**：
+   - 通过 `AudioRecordingCallback` 0ms 感知目标应用开始/停止录音（驱动「录音发送」自动灌注）；
+   - 通过 `AudioManager.OnModeChangedListener` 监听蜂窝通话（`MODE_IN_CALL` / `MODE_RINGTONE`），来电或外呼立即注销 `AudioPolicy` 退让释放，挂断后自动恢复。
+4. **并发录音放行**：
+   - 双后端统一使用 AOSP 标准 `AudioSystem.setA11yServicesUids` 临时放行并发录音（OPLUS Root 机型额外叠加 ColorOS 双保险），并在子进程退出时原样还原。
+
+### 2.2 Root vs Shizuku 双通道对比
+
+```mermaid
+flowchart LR
+    subgraph Host["幻声AI 主进程 (App UID)"]
+        SVC["VoiceChangerService"]
+        HOST["AudioBridgeHost"]
+        MIC["HostMicCapture\n(Root 模式)"]
+    end
+
+    subgraph ChildRoot["Root 子进程 (uid=1000 / KernelSU)"]
+        CR["AudioBridgeChildMain\n抽象命名空间 LocalSocket\nSO_PEERCRED + 24B Token"]
+    end
+
+    subgraph ChildShizuku["Shizuku 子进程 (uid=2000 / shell)"]
+        CS["AudioBridgeChildMain\n匿名 stdio 管道\n魔数同步 + 24B Token\n子进程侧直接采麦"]
+    end
+
+    SVC --> HOST
+    MIC --> HOST
+    HOST -- "Root 模式" --> CR
+    HOST -- "Shizuku 模式" --> CS
+    CR --> AP["Android AudioFlinger\nAudioPolicy + r_submix"]
+    CS --> AP
+```
+
+- **Root（KernelSU）通道**：通过 `su --ksu-no-new-privs` 拉起 `uid=1000` 受控子进程，双方通过抽象命名空间 `LocalSocket` 建立双向帧通道（校验 `SO_PEERCRED` 与每次随机生成的 24 字节令牌）。
+- **Shizuku（免 Root）通道**：通过 `Shizuku.newProcess` 以 `com.android.shell`（`uid=2000`）拉起同一份 `AudioBridgeChildMain`，改用进程私有匿名 `stdin/stdout` 管道传输二进制协议帧（自动魔数同步 + 24 字节令牌），并在子进程侧直接采集物理麦克风回传宿主，完全规避非 Root `u:r:shell:s0` SELinux Socket 限制；同时针对 Android 16/17 提供显式 `Context` 建轨回退。
+
+---
+
+## 3. 语音变声与双向实时翻译数据流（`engine/` + `doubao/` + `translation/`）
+
+### 3.1 上行链路：我说给对方
+
+```mermaid
+flowchart TD
+    M["物理麦克风 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\n能量 VAD + 400ms 开口预卷 + 外放回声门控"]
+    VAD -->|"原声透传"| INJ["AudioBridgeHost\n24k/16k → 48kHz 注入"]
+    VAD -->|"闭麦静音"| SIL["静音 / 舒适底噪"]
+    VAD -->|"实时对话 / 录音发送"| ASR["豆包流式 ASR\nBigModel Async"]
+    ASR --> SPLIT["增量分句发射器\nIncrementalClauseEmitter"]
+    SPLIT --> TTS["豆包 TTS 3.0 持久连接池\n69 款内置 + 自定义复刻"]
+
+    VAD -->|"实时翻译 · 引擎 A（方舟）"| ASR2["豆包流式 ASR"]
+    ASR2 --> ARK["VolcArkTranslationEngine\n并行预取保序翻译"]
+    ARK --> TTS
+
+    VAD -->|"实时翻译 · 引擎 B（同传 2.0）"| AST["VolcLiveInterpret2Engine\n纯 Protobuf 端到端原声复刻\nFloat32 → PCM16 本地转码"]
+
+    TTS --> PACE["整句缓冲 + 40ms 节拍泵送"]
+    AST --> PACE
+    PACE --> INJ
+    PACE -. "可选（耳机硬保护）" .-> MON["LocalMonitorPlayer\n低延迟耳返"]
+```
+
+### 3.2 下行链路：听对方说给我
+
+```mermaid
+flowchart LR
+    APP["白名单目标 App 下行播放音频"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER\n原声照常外放/入耳"]
+    CAP -->|"48k → 16kHz 回传"| REM["RemoteTranslationPipeline"]
+    REM -->|"引擎 A：方舟"| R1["豆包多语 ASR（支持 auto）\n→ 方舟翻译 → 译给我看语种"]
+    REM -->|"引擎 B：同传 2.0"| R2["同声传译 2.0 s2t 纯字幕模式"]
+    R1 --> SUB["SubtitleOverlayController\n点击穿透双语字幕条"]
+    R2 --> SUB
+    R1 -. "可选（仅连耳机开启）" .-> SPK["豆包 TTS 3.0 耳机轻播报\n+ 350ms 尾音回声门控"]
+    R2 -. "可选（仅连耳机开启）" .-> SPK
+```
+
+### 3.3 声学安全保护（`HeadsetAudioGuard`）
+- **实时对话 & 实时翻译**：只有检测到有线 / USB / 蓝牙耳机输出时才允许开启「耳返」或「语音播报对方译文」；耳机拔出经 800ms 防抖确认后自动强制关闭并同步持久化。
+- **录音发送**：灌注音频直接走 `r_submix` 虚拟轨且不采集物理麦克风，外放与耳机全状态允许安全耳返监听。
+
+---
+
+## 4. 三层解耦悬浮球架构（`overlay/FloatingOverlayController.kt`）
+
+悬浮球摒弃单窗口动态缩放方案，在 `WindowManager` 中严格按 Z-order 挂载 **3 个独立解耦窗口**：
+
+| 层级 | 窗口句柄 | 尺寸与属性 | 职责 |
+| :--- | :--- | :--- | :--- |
+| **Z=3（最顶层）** | `orbWindow` | **终身固定 `64dp × 64dp`** | 承载 5 瓣呼吸波浪球（`WavyOrbView`）与长按隐藏侧边微标（`EdgeDockPeekView`）；展开、收起、抽屉开关全程 **0 次 `relayoutWindow`**，支持 0ms 满屏跟手拖拽、2D 临界阻尼弹簧贴边与可选「屏幕边缘液态引力」 |
+| **Z=2（中层）** | `panelWindow` | 展开前一次性预分配 `300dp × (76dp + 自适应抽屉高)` | 承载单一暖棉纸波浪云控制条与音色/语种滚动抽屉（`WavyPanelLayout`）；横竖屏按真实上下可用空间自动决策方向与抽屉高度，开关抽屉全程纯 GPU 120Hz 形变，0 次窗口尺寸重排 |
+| **Z=1（最底层）** | `badgeWindow` | `68dp × 28dp`，`FLAG_NOT_TOUCHABLE` | 独立承载球体正下方 0.00px 居中的暖纸状态微胶囊（带状态主色圆点），展开淡出、收起淡入，完全穿透点击 |
+
+**单波浪云视觉融合**：展开进度 `morphX` 通过同一 VSync 回调同时驱动 `panelWindow` 与 `orbWindow`；`orbWindow` 在 `0 → 0.30` 进度内平滑收敛外波浪、外阴影与边缘引力为纯净圆形内嵌头像，将唯一波浪外轮廓无缝交接给底层 `panelWindow`。
+
+---
+
+## 5. 本地回环 MCP 架构（`mcp/`）
+
+- **网络边界**：`LocalMcpHttpServer` 强制绑定 `127.0.0.1`（默认端口 `18765`），拒绝任何非回环访问；所有请求均强制常量时间校验 256-bit 随机 `Bearer Token`（Fail-Closed）。
+- **协议兼容**：`McpProtocolRouter` 同时兼容标准 Streamable HTTP MCP（JSON-RPC 2.0 `initialize` / `tools/list` / `tools/call`）与本地 AI Agent 直连发现。
+- **权限与隔离**：
+  - 开放 7 个受控业务工具：`get_status`、`list_voices`、`list_target_apps`、`start_voice_changer`、`stop_voice_changer`、`update_voice_settings`、`prepare_voice_message`；
+  - 密钥隔离：所有工具返回均脱敏，绝不读取或暴露火山引擎 API Key；
+  - UID 隔离：与配置层、音频桥子进程共同组成三层硬隔离，拒绝将系统进程、本应用与隔离应用加入白名单。
+
+---
+
+## 6. 状态流与 UI 架构（`ui/` + `service/` + `data/`）
+
+- **单向数据流**：
+  - 持久配置由 `SettingsStore`（DataStore + `kotlinx.serialization`）统一读写与参数边界清洗，暴露 `StateFlow<PhantomSettings>`；
+  - 运行态遥测、耳机状态、字幕与引擎状态由 `PhantomRuntimeHub` 聚合为不可变 `RuntimeSnapshot`，同步驱动 Compose 主界面、悬浮球与双语字幕条。
+- **三页保活与焦点管理**：
+  - `MainScreen` 采用三页保活 + `graphicsLayer` 满帧切换，配合 `MainActivity` 的 `adjustResize|stateAlwaysHidden`、`ON_STOP` / 切页 / 滑动 / 关抽屉统一失焦收键盘与 `imePadding()`，确保输入体验连贯利落。
+- **测试覆盖**：`app/src/test` 包含 37 项单元测试，覆盖编解码器、增量分句与精确尾缀切片、方舟翻译保序队列、同声传译 2.0 Protobuf 编解码、耳机防回声规则、启动前预检守卫与安全白名单硬隔离。

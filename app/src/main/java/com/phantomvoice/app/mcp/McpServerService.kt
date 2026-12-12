@@ -1,0 +1,321 @@
+package com.phantomvoice.app.mcp
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.phantomvoice.app.BuildConfig
+import com.phantomvoice.app.MainActivity
+import com.phantomvoice.app.R
+import com.phantomvoice.app.data.PhantomSettings
+import com.phantomvoice.app.data.SettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+/**
+ * 轻量常驻本地 MCP 待命服务（仅监听 127.0.0.1 回环端口，不占用麦克风与 Root 音频桥）：
+ * - 使用 `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`，极低内存/电量待命；
+ * - 供大肥鱼等本机 AI Agent 随时通过语音指令拉起或控制幻声AI。
+ */
+class McpServerService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var settingsStore: SettingsStore
+    private lateinit var executor: PhantomMcpToolExecutor
+
+    @Volatile
+    private var activeServer: LocalMcpHttpServer? = null
+    @Volatile
+    private var activePort: Int = -1
+    @Volatile
+    private var latestToken: String = ""
+    @Volatile
+    private var keepAliveAnchor: View? = null
+    @Volatile
+    private var foregroundActive: Boolean = false
+    @Volatile
+    private var stopping: Boolean = false
+
+    override fun onCreate() {
+        super.onCreate()
+        settingsStore = SettingsStore(applicationContext)
+        executor = PhantomMcpToolExecutor(applicationContext, settingsStore)
+        ensureNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopping = true
+            foregroundActive = false
+            stopServerImmediate()
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            cancelNotification()
+            scope.launch {
+                try {
+                    settingsStore.update { it.copy(mcpServerEnabled = false) }
+                } finally {
+                    stopSelf()
+                }
+            }
+            return START_NOT_STICKY
+        }
+
+        stopping = false
+        val startedFg = runCatching {
+            startForeground(
+                NOTIFICATION_ID,
+                buildNotification(PhantomSettings.DEFAULT_MCP_PORT, "正在启动本机回环 MCP 服务…"),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+            foregroundActive = true
+            true
+        }.getOrElse { err ->
+            foregroundActive = false
+            cancelNotification()
+            Log.w(TAG, "McpServerService startForeground failed: ${err.message}")
+            McpRuntimeHub.update {
+                it.copy(running = false, lastError = "无法启动 MCP 常驻服务：${err.message}")
+            }
+            stopSelf()
+            false
+        }
+        if (!startedFg) return START_NOT_STICKY
+
+        observeSettingsIfNeeded()
+        return START_STICKY
+    }
+
+    @Volatile
+    private var observing = false
+
+    private fun observeSettingsIfNeeded() {
+        if (observing) return
+        observing = true
+        scope.launch {
+            settingsStore.settingsFlow.collectLatest { settings ->
+                if (!settings.mcpServerEnabled) {
+                    stopServerAndSelf()
+                    return@collectLatest
+                }
+                val token = settings.mcpBearerToken.trim().ifEmpty {
+                    val generated = McpRuntimeHub.generateBearerToken()
+                    settingsStore.update { cur ->
+                        if (cur.mcpBearerToken.isBlank()) cur.copy(mcpBearerToken = generated) else cur
+                    }
+                    generated
+                }
+                latestToken = token
+                ensureHttpServerBound(settings.mcpServerPort)
+                updateOverlayKeepAliveAnchor(settings.mcpOverlayKeepAlive)
+            }
+        }
+    }
+
+    /**
+     * 可选防冻结保活锚点：挂载 1×1 px 全透明不可触摸悬浮窗，
+     * 令 ColorOS Hans 墓碑识别为 `importance=floatWindow` 而永不冻结 127.0.0.1 端口。
+     */
+    private fun updateOverlayKeepAliveAnchor(enabled: Boolean) {
+        mainHandler.post {
+            val shouldAttach = enabled && activeServer != null && Settings.canDrawOverlays(applicationContext)
+            if (shouldAttach) {
+                if (keepAliveAnchor != null) return@post
+                val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+                val anchor = View(applicationContext).apply {
+                    alpha = 0f
+                    isClickable = false
+                    isFocusable = false
+                }
+                val lp = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = 0
+                    y = 0
+                }
+                runCatching {
+                    wm.addView(anchor, lp)
+                    keepAliveAnchor = anchor
+                    Log.i(TAG, "MCP_OVERLAY_KEEP_ALIVE_ATTACHED")
+                }.onFailure { err ->
+                    Log.w(TAG, "MCP_OVERLAY_KEEP_ALIVE_FAILED: ${err.message}")
+                }
+            } else {
+                removeOverlayKeepAliveAnchorOnMain()
+            }
+        }
+    }
+
+    private fun removeOverlayKeepAliveAnchorOnMain() {
+        val anchor = keepAliveAnchor ?: return
+        keepAliveAnchor = null
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+        runCatching { wm.removeViewImmediate(anchor) }
+    }
+
+    @Synchronized
+    private fun ensureHttpServerBound(port: Int) {
+        if (activeServer != null && activePort == port) {
+            McpRuntimeHub.update { it.copy(running = true, port = port, lastError = "") }
+            return
+        }
+        runCatching { activeServer?.close() }
+        activeServer = null
+        activePort = -1
+
+        val router = McpProtocolRouter(
+            serverVersion = BuildConfig.VERSION_NAME,
+            bearerTokenProvider = { latestToken },
+            executor = executor,
+            onToolInvoked = { toolName -> McpRuntimeHub.recordToolCall(toolName) },
+        )
+        val server = LocalMcpHttpServer(port = port, router = router)
+        try {
+            server.start()
+            activeServer = server
+            activePort = port
+            McpRuntimeHub.update {
+                it.copy(
+                    running = true,
+                    port = port,
+                    lastError = "",
+                )
+            }
+            updateNotification(port, "127.0.0.1:$port/mcp · 供大肥鱼等 AI 联动")
+            Log.i(TAG, "MCP_SERVER_STARTED http://127.0.0.1:$port/mcp")
+        } catch (t: Throwable) {
+            runCatching { server.close() }
+            val msg = "端口 $port 启动失败：${t.message ?: t.javaClass.simpleName}（可更换其他端口）"
+            Log.w(TAG, msg)
+            McpRuntimeHub.update {
+                it.copy(
+                    running = false,
+                    port = port,
+                    lastError = msg,
+                )
+            }
+            updateNotification(port, msg)
+        }
+    }
+
+    private fun stopServerImmediate() {
+        runCatching { activeServer?.close() }
+        activeServer = null
+        activePort = -1
+        mainHandler.post { removeOverlayKeepAliveAnchorOnMain() }
+        McpRuntimeHub.update { it.copy(running = false, lastError = "") }
+    }
+
+    private fun stopServerAndSelf() {
+        stopping = true
+        foregroundActive = false
+        stopServerImmediate()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        cancelNotification()
+        stopSelf()
+    }
+
+    private fun cancelNotification() {
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "幻声AI 本地 MCP 服务",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "本机回环 127.0.0.1 MCP 待命通知，保障大肥鱼等 AI 随时唤醒变声"
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun updateNotification(port: Int, text: String) {
+        if (stopping || !foregroundActive) return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(NOTIFICATION_ID, buildNotification(port, text))
+    }
+
+    private fun buildNotification(port: Int, contentText: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            101,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("幻声AI · 本地 MCP 待命中（:$port）")
+            .setContentText(contentText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openIntent)
+            .build()
+    }
+
+    override fun onDestroy() {
+        stopping = true
+        foregroundActive = false
+        cancelNotification()
+        runCatching { activeServer?.close() }
+        activeServer = null
+        activePort = -1
+        removeOverlayKeepAliveAnchorOnMain()
+        mainHandler.removeCallbacksAndMessages(null)
+        McpRuntimeHub.update { it.copy(running = false) }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val TAG = "PhantomVoice.McpSvc"
+        private const val CHANNEL_ID = "phantom_voice_mcp_channel"
+        private const val NOTIFICATION_ID = 20262
+        const val ACTION_START = "com.phantomvoice.app.mcp.START"
+        const val ACTION_STOP = "com.phantomvoice.app.mcp.STOP"
+
+        fun start(context: Context) {
+            val intent = Intent(context, McpServerService::class.java).setAction(ACTION_START)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, McpServerService::class.java).setAction(ACTION_STOP)
+            runCatching { context.startService(intent) }
+        }
+    }
+}

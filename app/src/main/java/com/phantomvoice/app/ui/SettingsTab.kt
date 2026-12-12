@@ -1,0 +1,1738 @@
+package com.phantomvoice.app.ui
+
+import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
+import com.phantomvoice.app.BuildConfig
+import com.phantomvoice.app.bridge.ShizukuAvailability
+import com.phantomvoice.app.bridge.ShizukuStatus
+import com.phantomvoice.app.data.ArkTranslationConfig
+import com.phantomvoice.app.data.BridgeBackendMode
+import com.phantomvoice.app.data.PhantomSettings
+import com.phantomvoice.app.mcp.McpRuntimeSnapshot
+import com.phantomvoice.app.service.EngineRunState
+import com.phantomvoice.app.service.RuntimeSnapshot
+import com.phantomvoice.app.translation.TranslationEngineType
+import kotlinx.coroutines.delay
+
+// =============================================================================
+// Tab 3：编辑式分章设置（统一 L1 棉纸卡片 + API 智能折叠 + 专属手册与诊断）
+// =============================================================================
+
+@Composable
+internal fun SettingsTab(
+    settings: PhantomSettings,
+    runtime: RuntimeSnapshot,
+    shizukuStatus: ShizukuStatus,
+    mcpRuntime: McpRuntimeSnapshot,
+    previewStatus: String,
+    previewBusy: Boolean,
+    translationTestStatus: String,
+    translationTestBusy: Boolean,
+    liveInterpret2TestStatus: String,
+    liveInterpret2TestBusy: Boolean,
+    hasOverlayPermission: Boolean,
+    hasBatteryWhitelist: Boolean,
+    initialExpandDiagnostics: Boolean,
+    onUpdate: ((PhantomSettings) -> PhantomSettings) -> Unit,
+    onSwitchBackendMode: (BridgeBackendMode) -> Unit,
+    onRequestShizuku: () -> Unit,
+    onOpenShizuku: () -> Unit,
+    onRefreshShizuku: () -> Unit,
+    onToggleMcp: (Boolean) -> Unit,
+    onRegenerateMcpToken: () -> Unit,
+    onUpdateMcpPort: (Int) -> Unit,
+    onTestPreview: () -> Unit,
+    onTestTranslation: () -> Unit,
+    onTestLiveInterpret2: () -> Unit,
+    onOpenManual: () -> Unit,
+) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val isApiConfigured = settings.effectiveAsrConfig().isConfigured() && settings.effectiveTtsConfig().isConfigured()
+    val isTranslationConfigured = settings.isActiveTranslationConfigured()
+
+    // 仅在首次进入时决定默认折叠态，避免用户输入第 1 个字符时卡片突然自动合上
+    var apiExpanded by remember { mutableStateOf(!isApiConfigured) }
+    var arkExpanded by remember { mutableStateOf(false) }
+
+    val hideKeyboardOnScroll = remember(focusManager, keyboardController) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    var showAsrKey by remember { mutableStateOf(false) }
+    var showArkKey by remember { mutableStateOf(false) }
+    var showAst2Key by remember { mutableStateOf(false) }
+    var mcpExpanded by remember(settings.mcpServerEnabled) { mutableStateOf(settings.mcpServerEnabled) }
+    var showMcpToken by remember { mutableStateOf(false) }
+    var editingPort by remember { mutableStateOf(false) }
+    var portDraft by remember(settings.mcpServerPort) { mutableStateOf(settings.mcpServerPort.toString()) }
+    var copiedHint by remember { mutableStateOf("") }
+    var aboutCopiedHint by remember { mutableStateOf("") }
+    var showDiagnostics by remember(initialExpandDiagnostics) { mutableStateOf(initialExpandDiagnostics) }
+
+    LaunchedEffect(copiedHint) {
+        if (copiedHint.isNotEmpty()) {
+            delay(1800)
+            copiedHint = ""
+        }
+    }
+    LaunchedEffect(aboutCopiedHint) {
+        if (aboutCopiedHint.isNotEmpty()) {
+            delay(1800)
+            aboutCopiedHint = ""
+        }
+    }
+
+    fun copyToClipboard(label: String, text: String, hint: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        copiedHint = hint
+    }
+
+    fun openExternalUrl(url: String, fallbackCopyLabel: String) {
+        val opened = runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+        }.isSuccess
+        if (!opened) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(fallbackCopyLabel, url))
+            aboutCopiedHint = "已复制$fallbackCopyLabel：$url"
+        }
+    }
+
+    fun openContactEmail(email: String) {
+        val opened = runCatching {
+            context.startActivity(Intent(Intent.ACTION_SENDTO, "mailto:$email".toUri()))
+        }.isSuccess
+        if (!opened) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("联系邮箱", email))
+            aboutCopiedHint = "未检测到邮件应用，已复制邮箱：$email"
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    fun openBatteryKeepAliveSettings() {
+        val reqIntent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            "package:${context.packageName}".toUri(),
+        )
+        val ok = runCatching { context.startActivity(reqIntent) }.isSuccess
+        if (!ok) {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        "package:${context.packageName}".toUri(),
+                    ),
+                )
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .nestedScroll(hideKeyboardOnScroll)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                    },
+                )
+            }
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = PageHorizontalPadding, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
+    ) {
+        // 01 · 运行模式与浮窗
+        Column {
+            SectionEyebrow("01 · 运行模式与浮窗")
+            PaperCard(contentPadding = PaddingValues(0.dp)) {
+                // 底层音频桥授权模式（Root KernelSU ↔ 免 Root Shizuku 双模式热切）
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("音频桥授权模式", color = InkMain, fontSize = 14.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(PaperLinen)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        val isShizuku = settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (!isShizuku) PaperSheet else Color.Transparent)
+                                .border(
+                                    0.6.dp,
+                                    if (!isShizuku) Hairline else Color.Transparent,
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
+                                    onSwitchBackendMode(BridgeBackendMode.ROOT_KSU)
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Root（KernelSU）",
+                                color = if (!isShizuku) Terracotta else InkSub,
+                                fontSize = 12.sp,
+                                fontWeight = if (!isShizuku) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isShizuku) PaperSheet else Color.Transparent)
+                                .border(
+                                    0.6.dp,
+                                    if (isShizuku) Hairline else Color.Transparent,
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
+                                    onSwitchBackendMode(BridgeBackendMode.SHIZUKU)
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Shizuku（免 Root）",
+                                color = if (isShizuku) Terracotta else InkSub,
+                                fontSize = 12.sp,
+                                fontWeight = if (isShizuku) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    if (settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU) {
+                        val statusDot = when (shizukuStatus.availability) {
+                            ShizukuAvailability.READY -> Sage
+                            ShizukuAvailability.NEEDS_PERMISSION -> Terracotta
+                            else -> InkFaint.copy(alpha = 0.55f)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDot),
+                                )
+                                Text(
+                                    text = shizukuStatus.summary,
+                                    color = if (shizukuStatus.isReady) Sage else InkSub,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                            when (shizukuStatus.availability) {
+                                ShizukuAvailability.NEEDS_PERMISSION -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(Terracotta)
+                                            .warmTapClickable(onClick = onRequestShizuku)
+                                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "授权",
+                                            color = PaperSheet,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                                ShizukuAvailability.NOT_RUNNING -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(TerracottaSoft)
+                                            .border(0.6.dp, Terracotta.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                            .warmTapClickable(onClick = onOpenShizuku)
+                                            .padding(horizontal = 11.dp, vertical = 5.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "打开",
+                                            color = Terracotta,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(PaperLinen)
+                                            .border(0.6.dp, Hairline, RoundedCornerShape(14.dp))
+                                            .warmTapClickable(onClick = onRefreshShizuku)
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "刷新",
+                                            color = InkSub,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "按需通过 KernelSU / Root 拉起受控 uid=1000 音频桥，停机即彻底注销归零",
+                            color = InkFaint,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
+
+                CardInsetDivider()
+
+                WarmSwitchRow(
+                    title = "5 瓣波浪圆悬浮球",
+                    subtitle = if (hasOverlayPermission) "单击展开 · 长按贴边 · 点击他处收起" else "尚未授予悬浮窗权限",
+                    checked = settings.floatingOverlayEnabled,
+                    onCheckedChange = { on -> onUpdate { it.copy(floatingOverlayEnabled = on) } },
+                )
+                if (!hasOverlayPermission) {
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                "package:${context.packageName}".toUri(),
+                            )
+                            context.startActivity(intent)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.75.dp, Terracotta.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    ) {
+                        Text("前往系统设置开启悬浮窗权限", color = Terracotta, fontSize = 12.sp)
+                    }
+                }
+                AnimatedVisibility(visible = settings.floatingOverlayEnabled) {
+                    Column {
+                        CardInsetDivider()
+                        WarmSwitchRow(
+                            title = "悬浮球边缘液态引力",
+                            subtitle = "贴边停靠与拽离时波浪呈液态磁吸，关闭后保持对称圆球",
+                            checked = settings.overlayEdgeGravityEnabled,
+                            onCheckedChange = { on -> onUpdate { it.copy(overlayEdgeGravityEnabled = on) } },
+                        )
+                    }
+                }
+                CardInsetDivider()
+                WarmSwitchRow(
+                    title = "录音发送 · 灌入完成轻震提醒",
+                    subtitle = "灌入完成后轻震，提示松手发送",
+                    checked = settings.vibrateOnInjectDone,
+                    onCheckedChange = { on -> onUpdate { it.copy(vibrateOnInjectDone = on) } },
+                )
+            }
+        }
+
+        // 02 · 声学与收音
+        Column {
+            SectionEyebrow("02 · 声学与收音")
+            PaperCard(contentPadding = PaddingValues(0.dp)) {
+                // 实时断句停顿时间
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("实时断句停顿时间", color = InkMain, fontSize = 14.sp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(PaperLinen)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        listOf(300, 400, 600, 800).forEach { ms ->
+                            val sel = settings.endpointSilenceMs == ms
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) PaperSheet else Color.Transparent)
+                                    .border(
+                                        0.6.dp,
+                                        if (sel) Hairline else Color.Transparent,
+                                        RoundedCornerShape(8.dp),
+                                    )
+                                    .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
+                                        onUpdate { it.copy(endpointSilenceMs = ms) }
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "${ms}ms",
+                                    color = if (sel) Terracotta else InkSub,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                CardInsetDivider()
+
+                // 开麦触发门限
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("开麦触发门限（VAD RMS）", color = InkMain, fontSize = 14.sp)
+                        Text(
+                            "${settings.vadRmsThreshold}",
+                            color = Terracotta,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Slider(
+                        value = settings.vadRmsThreshold.toFloat(),
+                        onValueChange = { v -> onUpdate { it.copy(vadRmsThreshold = v.toInt()) } },
+                        valueRange = 120f..1000f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Terracotta,
+                            activeTrackColor = Terracotta,
+                            inactiveTrackColor = PaperLinen,
+                        ),
+                    )
+                    Text("安静室内推荐 280~380，嘈杂环境可适当调高", color = InkFaint, fontSize = 11.5.sp)
+                }
+            }
+        }
+
+        // 03 · 豆包语音服务（已配置默认折叠为精致摘要行，未配置自动展开）
+        Column {
+            SectionEyebrow("03 · 豆包语音服务")
+            PaperCard(contentPadding = PaddingValues(0.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 60.dp)
+                        .warmTapClickable(pressedScale = 0.99f, pressedAlpha = 0.82f) { apiExpanded = !apiExpanded }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (isApiConfigured) Sage else Terracotta),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (isApiConfigured) "已配置 · 豆包语音 3.0" else "尚未配置火山引擎 API Key",
+                                color = InkMain,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = if (apiExpanded) "流式语音识别 ASR + 豆包语音合成 3.0（Seed TTS 3.0）" else "点击展开修改 API Key 或试听连通性",
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (apiExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = InkFaint,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+
+                AnimatedVisibility(visible = apiExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        @Suppress("DEPRECATION")
+                        OutlinedTextField(
+                            value = settings.doubaoAsr.apiKey,
+                            onValueChange = { v ->
+                                onUpdate {
+                                    it.copy(
+                                        doubaoAsr = it.doubaoAsr.copy(apiKey = v),
+                                    )
+                                }
+                            },
+                            label = { Text("火山引擎 API Key（X-Api-Key）") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = warmTextFieldColors(),
+                            visualTransformation = if (showAsrKey) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showAsrKey = !showAsrKey }) {
+                                    Icon(
+                                        if (showAsrKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = null,
+                                        tint = InkSub,
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Button(
+                            onClick = onTestPreview,
+                            enabled = !previewBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(22.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Terracotta, contentColor = PaperSheet),
+                            contentPadding = PaddingValues(vertical = 12.dp),
+                        ) {
+                            if (previewBusy) {
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = PaperSheet)
+                            } else {
+                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text("测试连通并试听当前音色", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                        }
+
+                        if (previewStatus.isNotBlank()) {
+                            Text(previewStatus, color = Terracotta, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 04 · 翻译引擎（双引擎热切：火山方舟翻译 + 3.0 声线 ↔ 豆包同声传译 2.0 原声复刻）
+        Column {
+            val isAst2Selected = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
+            SectionEyebrow("04 · 翻译引擎")
+            PaperCard(contentPadding = PaddingValues(0.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 60.dp)
+                        .warmTapClickable(pressedScale = 0.99f, pressedAlpha = 0.82f) { arkExpanded = !arkExpanded }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (isTranslationConfigured) Sage else InkFaint.copy(alpha = 0.45f)),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = when {
+                                    isTranslationConfigured && isAst2Selected -> "已配置 · 同声传译 2.0（原声复刻）"
+                                    isTranslationConfigured -> "已配置 · 豆包翻译大模型（火山方舟）"
+                                    isAst2Selected -> "尚未配置同声传译 2.0 密钥"
+                                    else -> "尚未配置火山方舟 API Key"
+                                },
+                                color = InkMain,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = if (arkExpanded) {
+                                    if (isAst2Selected) {
+                                        "端到端语音同传 · 零样本复刻原声 + 极低延迟"
+                                    } else {
+                                        "国际游戏与语音通话实时同传 · 保留全部 3.0 声线"
+                                    }
+                                } else {
+                                    "点击展开切换翻译引擎、填入密钥或测试连通性"
+                                },
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (arkExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = InkFaint,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+
+                AnimatedVisibility(visible = arkExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 双引擎切换栏（方舟翻译 + 3.0 声线 ↔ 同声传译 2.0 端到端）
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("翻译引擎方案", color = InkSub, fontSize = 12.sp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(PaperLinen)
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                val arkSelected = !isAst2Selected
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (arkSelected) PaperSheet else Color.Transparent)
+                                        .border(
+                                            0.6.dp,
+                                            if (arkSelected) Hairline else Color.Transparent,
+                                            RoundedCornerShape(8.dp),
+                                        )
+                                        .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
+                                            onUpdate { it.copy(translationEngine = TranslationEngineType.ARK_SEED_TRANSLATION) }
+                                        }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "方舟翻译 + 3.0 声线",
+                                        color = if (arkSelected) Terracotta else InkSub,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (arkSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isAst2Selected) PaperSheet else Color.Transparent)
+                                        .border(
+                                            0.6.dp,
+                                            if (isAst2Selected) Hairline else Color.Transparent,
+                                            RoundedCornerShape(8.dp),
+                                        )
+                                        .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
+                                            onUpdate { it.copy(translationEngine = TranslationEngineType.LIVE_INTERPRET_2) }
+                                        }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "同声传译 2.0",
+                                        color = if (isAst2Selected) Terracotta else InkSub,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (isAst2Selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!isAst2Selected) {
+                            @Suppress("DEPRECATION")
+                            OutlinedTextField(
+                                value = settings.arkTranslation.apiKey,
+                                onValueChange = { v ->
+                                    onUpdate {
+                                        it.copy(arkTranslation = it.arkTranslation.copy(apiKey = v))
+                                    }
+                                },
+                                label = { Text("火山方舟 API Key（Bearer Token）") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = warmTextFieldColors(),
+                                visualTransformation = if (showArkKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showArkKey = !showArkKey }) {
+                                        Icon(
+                                            if (showArkKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = null,
+                                            tint = InkSub,
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            OutlinedTextField(
+                                value = settings.arkTranslation.model,
+                                onValueChange = { v ->
+                                    onUpdate {
+                                        it.copy(arkTranslation = it.arkTranslation.copy(model = v))
+                                    }
+                                },
+                                label = { Text("翻译模型 / 接入点 ID") },
+                                placeholder = { Text(ArkTranslationConfig.DEFAULT_MODEL, color = InkFaint) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = warmTextFieldColors(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            Button(
+                                onClick = onTestTranslation,
+                                enabled = !translationTestBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(22.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Terracotta, contentColor = PaperSheet),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                            ) {
+                                if (translationTestBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = PaperSheet)
+                                } else {
+                                    Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text("测试方舟翻译连通性", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                            }
+
+                            if (translationTestStatus.isNotBlank()) {
+                                Text(
+                                    text = translationTestStatus,
+                                    color = if (translationTestStatus.startsWith("连通正常")) Sage else Terracotta,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                )
+                            }
+
+                            Text(
+                                text = "在火山方舟控制台开通 doubao-seed-translation 模型并填入方舟 API Key 即可；支持 28 国语种低成本实时翻译与全部 3.0 变声音色。",
+                                color = InkFaint,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                            )
+                        } else {
+                            val reusingSharedKey = settings.liveInterpret2.apiKey.isBlank() &&
+                                settings.doubaoAsr.apiKey.isNotBlank()
+                            @Suppress("DEPRECATION")
+                            OutlinedTextField(
+                                value = settings.liveInterpret2.apiKey,
+                                onValueChange = { v ->
+                                    onUpdate {
+                                        it.copy(liveInterpret2 = it.liveInterpret2.copy(apiKey = v))
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        if (reusingSharedKey) "专属 API Key（留空已复用 03 密钥）"
+                                        else "同声传译 2.0 API Key（X-Api-Key）",
+                                    )
+                                },
+                                placeholder = {
+                                    Text(
+                                        if (reusingSharedKey) "当前自动复用「03 · 豆包语音服务」密钥"
+                                        else "留空则自动复用 03 豆包语音密钥",
+                                        color = InkFaint,
+                                    )
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = warmTextFieldColors(),
+                                visualTransformation = if (showAst2Key) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showAst2Key = !showAst2Key }) {
+                                        Icon(
+                                            if (showAst2Key) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = null,
+                                            tint = InkSub,
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text("保留原声复刻音色", color = InkMain, fontSize = 13.5.sp)
+                                    Text("关闭服务端强降噪以保留本人自然声线与情绪", color = InkFaint, fontSize = 11.5.sp)
+                                }
+                                Switch(
+                                    checked = !settings.liveInterpret2.denoise,
+                                    onCheckedChange = { preserve ->
+                                        onUpdate {
+                                            it.copy(liveInterpret2 = it.liveInterpret2.copy(denoise = !preserve))
+                                        }
+                                    },
+                                    colors = warmSwitchColors(),
+                                )
+                            }
+
+                            Button(
+                                onClick = onTestLiveInterpret2,
+                                enabled = !liveInterpret2TestBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(22.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Terracotta, contentColor = PaperSheet),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                            ) {
+                                if (liveInterpret2TestBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = PaperSheet)
+                                } else {
+                                    Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text("测试同声传译 2.0 建连", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                            }
+
+                            if (liveInterpret2TestStatus.isNotBlank()) {
+                                Text(
+                                    text = liveInterpret2TestStatus,
+                                    color = if (liveInterpret2TestStatus.startsWith("连通正常")) Sage else Terracotta,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                )
+                            }
+
+                            Text(
+                                text = "采用火山引擎新版单 X-Api-Key 鉴权（固定资源 volc.service_type.10053）；若与豆包语音 3.0 同项目开通，留空即可自动复用「03 · 豆包语音服务」密钥。",
+                                color = InkFaint,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 05 · 本地 MCP 服务（与 03/04 同源折叠摘要 + 后台防冻结检测 + 对称极简条目）
+        Column {
+            SectionEyebrow("05 · 本地 MCP 服务")
+            PaperCard(contentPadding = PaddingValues(0.dp)) {
+                val mcpEndpoint = "http://127.0.0.1:${settings.mcpServerPort}/mcp"
+                val keepAliveAnchorActive = settings.mcpOverlayKeepAlive && hasOverlayPermission
+                val needsBatteryExempt = settings.mcpServerEnabled && !hasBatteryWhitelist && !keepAliveAnchorActive
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 62.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .warmTapClickable(
+                                enabled = settings.mcpServerEnabled,
+                                pressedScale = 0.99f,
+                                pressedAlpha = 0.82f,
+                            ) { mcpExpanded = !mcpExpanded }
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        mcpRuntime.lastError.isNotBlank() -> Rust
+                                        needsBatteryExempt -> Terracotta
+                                        mcpRuntime.running -> Sage
+                                        else -> InkFaint.copy(alpha = 0.45f)
+                                    },
+                                ),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "本地 MCP 联动服务",
+                                color = InkMain,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = when {
+                                    mcpRuntime.lastError.isNotBlank() -> mcpRuntime.lastError
+                                    needsBatteryExempt -> "需开启后台保活 · 点击展开查看"
+                                    mcpRuntime.running && !mcpExpanded -> "运行中 :${mcpRuntime.port} · 点击展开配置"
+                                    mcpRuntime.running -> "运行中 · 127.0.0.1:${mcpRuntime.port}"
+                                    else -> "开启后可对大肥鱼说“开启变声 / 换音色”"
+                                },
+                                color = when {
+                                    mcpRuntime.lastError.isNotBlank() -> Rust
+                                    needsBatteryExempt -> Terracotta
+                                    else -> InkFaint
+                                },
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (settings.mcpServerEnabled) {
+                            Icon(
+                                imageVector = if (mcpExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = InkFaint,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = settings.mcpServerEnabled,
+                        onCheckedChange = onToggleMcp,
+                        colors = warmSwitchColors(),
+                    )
+                }
+
+                AnimatedVisibility(visible = settings.mcpServerEnabled && mcpExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 15.dp),
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
+                    ) {
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // ColorOS / 系统后台冻结预警（放行电池白名单或开启悬浮锚点保活后自动消失）
+                        if (needsBatteryExempt) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp, bottom = 4.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(TerracottaSoft.copy(alpha = 0.72f))
+                                    .border(0.6.dp, Terracotta.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "未开启后台保活，切后台易被冻结断连",
+                                        color = Terracotta,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = "放行后即可在大肥鱼稳定直连（ColorOS 建议同步开启允许完全后台行为）",
+                                        color = InkSub,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Terracotta)
+                                        .warmTapClickable { openBatteryKeepAliveSettings() }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "去放行",
+                                        color = PaperSheet,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+
+                        // 条目 1：服务器地址（极简上下双层 + 右侧单行复制胶囊）
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "服务器地址 · 仅本机回环",
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = mcpEndpoint,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.5.sp,
+                                    color = InkMain,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                McpCopyPill(
+                                    label = "复制",
+                                    enabled = true,
+                                    onClick = {
+                                        copyToClipboard("PhantomVoice MCP URL", mcpEndpoint, "已复制服务器地址")
+                                    },
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 条目 2：Bearer Token（上方轻文字显隐/重置 + 下方单行值与对称复制胶囊）
+                        val token = settings.mcpBearerToken
+                        val displayToken = when {
+                            token.isBlank() -> "正在生成…"
+                            showMcpToken -> token
+                            else -> "${token.take(6)}••••••••••${token.takeLast(4)}"
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Bearer Token", color = InkFaint, fontSize = 11.5.sp)
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = if (showMcpToken) "隐藏" else "显示",
+                                        color = InkSub,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.warmTapClickable { showMcpToken = !showMcpToken },
+                                    )
+                                    Text(
+                                        text = "重置",
+                                        color = InkSub,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.warmTapClickable {
+                                            onRegenerateMcpToken()
+                                            copiedHint = "已重置 Bearer Token"
+                                        },
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = displayToken,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.5.sp,
+                                    color = InkMain,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                McpCopyPill(
+                                    label = "复制",
+                                    enabled = token.isNotBlank(),
+                                    onClick = {
+                                        copyToClipboard("PhantomVoice MCP Token", token, "已复制 Bearer Token")
+                                    },
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 条目 3：本机端口（平时精简一行，点「修改」才展开输入框）
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 11.dp, bottom = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("本机端口", color = InkFaint, fontSize = 12.sp)
+                                    Text(
+                                        text = "${settings.mcpServerPort}",
+                                        fontFamily = FontFamily.Monospace,
+                                        color = InkMain,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                Text(
+                                    text = if (editingPort) "收起" else "修改",
+                                    color = Terracotta,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.warmTapClickable {
+                                        editingPort = !editingPort
+                                        if (!editingPort) portDraft = settings.mcpServerPort.toString()
+                                    },
+                                )
+                            }
+
+                            AnimatedVisibility(visible = editingPort) {
+                                val parsedPort = portDraft.toIntOrNull()
+                                val portValid = parsedPort != null && parsedPort in 1024..65535 && parsedPort != settings.mcpServerPort
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedTextField(
+                                        value = portDraft,
+                                        onValueChange = { raw ->
+                                            portDraft = raw.filter { it.isDigit() }.take(5)
+                                        },
+                                        label = { Text("端口（1024~65535）") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = warmTextFieldColors(),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (portValid) Terracotta else PaperLinen)
+                                            .warmTapClickable(enabled = portValid) {
+                                                parsedPort?.let {
+                                                    onUpdateMcpPort(it)
+                                                    editingPort = false
+                                                    copiedHint = "端口已切换为 $it"
+                                                }
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "保存",
+                                            color = if (portValid) PaperSheet else InkFaint,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 条目 4：可选悬浮窗防冻结保活（专治 ColorOS 等墓碑切后台 7 秒断网）
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 11.dp, bottom = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text("悬浮窗防冻结保活（可选）", color = InkMain, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = if (hasOverlayPermission) {
+                                        "挂载 1px 透明锚点防 ColorOS 切后台断连（通知栏会多一条上层显示提示）"
+                                    } else {
+                                        "需先授予悬浮窗权限后方可开启"
+                                    },
+                                    color = InkFaint,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                )
+                            }
+                            Switch(
+                                checked = keepAliveAnchorActive,
+                                onCheckedChange = { on ->
+                                    if (on && !hasOverlayPermission) {
+                                        val intent = Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            "package:${context.packageName}".toUri(),
+                                        )
+                                        runCatching { context.startActivity(intent) }
+                                    } else {
+                                        onUpdate { it.copy(mcpOverlayKeepAlive = on) }
+                                    }
+                                },
+                                colors = warmSwitchColors(),
+                            )
+                        }
+
+                        if (copiedHint.isNotBlank()) {
+                            Text(
+                                text = copiedHint,
+                                color = Sage,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+
+                        if (mcpRuntime.totalRequests > 0) {
+                            Text(
+                                text = "已响应 ${mcpRuntime.totalRequests} 次 AI 调用 · 最近：${mcpRuntime.lastToolName}",
+                                color = Sage,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+
+                        Text(
+                            text = "在大肥鱼「MCP 服务器」填入地址与 Token 即可联动；永不暴露火山引擎 API Key。",
+                            color = InkFaint,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 06 · 文档与链路诊断（手册唯一专属体面入口 + 音频桥诊断归位）
+        Column {
+            SectionEyebrow("06 · 文档与链路诊断")
+            PaperCard(contentPadding = PaddingValues(0.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp)
+                        .warmTapClickable(pressedScale = 0.99f, pressedAlpha = 0.82f, onClick = onOpenManual)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(TerracottaSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                                contentDescription = null,
+                                tint = Terracotta,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "幻声AI 使用手册与原理说明",
+                                fontFamily = FontFamily.Serif,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.5.sp,
+                                color = InkMain,
+                            )
+                            Text(
+                                text = "产品简介 · 上手教程 · 底层机制 · 系统安全说明",
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = InkFaint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                CardInsetDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .warmTapClickable(pressedScale = 0.99f, pressedAlpha = 0.82f) {
+                            showDiagnostics = !showDiagnostics
+                        }
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (runtime.telemetry.silenced) Rust.copy(alpha = 0.12f) else SageSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = if (runtime.telemetry.silenced) Rust else Sage,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "音频桥实时诊断",
+                                color = InkMain,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            val diagSummary = when {
+                                runtime.runState != EngineRunState.RUNNING -> "引擎未启动 · 待命"
+                                runtime.telemetry.silenced -> "静音告警 · 点击展开排查"
+                                else -> "目标路由：${runtime.telemetry.targetRecDevice}"
+                            }
+                            Text(
+                                text = diagSummary,
+                                color = if (runtime.telemetry.silenced) Rust else InkFaint,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (showDiagnostics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = InkFaint,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
+
+                AnimatedVisibility(visible = showDiagnostics) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+                        Spacer(Modifier.height(2.dp))
+                        val backendDiag = when {
+                            runtime.runState == EngineRunState.RUNNING && runtime.bridgeBackendMode == BridgeBackendMode.SHIZUKU ->
+                                "Shizuku 免 Root (uid=${runtime.telemetry.bridgeUid})"
+                            runtime.runState == EngineRunState.RUNNING ->
+                                "Root / KernelSU (uid=${runtime.telemetry.bridgeUid.takeIf { it > 0 } ?: 1000})"
+                            settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU ->
+                                "Shizuku 免 Root（待命）"
+                            else -> "Root / KernelSU（待命）"
+                        }
+                        DiagInfoRow("授权后端", backendDiag)
+                        DiagInfoRow("采集麦克风", runtime.telemetry.micDevice)
+                        DiagInfoRow("虚拟注入轨", runtime.telemetry.trackDevice)
+                        DiagInfoRow("目标路由", runtime.telemetry.targetRecDevice)
+                        DiagInfoRow(
+                            "白名单内录",
+                            when {
+                                runtime.runState != EngineRunState.RUNNING -> "待机"
+                                runtime.telemetry.remoteCaptureReady -> "就绪（零 Hook 监听对方）"
+                                else -> "未激活"
+                            },
+                        )
+                        DiagInfoRow("当前输出", if (runtime.headsetConnected) "耳机已连接" else "外放扬声器")
+                        Text(
+                            text = "系统核心 UID (<10000)、大肥鱼及蜂窝电话通道均已硬编码隔离并自动退让。",
+                            color = InkFaint,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 07 · 关于与开源（GitHub 跳转 + 作者联系邮箱 + GPL-3.0 协议）
+        Column {
+            SectionEyebrow("07 · 关于与开源")
+            PaperCard(contentPadding = PaddingValues(0.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 60.dp)
+                        .warmTapClickable(pressedScale = 0.99f, pressedAlpha = 0.82f) {
+                            openExternalUrl("https://github.com/dafeiyu-ya/PhantomVoice", "仓库地址")
+                        }
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PaperLinen),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Code,
+                                contentDescription = null,
+                                tint = InkMain,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "GitHub 开源仓库",
+                                color = InkMain,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "github.com/dafeiyu-ya/PhantomVoice",
+                                fontFamily = FontFamily.Monospace,
+                                color = InkFaint,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = InkFaint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                CardInsetDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 60.dp)
+                        .warmTapClickable(pressedScale = 0.99f, pressedAlpha = 0.82f) {
+                            openContactEmail("dafeiyu.ai@gmail.com")
+                        }
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(TerracottaSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Email,
+                                contentDescription = null,
+                                tint = Terracotta,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "联系作者邮箱",
+                                color = InkMain,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "dafeiyu.ai@gmail.com",
+                                fontFamily = FontFamily.Monospace,
+                                color = InkFaint,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    McpCopyPill(
+                        label = "复制",
+                        enabled = true,
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("联系邮箱", "dafeiyu.ai@gmail.com"))
+                            aboutCopiedHint = "已复制邮箱 dafeiyu.ai@gmail.com"
+                        },
+                    )
+                }
+
+                AnimatedVisibility(visible = aboutCopiedHint.isNotEmpty()) {
+                    Text(
+                        text = aboutCopiedHint,
+                        color = Sage,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    )
+                }
+            }
+        }
+
+        // 编辑式极淡尾注
+        Text(
+            text = "幻声AI · v${BuildConfig.VERSION_NAME} · GPL-3.0",
+            color = InkFaint,
+            fontSize = 11.sp,
+            letterSpacing = 0.8.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp, bottom = 22.dp),
+        )
+    }
+}
+
+@Composable
+private fun McpCopyPill(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (enabled) TerracottaSoft else PaperLinen)
+            .border(
+                0.6.dp,
+                if (enabled) Terracotta.copy(alpha = 0.35f) else Hairline,
+                RoundedCornerShape(14.dp),
+            )
+            .warmTapClickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ContentCopy,
+            contentDescription = null,
+            tint = if (enabled) Terracotta else InkFaint,
+            modifier = Modifier.size(12.dp),
+        )
+        Text(
+            text = label,
+            color = if (enabled) Terracotta else InkFaint,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun DiagInfoRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = InkFaint, fontSize = 12.sp)
+        Text(
+            text = value,
+            color = InkSub,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+

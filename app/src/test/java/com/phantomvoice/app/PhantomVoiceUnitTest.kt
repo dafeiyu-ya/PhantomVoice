@@ -1,0 +1,747 @@
+package com.phantomvoice.app
+
+import com.phantomvoice.app.bridge.AudioBridgeProtocol
+import com.phantomvoice.app.bridge.PcmMath
+import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
+import com.phantomvoice.app.bridge.ShizukuAvailability
+import com.phantomvoice.app.bridge.ShizukuStatus
+import com.phantomvoice.app.bridge.ShortRingBuffer
+import com.phantomvoice.app.data.BridgeBackendMode
+import com.phantomvoice.app.data.CustomVoicePreset
+import com.phantomvoice.app.data.DoubaoEndpointConfig
+import com.phantomvoice.app.data.DoubaoVoicePresets
+import com.phantomvoice.app.data.PhantomSettings
+import com.phantomvoice.app.data.ProtectedPackages
+import com.phantomvoice.app.data.SceneMode
+import com.phantomvoice.app.data.VoiceCategory
+import com.phantomvoice.app.data.VoiceMode
+import com.phantomvoice.app.doubao.DoubaoApiException
+import com.phantomvoice.app.doubao.DoubaoAsrCodec
+import com.phantomvoice.app.doubao.DoubaoHttp
+import com.phantomvoice.app.doubao.DoubaoStreamingClients
+import com.phantomvoice.app.doubao.IncrementalClauseEmitter
+import com.phantomvoice.app.engine.ByteBoundedAudioQueue
+import com.phantomvoice.app.engine.HeadsetAudioGuard
+import com.phantomvoice.app.engine.PipelineMetrics
+import com.phantomvoice.app.engine.StagedClipState
+import com.phantomvoice.app.mcp.LocalMcpHttpServer
+import com.phantomvoice.app.mcp.McpHttpRequest
+import com.phantomvoice.app.mcp.McpProtocolRouter
+import com.phantomvoice.app.mcp.McpToolCallResult
+import com.phantomvoice.app.mcp.McpToolExecutor
+import com.phantomvoice.app.mcp.PhantomMcpToolExecutor
+import com.phantomvoice.app.service.StartBlockerAction
+import com.phantomvoice.app.service.StartPreflightGuard
+import com.phantomvoice.app.translation.Ast2ProtobufCodec
+import com.phantomvoice.app.translation.TranslationEngineType
+import com.phantomvoice.app.translation.TranslationLanguages
+import com.phantomvoice.app.translation.VolcArkTranslationEngine
+import com.phantomvoice.app.translation.VolcLiveInterpret2Engine
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PhantomVoiceUnitTest {
+
+    @Test
+    fun protectedPackagesStrictlyIsolateSystemAndDafeiyu() {
+        assertFalse(ProtectedPackages.isAllowedTarget("io.github.mangi.eta", 10432))
+        assertFalse(ProtectedPackages.isAllowedTarget("com.phantomvoice.app", 10500))
+        assertFalse(ProtectedPackages.isAllowedTarget("com.oplus.aicall", 10091))
+        assertFalse(ProtectedPackages.isAllowedTarget("android", 1000))
+        assertFalse(ProtectedPackages.isAllowedTarget("com.android.phone", 1001))
+        assertFalse(ProtectedPackages.isAllowedTarget("com.any.system", 9999))
+        assertTrue(ProtectedPackages.isAllowedTarget("com.tencent.mm", 10402))
+    }
+
+    @Test
+    fun unifiedSingleApiKeyPropagatesAsrKeyToTts() {
+        val settings = PhantomSettings(
+            doubaoAsr = DoubaoEndpointConfig(
+                baseUrl = "https://openspeech.bytedance.com",
+                apiKey = "test-key-123",
+                resourceId = "volc.seedasr.sauc.duration",
+            ),
+            doubaoTts = DoubaoEndpointConfig(
+                resourceId = "seed-tts-3.0",
+            ),
+        )
+        val effTts = settings.effectiveTtsConfig()
+        assertEquals("test-key-123", effTts.apiKey)
+        assertEquals("seed-tts-3.0", effTts.resourceId)
+        assertTrue(effTts.isConfigured())
+    }
+
+    @Test
+    fun doubaoTts3EndpointNormalizationPreservesCustomProxyAndRoutesDefault() {
+        assertEquals("wss://voice.cn-beijing.volces.com", DoubaoHttp.normalizeTts3WsBaseUrl(""))
+        assertEquals("wss://voice.cn-beijing.volces.com", DoubaoHttp.normalizeTts3WsBaseUrl("https://openspeech.bytedance.com"))
+        assertEquals("wss://proxy.example.com", DoubaoHttp.normalizeTts3WsBaseUrl("https://proxy.example.com/"))
+    }
+
+    @Test(expected = DoubaoApiException::class)
+    fun doubaoAsrCodecThrowsOnServerErrorFrame() {
+        val errBytes = ByteBuffer.allocate(16)
+            .order(ByteOrder.BIG_ENDIAN)
+            .put(0x11.toByte())
+            .put((15 shl 4).toByte())
+            .put((1 shl 4).toByte())
+            .put(0)
+            .putInt(45000010)
+            .putInt(0)
+            .array()
+        DoubaoAsrCodec.decode(errBytes)
+    }
+
+    @Test
+    fun doubaoWsUrlNormalization() {
+        assertEquals(
+            "wss://openspeech.bytedance.com",
+            DoubaoHttp.normalizeWsBaseUrl("https://openspeech.bytedance.com/"),
+        )
+        assertEquals(
+            "wss://example.com",
+            DoubaoHttp.normalizeWsBaseUrl("example.com"),
+        )
+    }
+
+    @Test
+    fun remainingTailExtractionHandlesPunctuationAndPrefix() {
+        assertEquals(
+            "晚上一起开黑",
+            DoubaoStreamingClients.computeRemainingTail("你好啊，晚上一起开黑", "你好啊，"),
+        )
+        assertEquals(
+            "",
+            DoubaoStreamingClients.computeRemainingTail("你好。", "你好。"),
+        )
+        assertEquals(
+            "测试一句",
+            DoubaoStreamingClients.computeRemainingTail("测试一句", ""),
+        )
+    }
+
+    @Test
+    fun resamplerAndRingBufferMaintainSmoothFramesAndSilenceFill() {
+        val upsampler = PcmUpsamplerTo48kStereo()
+        val pcm24k = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(1000)
+            .putShort(2000)
+            .array()
+        val stereo48k = upsampler.mono24kLeToStereo48k(pcm24k)
+        assertEquals(8, stereo48k.size)
+        // 第一个样点与 0 插值 = 500，第二个 = 1000，第三个与 1000 插值 = 1500，第四个 = 2000
+        assertEquals(500.toShort(), stereo48k[0])
+        assertEquals(1000.toShort(), stereo48k[2])
+        assertEquals(1500.toShort(), stereo48k[4])
+        assertEquals(2000.toShort(), stereo48k[6])
+
+        val ring = ShortRingBuffer(capacityShorts = 6)
+        ring.write(shortArrayOf(10, 20, 30, 40))
+        val out = ShortArray(6)
+        val read = ring.readOrSilence(out, useComfortNoise = false)
+        assertEquals(4, read)
+        assertArrayEquals(shortArrayOf(10, 20, 30, 40, 0, 0), out)
+
+        // 默认舒适底噪模式：无数据时填充幅度 <= 4 的非全零底噪，防止微信 2 秒全零中断
+        val comfortOut = ShortArray(64)
+        assertEquals(0, ring.readOrSilence(comfortOut, useComfortNoise = true))
+        assertTrue(comfortOut.any { it.toInt() != 0 })
+        assertTrue(comfortOut.all { kotlin.math.abs(it.toInt()) <= 4 })
+
+        // 溢出时保留最新样本
+        ring.write(shortArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
+        val out2 = ShortArray(6)
+        ring.readOrSilence(out2, useComfortNoise = false)
+        assertArrayEquals(shortArrayOf(3, 4, 5, 6, 7, 8), out2)
+    }
+
+    @Test
+    fun bridgeProtocolFrameRoundTrip() {
+        val baos = ByteArrayOutputStream()
+        val dos = DataOutputStream(baos)
+        val payload = JSONObject().put("uid", 1000).toString().toByteArray()
+        AudioBridgeProtocol.writeFrame(dos, AudioBridgeProtocol.TYPE_AUTH, payload)
+
+        val dis = DataInputStream(ByteArrayInputStream(baos.toByteArray()))
+        val frame = AudioBridgeProtocol.readFrame(dis)!!
+        assertEquals(AudioBridgeProtocol.TYPE_AUTH, frame.type)
+        assertArrayEquals(payload, frame.payload)
+        assertTrue(AudioBridgeProtocol.constantTimeEquals("abc123", "abc123"))
+        assertFalse(AudioBridgeProtocol.constantTimeEquals("abc123", "abc124"))
+    }
+
+    @Test
+    fun resamplerPreservesOddByteSplitAcrossFrames() {
+        val upsampler = PcmUpsamplerTo48kStereo()
+        val full = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(1000)
+            .putShort(2000)
+            .array()
+        // 拆成 3 字节 + 1 字节的奇数分片
+        val part1 = upsampler.mono24kLeToStereo48k(full.copyOfRange(0, 3))
+        val part2 = upsampler.mono24kLeToStereo48k(full.copyOfRange(3, 4))
+        assertEquals(4, part1.size)
+        assertEquals(4, part2.size)
+        assertEquals(1000.toShort(), part1[2])
+        assertEquals(2000.toShort(), part2[2])
+    }
+
+    @Test
+    fun pcmMathComputesRmsAccurately() {
+        val bytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(1000)
+            .putShort(-1000)
+            .putShort(1000)
+            .putShort(-1000)
+            .array()
+        assertEquals(1000, PcmMath.computeRmsPcm16Le(bytes))
+    }
+
+    @Test
+    fun settingsBackwardCompatibleWithLegacyV1JsonAndSceneModeDefaults() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        // 模拟旧版含历史废弃字段（shareCredentials / legacyAuth / recordAutoInjectOnTargetRecord / antiFeedbackGateEnabled）的 JSON
+        val legacyJson = """{"shareCredentials":true,"recordAutoInjectOnTargetRecord":true,"antiFeedbackGateEnabled":true,"speakerId":"zh_female_vv_uranus_bigtts","endpointSilenceMs":400}"""
+        val decoded = json.decodeFromString<PhantomSettings>(legacyJson)
+        assertEquals(SceneMode.REALTIME_CHAT, decoded.sceneMode)
+        assertTrue(decoded.vibrateOnInjectDone)
+        assertTrue(decoded.realtimeIncrementalEnabled)
+        assertFalse(decoded.remoteListenEnabled)
+        assertFalse(decoded.remoteSpeakTranslation)
+        assertTrue(decoded.subtitleOverlayTouchLocked)
+        assertFalse(decoded.mcpServerEnabled)
+        assertFalse(decoded.mcpOverlayKeepAlive)
+
+        val roundTrip = json.decodeFromString<PhantomSettings>(
+            json.encodeToString(PhantomSettings.serializer(), decoded.copy(sceneMode = SceneMode.RECORD_SEND)),
+        )
+        assertEquals(SceneMode.RECORD_SEND, roundTrip.sceneMode)
+        assertEquals(StagedClipState.IDLE, PipelineMetrics().stagedState)
+    }
+
+    @Test
+    fun incrementalClauseEmitterSplitsPunctuationAndFlushesTailWithoutDuplicates() {
+        val emitter = IncrementalClauseEmitter()
+        // 尚无确认尾字，不提前发射防止回改
+        assertEquals(null, emitter.onPreview("兄弟们注意，"))
+        // 标点后出现 >= 2 个确认后续字符，立刻发射第一句
+        assertEquals("兄弟们注意，", emitter.onPreview("兄弟们注意，中路"))
+        // 继续说话未到下一个标点，不重复发射
+        assertEquals(null, emitter.onPreview("兄弟们注意，中路有人蹲着"))
+        // 出现第二个标点且有后续字，仅发射第二分句
+        assertEquals("中路有人蹲着，", emitter.onPreview("兄弟们注意，中路有人蹲着，快撤"))
+        // 句末冲刷只返回未发出的尾句，零重复
+        assertEquals("快撤退！", emitter.flushTail("兄弟们注意，中路有人蹲着，快撤退！"))
+        // 再次冲刷返回 null
+        assertEquals(null, emitter.flushTail("兄弟们注意，中路有人蹲着，快撤退！"))
+    }
+
+    @Test
+    fun incrementalClauseEmitterHandlesLongUnpunctuatedSpeechAfterTwoStableFrames() {
+        val emitter = IncrementalClauseEmitter()
+        val longText = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸"
+        // 第 1 帧长句：等待下一帧确认前缀稳定
+        assertEquals(null, emitter.onPreview(longText))
+        // 第 2 帧前缀一致：立刻切分前 12 字送合成
+        assertEquals("一二三四五六七八九十甲乙", emitter.onPreview(longText + "子"))
+        // 句末冲刷剩余尾部
+        assertEquals("丙丁戊己庚辛壬癸子", emitter.flushTail(longText + "子"))
+    }
+
+    @Test
+    fun doubaoVoicePresetsContainAll69SeedTts3VoicesAndMigrateLegacySpeakers() {
+        assertEquals(69, DoubaoVoicePresets.all.size)
+        assertEquals(69, DoubaoVoicePresets.all.map { it.id }.toSet().size)
+        assertTrue(DoubaoVoicePresets.all.all { it.id.contains("_v3_") })
+        assertEquals(20, DoubaoVoicePresets.countFor(VoiceCategory.ZH_FEMALE))
+        assertEquals(13, DoubaoVoicePresets.countFor(VoiceCategory.ZH_MALE))
+        assertEquals(5, DoubaoVoicePresets.countFor(VoiceCategory.DIALECT))
+        assertEquals(31, DoubaoVoicePresets.countFor(VoiceCategory.ENGLISH))
+
+        // 默认配置使用纯净豆包 3.0（团子）
+        val defaultSettings = PhantomSettings()
+        assertEquals(DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID, defaultSettings.speakerId)
+        assertEquals("seed-tts-3.0", defaultSettings.effectiveTtsConfig().resourceId)
+        assertEquals("团子", DoubaoVoicePresets.displayName("multi_female_tuanzi_v3_uranus_bigtts"))
+        assertTrue(DoubaoVoicePresets.filter(VoiceCategory.ALL, "川妹").any { it.id.contains("sichuan") })
+
+        // 旧版 2.0 音色 ID 会被识别为需平滑迁移，自定义 3.0 音色正常放行
+        assertFalse(DoubaoVoicePresets.isSupportedSpeaker("zh_female_vv_uranus_bigtts"))
+        assertTrue(DoubaoVoicePresets.isSupportedSpeaker("multi_female_tuanzi_v3_uranus_bigtts"))
+    }
+
+    @Test
+    fun customVoicePresetSupportsV3StandardAndCloneAndSurvivesSwitching() {
+        val clonedV3 = CustomVoicePreset(id = "S_clone_v3", name = "我的3.0复刻", resourceId = "seed-icl-3.0")
+        val stdV3 = CustomVoicePreset(id = "multi_custom_01", name = "定制声线", resourceId = "")
+        val settings = PhantomSettings(
+            speakerId = "S_clone_v3",
+            customVoices = listOf(clonedV3, stdV3),
+        )
+        assertEquals("seed-icl-3.0", settings.effectiveTtsConfig().resourceId)
+        assertTrue(DoubaoVoicePresets.isV3Clone(settings.effectiveTtsConfig().resourceId))
+        assertTrue(DoubaoVoicePresets.isSupportedSpeaker("S_clone_v3", settings.customVoices))
+        assertEquals("我的3.0复刻", DoubaoVoicePresets.displayName("S_clone_v3", settings.customVoices))
+        assertEquals("自定义 · 3.0 复刻", DoubaoVoicePresets.displayTag("S_clone_v3", settings.customVoices))
+
+        val sStd = settings.copy(speakerId = "multi_custom_01")
+        assertEquals("seed-tts-3.0", sStd.effectiveTtsConfig().resourceId)
+        assertFalse(DoubaoVoicePresets.isV3Clone(sStd.effectiveTtsConfig().resourceId))
+        assertEquals("自定义 · 3.0 标准", DoubaoVoicePresets.displayTag("multi_custom_01", sStd.customVoices))
+        assertEquals(2, DoubaoVoicePresets.countFor(VoiceCategory.CUSTOM, sStd.customVoices))
+        assertEquals(71, DoubaoVoicePresets.countFor(VoiceCategory.ALL, sStd.customVoices))
+    }
+
+    @Test
+    fun byteBoundedAudioQueueRetainsManySmallFramesWithoutPrematureDropAndRespectsByteCap() {
+        val queue = ByteBoundedAudioQueue(maxBytes = 300_000)
+        // 连续高速塞入 300 个 960 字节小帧（远超旧版 192 槽上限，总计 288KB < 300KB），一帧都不应丢失
+        for (i in 0 until 300) {
+            queue.offer(ByteArray(960) { (i and 0xFF).toByte() })
+        }
+        assertEquals(300 * 960, queue.bufferedBytes())
+        var count = 0
+        while (true) {
+            val head = queue.poll(5) ?: break
+            assertEquals((count and 0xFF).toByte(), head[0])
+            count++
+        }
+        assertEquals(300, count)
+
+        // 超过字节上限时按字节精准淘汰最老帧
+        val smallQ = ByteBoundedAudioQueue(maxBytes = 10)
+        smallQ.offer(byteArrayOf(1, 2, 3, 4))
+        smallQ.offer(byteArrayOf(5, 6, 7, 8))
+        smallQ.offer(byteArrayOf(9, 10, 11, 12))
+        assertEquals(8, smallQ.bufferedBytes())
+        assertArrayEquals(byteArrayOf(5, 6, 7, 8), smallQ.poll(5))
+        assertArrayEquals(byteArrayOf(9, 10, 11, 12), smallQ.poll(5))
+
+        // Seed TTS 3.0 统一复用单 X-Api-Key
+        val unifiedSettings = PhantomSettings(
+            doubaoAsr = DoubaoEndpointConfig(apiKey = "k-3"),
+        )
+        val effTts = unifiedSettings.effectiveTtsConfig()
+        assertEquals("k-3", effTts.apiKey)
+    }
+
+    @Test
+    fun mcpRouterEnforcesBearerAuthAndSupportsBothLatestAndStandardHandshake() = runBlocking {
+        val secret = "pv_test_secret_token_123456"
+        val router = McpProtocolRouter(
+            serverVersion = "1.5.0",
+            bearerTokenProvider = { secret },
+            executor = object : McpToolExecutor {
+                override suspend fun execute(name: String, arguments: JSONObject): McpToolCallResult =
+                    McpToolCallResult(
+                        text = "ok:$name:${arguments.optString("voice")}",
+                        structuredContent = JSONObject().put("tool", name),
+                    )
+            },
+        )
+
+        // 1. 缺少或错误 Bearer Token 必须被 401 拒绝
+        val unauth = router.handle(
+            McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = emptyMap(),
+                body = """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}""",
+            ),
+        )
+        assertEquals(401, unauth.statusCode)
+
+        // 2. /health 探活无需 Token 且不暴露密钥
+        val health = router.handle(McpHttpRequest("GET", "/health", emptyMap(), ""))
+        assertEquals(200, health.statusCode)
+        assertFalse(health.body.contains(secret))
+
+        // 3. 标准 MCP initialize 握手 + 会话 ID 派发
+        val authHeaders = mapOf("Authorization" to "Bearer $secret")
+        val initResp = router.handle(
+            McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = authHeaders,
+                body = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""",
+            ),
+        )
+        assertEquals(200, initResp.statusCode)
+        val sessionId = initResp.headers[McpProtocolRouter.HEADER_SESSION_ID].orEmpty()
+        assertTrue(sessionId.isNotBlank())
+        val initJson = JSONObject(initResp.body)
+        assertEquals("2025-06-18", initJson.getJSONObject("result").getString("protocolVersion"))
+
+        // 4. notifications/initialized 返回 202 Accepted
+        val notifResp = router.handle(
+            McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = authHeaders + (McpProtocolRouter.HEADER_SESSION_ID to sessionId),
+                body = """{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""",
+            ),
+        )
+        assertEquals(202, notifResp.statusCode)
+
+        // 5. tools/list 返回 7 个完整工具且附带 resultType=complete（兼容大肥鱼直连发现）
+        val listResp = router.handle(
+            McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = authHeaders + (McpProtocolRouter.HEADER_PROTOCOL_VERSION to "2025-11-25"),
+                body = """{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""",
+            ),
+        )
+        assertEquals(200, listResp.statusCode)
+        val listResult = JSONObject(listResp.body).getJSONObject("result")
+        assertEquals("complete", listResult.getString("resultType"))
+        assertEquals(7, listResult.getJSONArray("tools").length())
+
+        // 6. tools/call 正确派发并返回 MCP content + structuredContent
+        val callResp = router.handle(
+            McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = authHeaders,
+                body = """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"update_voice_settings","arguments":{"voice":"团子"}}}""",
+            ),
+        )
+        assertEquals(200, callResp.statusCode)
+        val callResult = JSONObject(callResp.body).getJSONObject("result")
+        assertEquals("complete", callResult.getString("resultType"))
+        assertFalse(callResult.getBoolean("isError"))
+        assertEquals(
+            "ok:update_voice_settings:团子",
+            callResult.getJSONArray("content").getJSONObject(0).getString("text"),
+        )
+
+        // 7. DELETE /mcp 清理会话返回 204
+        val delResp = router.handle(
+            McpHttpRequest(
+                method = "DELETE",
+                path = "/mcp",
+                headers = authHeaders + (McpProtocolRouter.HEADER_SESSION_ID to sessionId),
+                body = "",
+            ),
+        )
+        assertEquals(204, delResp.statusCode)
+    }
+
+    @Test
+    fun localMcpHttpServerEndToEndLoopbackRoundTripAndVoiceResolver() {
+        val token = "pv_e2e_token_abcdef"
+        val router = McpProtocolRouter(
+            serverVersion = "1.5.0",
+            bearerTokenProvider = { token },
+            executor = object : McpToolExecutor {
+                override suspend fun execute(name: String, arguments: JSONObject): McpToolCallResult =
+                    McpToolCallResult(text = "called:$name")
+            },
+        )
+        LocalMcpHttpServer(port = 0, router = router).use { server ->
+            server.start()
+            val url = "http://127.0.0.1:${server.boundPort}/mcp"
+            val client = OkHttpClient()
+            val mediaType = "application/json; charset=utf-8".toMediaType()
+
+            // 未携带 Token 应返回 401
+            val badReq = Request.Builder()
+                .url(url)
+                .post("""{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}""".toRequestBody(mediaType))
+                .build()
+            client.newCall(badReq).execute().use { resp ->
+                assertEquals(401, resp.code)
+            }
+
+            // 模拟大肥鱼客户端完整请求头
+            val okReq = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json, text/event-stream")
+                .header("Authorization", "Bearer $token")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .post("""{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"get_status","arguments":{}}}""".toRequestBody(mediaType))
+                .build()
+            client.newCall(okReq).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val body = JSONObject(resp.body.string())
+                assertEquals(42, body.getInt("id"))
+                assertEquals(
+                    "called:get_status",
+                    body.getJSONObject("result").getJSONArray("content").getJSONObject(0).getString("text"),
+                )
+            }
+        }
+
+        // 验证自然语言音色模糊匹配（含自定义 3.0 音色）
+        val custom = listOf(CustomVoicePreset(id = "S_my_clone_3", name = "我的御姐音", resourceId = "seed-icl-3.0"))
+        assertEquals("multi_female_tuanzi_v3_uranus_bigtts", PhantomMcpToolExecutor.resolveVoice("团子", custom)?.id)
+        assertEquals("multi_female_sichuandialectfemalevoicedb_3_v3_uranus_bigtts", PhantomMcpToolExecutor.resolveVoice("川妹", custom)?.id)
+        assertEquals("S_my_clone_3", PhantomMcpToolExecutor.resolveVoice("御姐", custom)?.id)
+    }
+
+    @Test
+    fun byteBoundedAudioQueuePrebufferWaitsAfterFirstPollAndWakesOnTargetOrClear() {
+        val q = ByteBoundedAudioQueue(maxBytes = 100_000)
+        // 模拟首包被 poll 取走后队列为空的场景，awaitPrebuffer 必须等待后续包而非立即跳过
+        q.offer(ByteArray(1000))
+        assertEquals(1000, q.poll(10)?.size)
+        assertEquals(0, q.bufferedBytes())
+
+        val feeder = Thread {
+            Thread.sleep(35)
+            q.offer(ByteArray(4000))
+        }.apply { start() }
+        val t0 = System.currentTimeMillis()
+        q.awaitPrebuffer(targetBytes = 3800, maxWaitMs = 500)
+        val elapsed = System.currentTimeMillis() - t0
+        feeder.join(500)
+        assertTrue("应等待后续分片到达而非 0ms 跳过 (elapsed=$elapsed)", elapsed >= 20)
+        assertTrue("达到目标字节后应立刻唤醒而非死等超时 (elapsed=$elapsed)", elapsed < 350)
+        assertEquals(4000, q.bufferedBytes())
+
+        // flush/clear 必须立刻唤醒正在等待预缓冲的线程
+        q.clear()
+        val clearer = Thread {
+            Thread.sleep(25)
+            q.clear()
+        }.apply { start() }
+        val t1 = System.currentTimeMillis()
+        q.awaitPrebuffer(targetBytes = 5000, maxWaitMs = 1000)
+        val clearElapsed = System.currentTimeMillis() - t1
+        clearer.join(500)
+        assertTrue("clear() 应立即唤醒预缓冲等待 (clearElapsed=$clearElapsed)", clearElapsed < 350)
+    }
+
+    @Test
+    fun headsetAudioGuardEnforcesHardSpeakerProtectionAcrossAllScenes() {
+        // 未连接耳机：实时对话与实时翻译硬禁止开启耳返与对方语音播报；录音发送允许外放耳返
+        assertFalse(HeadsetAudioGuard.canEnableMonitor(SceneMode.REALTIME_CHAT, headsetConnected = false))
+        assertFalse(HeadsetAudioGuard.canEnableMonitor(SceneMode.TRANSLATE, headsetConnected = false))
+        assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.RECORD_SEND, headsetConnected = false))
+        assertFalse(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = false))
+
+        // 已连接耳机：三模式耳返与对方语音播报全部放行
+        assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.REALTIME_CHAT, headsetConnected = true))
+        assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.TRANSLATE, headsetConnected = true))
+        assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.RECORD_SEND, headsetConnected = true))
+        assertTrue(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = true))
+
+        // 代码层清洗：外放从录音发送切回实时翻译时，自动关闭耳返与对方播报
+        val rawTranslate = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            localMonitorEnabled = true,
+            remoteSpeakTranslation = true,
+        )
+        val cleanedTranslate = HeadsetAudioGuard.sanitizeSettings(rawTranslate, headsetConnected = false)
+        assertFalse(cleanedTranslate.localMonitorEnabled)
+        assertFalse(cleanedTranslate.remoteSpeakTranslation)
+
+        // 代码层清洗：录音发送未连耳机时保留耳返，仅关闭对方播报
+        val rawRecord = PhantomSettings(
+            sceneMode = SceneMode.RECORD_SEND,
+            localMonitorEnabled = true,
+            remoteSpeakTranslation = true,
+        )
+        val cleanedRecord = HeadsetAudioGuard.sanitizeSettings(rawRecord, headsetConnected = false)
+        assertTrue(cleanedRecord.localMonitorEnabled)
+        assertFalse(cleanedRecord.remoteSpeakTranslation)
+
+        // 已连接耳机时原样保留
+        assertEquals(rawTranslate, HeadsetAudioGuard.sanitizeSettings(rawTranslate, headsetConnected = true))
+    }
+
+    @Test
+    fun ast2ProtobufCodecAndAudioDecodersHandleFloat32AndInt16Cleanly() {
+        val startBytes = Ast2ProtobufCodec.encodeStartSession(
+            sessionId = "sid-1",
+            uid = "u1",
+            mode = "s2s",
+            sourceLang = "zh",
+            targetLang = "en",
+            denoise = false,
+        )
+        assertTrue(startBytes.isNotEmpty())
+        val taskBytes = Ast2ProtobufCodec.encodeTaskRequest("sid-1", ByteArray(64) { 1 })
+        assertTrue(taskBytes.size > 64)
+        val finishBytes = Ast2ProtobufCodec.encodeFinishSession("sid-1")
+        assertTrue(finishBytes.isNotEmpty())
+
+        // 构造 Float32LE 24kHz 正弦样本，校验自动检测并无损转码为 PCM16LE
+        val floatBuf = ByteBuffer.allocate(16 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 16) {
+            floatBuf.putFloat(if (i % 2 == 0) 0.5f else -0.5f)
+        }
+        val (pcmFromFloat, encFloat) = VolcLiveInterpret2Engine.decodeAst2AudioToPcm16Le(floatBuf.array())
+        assertEquals("float32le", encFloat)
+        assertEquals(16 * 2, pcmFromFloat.size)
+        val firstSample = ByteBuffer.wrap(pcmFromFloat, 0, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt()
+        assertTrue("0.5f 应映射到 ~16384 (actual=$firstSample)", firstSample in 16380..16386)
+
+        // 构造典型 Int16LE 样本，校验格式自检能平滑直通不误转成噪声
+        val int16Buf = ByteBuffer.allocate(32 * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 32) {
+            int16Buf.putShort(((i * 900) % 12000).toShort())
+        }
+        val (pcmFromInt16, encInt16) = VolcLiveInterpret2Engine.decodeAst2AudioToPcm16Le(int16Buf.array())
+        assertEquals("int16le", encInt16)
+        assertArrayEquals(int16Buf.array(), pcmFromInt16)
+    }
+
+    @Test
+    fun translationLanguagesAndArkPayloadParsersHandleBidirectionalRules() {
+        // 方舟支持多语 auto 自动识别；同传 2.0 必须为具体源语种且至少含中文或英语
+        assertEquals("auto" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
+        assertEquals("en" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.LIVE_INTERPRET_2))
+        assertEquals("zh" to "ja", TranslationLanguages.enforceAst2Pair("ko", "ja", preferKeepSource = false))
+        assertEquals("ko" to "zh", TranslationLanguages.enforceAst2Pair("ko", "ja", preferKeepSource = true))
+
+        // 方舟 /responses 与 /chat/completions 双协议解析
+        val responsesJson = """{"output":[{"content":[{"type":"output_text","text":"Two enemies on B!"}]}]}"""
+        assertEquals("Two enemies on B!", VolcArkTranslationEngine.parseResponsesPayload(responsesJson))
+        val chatJson = """{"choices":[{"message":{"content":"\"Go B now\""}}]}"""
+        assertEquals("Go B now", VolcArkTranslationEngine.cleanTranslatedOutput(VolcArkTranslationEngine.parseChatCompletionsPayload(chatJson)!!))
+    }
+
+    @Test
+    fun mcpRouterFailsClosedWhenBearerTokenIsBlank() = runBlocking {
+        val router = McpProtocolRouter(
+            serverVersion = "2.0.0",
+            bearerTokenProvider = { "" },
+            executor = object : McpToolExecutor {
+                override suspend fun execute(name: String, arguments: JSONObject): McpToolCallResult =
+                    McpToolCallResult(text = "should-not-run")
+            },
+        )
+        val resp = router.handle(
+            McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = mapOf("Authorization" to "Bearer anything"),
+                body = """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}""",
+            ),
+        )
+        assertEquals(401, resp.statusCode)
+    }
+
+    @Test
+    fun bridgeBackendModeDefaultsAndStdioMagicSyncRecoversFromStrayPrefix() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacy = json.decodeFromString<PhantomSettings>("""{"endpointSilenceMs":400}""")
+        assertEquals(BridgeBackendMode.ROOT_KSU, legacy.bridgeBackendMode)
+
+        val shizukuEncoded = json.encodeToString(
+            PhantomSettings.serializer(),
+            legacy.copy(bridgeBackendMode = BridgeBackendMode.SHIZUKU),
+        )
+        assertEquals(
+            BridgeBackendMode.SHIZUKU,
+            json.decodeFromString<PhantomSettings>(shizukuEncoded).bridgeBackendMode,
+        )
+
+        // 模拟 Shizuku stdio 管道启动前存在杂散日志前缀，首帧必须准确同步到 MAGIC 并完整解析后续语音帧
+        val baos = ByteArrayOutputStream()
+        baos.write("ART startup banner line\n".toByteArray(Charsets.UTF_8))
+        val dos = DataOutputStream(baos)
+        val authPayload = JSONObject().put("token", "tok-abc").put("uid", 2000).toString().toByteArray(Charsets.UTF_8)
+        AudioBridgeProtocol.writeFrame(dos, AudioBridgeProtocol.TYPE_AUTH, authPayload)
+        val micPayload = ByteArray(640) { (it and 0x7F).toByte() }
+        AudioBridgeProtocol.writeFrame(dos, AudioBridgeProtocol.TYPE_MIC_PCM_16K, micPayload)
+
+        val dis = DataInputStream(ByteArrayInputStream(baos.toByteArray()))
+        val first = AudioBridgeProtocol.readFrameAfterSync(dis)!!
+        assertEquals(AudioBridgeProtocol.TYPE_AUTH, first.type)
+        assertArrayEquals(authPayload, first.payload)
+
+        val second = AudioBridgeProtocol.readFrame(dis)!!
+        assertEquals(AudioBridgeProtocol.TYPE_MIC_PCM_16K, second.type)
+        assertArrayEquals(micPayload, second.payload)
+    }
+
+    @Test
+    fun startPreflightGuardBlocksMissingPrivilegesAndPassesWhenReady() {
+        val base = PhantomSettings(
+            targetPackages = setOf("com.tencent.mm"),
+            voiceMode = VoiceMode.PASSTHROUGH,
+            bridgeBackendMode = BridgeBackendMode.SHIZUKU,
+        )
+
+        // 1. 白名单为空 -> 拦截并引导去选应用
+        val noApps = StartPreflightGuard.evaluate(
+            settings = base.copy(targetPackages = emptySet()),
+            shizukuStatus = ShizukuStatus(ShizukuAvailability.READY, 2000, "ok"),
+            rootAvailable = true,
+        )
+        assertEquals(StartBlockerAction.GO_APPS, noApps?.primaryAction)
+
+        // 2. AI 变声缺密钥 -> 拦截并引导去设置
+        val noKey = StartPreflightGuard.evaluate(
+            settings = base.copy(voiceMode = VoiceMode.AI_CHANGE),
+            shizukuStatus = ShizukuStatus(ShizukuAvailability.READY, 2000, "ok"),
+            rootAvailable = true,
+        )
+        assertEquals(StartBlockerAction.GO_SETTINGS, noKey?.primaryAction)
+
+        // 3. Shizuku 未安装 / 未运行 / 未授权 -> 精准拦截与动作
+        assertEquals(
+            StartBlockerAction.SWITCH_TO_ROOT,
+            StartPreflightGuard.evaluate(base, ShizukuStatus(ShizukuAvailability.NOT_INSTALLED, -1, "未安装"), null)?.primaryAction,
+        )
+        assertEquals(
+            StartBlockerAction.OPEN_SHIZUKU,
+            StartPreflightGuard.evaluate(base, ShizukuStatus(ShizukuAvailability.NOT_RUNNING, -1, "未运行"), null)?.primaryAction,
+        )
+        assertEquals(
+            StartBlockerAction.REQUEST_SHIZUKU,
+            StartPreflightGuard.evaluate(base, ShizukuStatus(ShizukuAvailability.NEEDS_PERMISSION, 2000, "未授权"), null)?.primaryAction,
+        )
+        assertNull(
+            StartPreflightGuard.evaluate(base, ShizukuStatus(ShizukuAvailability.READY, 2000, "已就绪"), null),
+        )
+
+        // 4. Root 模式未授权 -> 拦截并引导切 Shizuku；已授权 -> 放行
+        val rootSettings = base.copy(bridgeBackendMode = BridgeBackendMode.ROOT_KSU)
+        assertEquals(
+            StartBlockerAction.SWITCH_TO_SHIZUKU,
+            StartPreflightGuard.evaluate(rootSettings, null, rootAvailable = false)?.primaryAction,
+        )
+        assertNull(
+            StartPreflightGuard.evaluate(rootSettings, null, rootAvailable = true),
+        )
+    }
+
+    @Test
+    fun computeRemainingTailSlicesExactSuffixWithoutRepeatingPrecedingChars() {
+        // 标点变化时精确切片，不重复前句尾字（修复原 deltaLen+2 复读 Bug）
+        assertEquals(
+            "走吧",
+            DoubaoStreamingClients.computeRemainingTail("你好世界，走吧", "你好世界。"),
+        )
+        // 英文空格变化时精确切片
+        assertEquals(
+            "doing",
+            DoubaoStreamingClients.computeRemainingTail("Hello. How are you doing", "Hello.How are you?"),
+        )
+        // 仅标点或空格不同但有效字已发完，不重发
+        assertEquals(
+            "",
+            DoubaoStreamingClients.computeRemainingTail("Hello, world!", "Hello world."),
+        )
+    }
+}

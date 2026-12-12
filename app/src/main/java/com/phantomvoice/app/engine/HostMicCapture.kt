@@ -1,0 +1,141 @@
+package com.phantomvoice.app.engine
+
+import android.annotation.SuppressLint
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import com.phantomvoice.app.bridge.PcmMath
+import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class MicCaptureTelemetry(
+    val micDevice: String = "-",
+    val silenced: Boolean = false,
+    val micRms: Int = 0,
+    val aecActive: Boolean = false,
+)
+
+/**
+ * 宿主侧真实麦克风采集器（运行于 com.phantomvoice.app 自身前台麦克风服务内，uid >= 10000）：
+ * - 配合 uid=1000 子进程下发的 OPLUS_SET_ALLOWED_APP_RECORD=<hostUid>|3，在第三方应用前台录音时保持并发不被静音；
+ * - 保持原始纯净 16kHz PCM 采集（不挂载系统 NoiseSuppressor/AEC 以避免高通 DSP 开头收敛吞掉前几个字；
+ *   降噪由豆包 BigModel ASR 服务端完成，防回声由外放抗自激门控与耳机拔插自动保护负责）。
+ */
+class HostMicCapture : Closeable {
+    private val running = AtomicBoolean(false)
+    private val _frames = Channel<ByteArray>(capacity = 64)
+    private val _telemetry = MutableStateFlow(MicCaptureTelemetry())
+    private var recorder: AudioRecord? = null
+    private var worker: Thread? = null
+
+    val frames: ReceiveChannel<ByteArray> get() = _frames
+    val telemetry: StateFlow<MicCaptureTelemetry> get() = _telemetry.asStateFlow()
+
+    @SuppressLint("MissingPermission")
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE_HZ,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        require(minBuf > 0) { "无法获取麦克风缓冲区大小（$minBuf）" }
+        val rec = AudioRecord.Builder()
+            .setAudioSource(MediaRecorder.AudioSource.MIC)
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(SAMPLE_RATE_HZ)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build(),
+            )
+            .setBufferSizeInBytes(maxOf(minBuf, CHUNK_BYTES * 8))
+            .build()
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { rec.release() }
+            running.set(false)
+            throw IllegalStateException("本机麦克风初始化失败，请确认已授予录音权限")
+        }
+        recorder = rec
+        rec.startRecording()
+
+        worker = Thread({
+            val buf = ByteArray(CHUNK_BYTES)
+            var ticks = 0
+            var consecutiveErrors = 0
+            try {
+                while (running.get()) {
+                    val read = rec.read(buf, 0, buf.size)
+                    if (read <= 0) {
+                        if (!running.get()) break
+                        consecutiveErrors++
+                        if (consecutiveErrors >= 25) break
+                        try {
+                            Thread.sleep(20)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    consecutiveErrors = 0
+                    val payload = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                    if (!_frames.trySend(payload).isSuccess) {
+                        _frames.tryReceive()
+                        _frames.trySend(payload)
+                    }
+                    if (ticks % 10 == 0) {
+                        val rms = PcmMath.computeRmsPcm16Le(buf, read)
+                        val devName = formatDevice(rec.routedDevice)
+                        val silenced = runCatching {
+                            rec.activeRecordingConfiguration?.isClientSilenced == true
+                        }.getOrDefault(false)
+                        _telemetry.value = MicCaptureTelemetry(
+                            micDevice = devName,
+                            silenced = silenced,
+                            micRms = rms,
+                            aecActive = false,
+                        )
+                    }
+                    ticks++
+                }
+            } finally {
+                _frames.close()
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
+        }, "pv-host-mic").apply { start() }
+    }
+
+    override fun close() {
+        if (!running.compareAndSet(true, false)) return
+        runCatching { recorder?.stop() }
+        worker?.interrupt()
+        runCatching { worker?.join(1000) }
+        worker = null
+        recorder = null
+        _frames.close()
+    }
+
+    private fun formatDevice(dev: AudioDeviceInfo?): String {
+        if (dev == null) return "-"
+        return when (dev.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "手机麦克风"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "蓝牙耳机麦"
+            AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "r_submix（异常）"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "USB 耳机"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机"
+            else -> "TYPE_${dev.type}"
+        }
+    }
+
+    companion object {
+        const val SAMPLE_RATE_HZ = 16_000
+        const val CHUNK_BYTES = 640 // 20ms @ 16kHz MONO PCM16
+    }
+}
