@@ -158,11 +158,16 @@ class VolcLiveInterpret2Test {
         assertEquals("auto" to "zh", TranslationLanguages.reversePairForRemote("zh", "en", TranslationEngineType.ARK_SEED_TRANSLATION))
         assertEquals("auto" to "zh", TranslationLanguages.reversePairForRemote("zh", "ja", TranslationEngineType.ARK_SEED_TRANSLATION))
         assertEquals("auto" to "en", TranslationLanguages.reversePairForRemote("en", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
-        // 独立听对方语种解析：方舟完整保留 auto 或手动指定，同传 2.0 自动回落具体语种
+        // 独立听对方语种解析：方舟完整保留 auto 或手动指定；同传 2.0 支持 auto->zh/en 中英混排自动识别，其他目标语回落具体源语种
         assertEquals("auto" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
         assertEquals("ja" to "zh", TranslationLanguages.resolveRemotePair("ja", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
-        assertEquals("en" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.LIVE_INTERPRET_2))
+        assertEquals("auto" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.LIVE_INTERPRET_2))
+        assertEquals("auto" to "en", TranslationLanguages.resolveRemotePair("auto", "en", TranslationEngineType.LIVE_INTERPRET_2))
+        assertEquals("zh" to "ja", TranslationLanguages.resolveRemotePair("auto", "ja", TranslationEngineType.LIVE_INTERPRET_2))
         assertEquals("ko" to "zh", TranslationLanguages.resolveRemotePair("ko", "zh", TranslationEngineType.LIVE_INTERPRET_2))
+        assertEquals("auto", TranslationLanguages.resolveAst2Source("auto", "zh"))
+        assertEquals("auto", TranslationLanguages.resolveAst2Source("auto", "en"))
+        assertEquals("zh", TranslationLanguages.resolveAst2Source("auto", "ja"))
         assertEquals("zh", TranslationLanguages.resolveConcreteSource("auto", "en"))
         assertEquals("en", TranslationLanguages.resolveConcreteSource("auto", "zh"))
     }
@@ -205,10 +210,12 @@ class VolcLiveInterpret2Test {
 
     @Test
     fun ast2LanguagePairConstraintAndStreamingChunkDecoderWork() {
-        // 同传 2.0 必须包含中文或英语，且源/目标不可相同、源不可为 auto
+        // 同传 2.0 必须包含中文或英语，且源/目标不可相同；仅 auto->zh/en 允许保留 auto，其他目标语自动推导具体源语种
         assertEquals("zh" to "ko", TranslationLanguages.enforceAst2Pair("ja", "ko", preferKeepSource = false))
         assertEquals("ja" to "zh", TranslationLanguages.enforceAst2Pair("ja", "ko", preferKeepSource = true))
-        assertEquals("en" to "zh", TranslationLanguages.enforceAst2Pair("auto", "zh", preferKeepSource = false))
+        assertEquals("auto" to "zh", TranslationLanguages.enforceAst2Pair("auto", "zh", preferKeepSource = false))
+        assertEquals("auto" to "en", TranslationLanguages.enforceAst2Pair("auto", "en", preferKeepSource = false))
+        assertEquals("zh" to "ja", TranslationLanguages.enforceAst2Pair("auto", "ja", preferKeepSource = false))
         assertEquals("zh" to "ja", TranslationLanguages.resolveOutgoingPair("ko", "ja", TranslationEngineType.LIVE_INTERPRET_2))
         assertEquals("ko" to "ja", TranslationLanguages.resolveOutgoingPair("ko", "ja", TranslationEngineType.ARK_SEED_TRANSLATION))
         assertEquals("zh" to "ko", TranslationLanguages.resolveRemotePair("ja", "ko", TranslationEngineType.LIVE_INTERPRET_2))

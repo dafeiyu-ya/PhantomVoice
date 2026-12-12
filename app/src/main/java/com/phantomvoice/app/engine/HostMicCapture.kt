@@ -28,7 +28,9 @@ data class MicCaptureTelemetry(
  * - 保持原始纯净 16kHz PCM 采集（不挂载系统 NoiseSuppressor/AEC 以避免高通 DSP 开头收敛吞掉前几个字；
  *   降噪由豆包 BigModel ASR 服务端完成，防回声由外放抗自激门控与耳机拔插自动保护负责）。
  */
-class HostMicCapture : Closeable {
+class HostMicCapture(
+    private val onCaptureError: (String) -> Unit = {},
+) : Closeable {
     private val running = AtomicBoolean(false)
     private val _frames = Channel<ByteArray>(capacity = 64)
     private val _telemetry = MutableStateFlow(MicCaptureTelemetry())
@@ -71,13 +73,17 @@ class HostMicCapture : Closeable {
             val buf = ByteArray(CHUNK_BYTES)
             var ticks = 0
             var consecutiveErrors = 0
+            var fatalErrorReason: String? = null
             try {
                 while (running.get()) {
                     val read = rec.read(buf, 0, buf.size)
                     if (read <= 0) {
                         if (!running.get()) break
                         consecutiveErrors++
-                        if (consecutiveErrors >= 25) break
+                        if (consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+                            fatalErrorReason = "本机麦克风连续读取失败（code=$read），请检查录音权限或占用应用"
+                            break
+                        }
                         try {
                             Thread.sleep(20)
                         } catch (_: InterruptedException) {
@@ -110,6 +116,10 @@ class HostMicCapture : Closeable {
                 _frames.close()
                 runCatching { rec.stop() }
                 runCatching { rec.release() }
+                val err = fatalErrorReason
+                if (err != null && running.get()) {
+                    runCatching { onCaptureError(err) }
+                }
             }
         }, "pv-host-mic").apply { start() }
     }
@@ -139,5 +149,6 @@ class HostMicCapture : Closeable {
     companion object {
         const val SAMPLE_RATE_HZ = 16_000
         const val CHUNK_BYTES = 640 // 20ms @ 16kHz MONO PCM16
+        const val MAX_CONSECUTIVE_READ_ERRORS = 25
     }
 }

@@ -140,7 +140,7 @@ object TranslationLanguages {
 
     /**
      * 同声传译 2.0 协议合法性兜底：
-     * 1. 源语种不可为 `auto`；
+     * 1. 官方有限支持 `auto -> zh` 与 `auto -> en`（中英混排自动识别）；其他目标语种不支持 `auto` 时自动推导具体源语种；
      * 2. 源语种与目标语种不可相同；
      * 3. 源语种或目标语种至少有一侧为中文（`zh`）或英语（`en`）。
      */
@@ -150,7 +150,11 @@ object TranslationLanguages {
         preferKeepSource: Boolean = false,
     ): Pair<String, String> {
         var tgt = normalizeTarget(targetCode)
-        var src = resolveConcreteSource(sourceCode, tgt)
+        val normSrc = normalizeSource(sourceCode)
+        if (normSrc == AUTO && (tgt == "zh" || tgt == "en")) {
+            return AUTO to tgt
+        }
+        var src = resolveConcreteSource(normSrc, tgt)
         if (src == tgt) {
             if (preferKeepSource) {
                 tgt = if (src == "zh") "en" else "zh"
@@ -169,7 +173,18 @@ object TranslationLanguages {
         return src to tgt
     }
 
-    /** 同声传译 2.0 协议要求源语种不可为 auto，按目标语种自动兜底推导。 */
+    /** 同声传译 2.0 实际发送源语种解析：仅 `auto -> zh/en` 直传 `auto`，其余自动落回具体语种。 */
+    fun resolveAst2Source(sourceCode: String, targetCode: String): String {
+        val tgt = normalizeTarget(targetCode)
+        val normSrc = normalizeSource(sourceCode)
+        return if (normSrc == AUTO && (tgt == "zh" || tgt == "en")) {
+            AUTO
+        } else {
+            resolveConcreteSource(normSrc, tgt)
+        }
+    }
+
+    /** 将 `auto` 按目标语种推导为具体源语种（兜底辅助函数）。 */
     fun resolveConcreteSource(sourceCode: String, targetCode: String): String {
         val src = normalizeSource(sourceCode)
         if (src != AUTO) return src

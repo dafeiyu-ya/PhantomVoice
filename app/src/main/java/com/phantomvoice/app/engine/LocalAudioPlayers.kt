@@ -2,6 +2,7 @@ package com.phantomvoice.app.engine
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Process
 import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
@@ -164,15 +165,20 @@ class LocalMonitorPlayer(
     private val prebufferMaxWaitMs: Long = DEFAULT_PREBUFFER_MAX_WAIT_MS,
     private val idlePauseTimeoutMs: Long = DEFAULT_IDLE_PAUSE_TIMEOUT_MS,
     private val isCommunicationMode: () -> Boolean = { false },
+    private val requireHeadsetRoute: () -> Boolean = { false },
+    private val onUnsafeRouteDetected: () -> Unit = {},
 ) {
     private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
     private val running = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
+    private val unsafeRouteHits = java.util.concurrent.atomic.AtomicInteger(0)
     private val upsampler = PcmUpsamplerTo48kStereo()
     @Volatile
     private var worker: Thread? = null
     @Volatile
     private var activeTrack: AudioTrack? = null
+    @Volatile
+    private var activeRoutingListener: AudioRouting.OnRoutingChangedListener? = null
     @Volatile
     private var trackForCommunication: Boolean? = null
 
@@ -212,26 +218,65 @@ class LocalMonitorPlayer(
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
             // 前导唤醒静音：蓝牙 A2DP/SCO 从暂停唤醒时提前建立通路，杜绝吞掉句首前几个字
             val leadSilence = ShortArray(48_000 * 2 * leadSilenceMs.coerceAtLeast(0) / 1000)
-            val tailSilence = ShortArray(48_000 * 2 * 100 / 1000)
+            // 空等保活静音块（40ms）：句尾等待下一块期间持续喂饱硬件轨，彻底消除 AudioFlinger 干跑欠载（Underruns -> 0）
+            val idleSilenceStep = ShortArray(48_000 * 2 * IDLE_KEEPALIVE_STEP_MS.toInt() / 1000)
             val prebuffer24kBytes = PCM_24K_BYTES_PER_SEC * prebufferMs.coerceAtLeast(0) / 1000
             var playing = false
+            var idleSilenceElapsedMs = 0L
             try {
                 while (running.get()) {
-                    // 句尾空等满 idlePauseTimeoutMs 即补尾静音并优雅 stop()（播净硬件缓冲内全部剩余语音，绝不调 flush() 冲丢尾字）
-                    val chunk = queue.poll(if (playing) idlePauseTimeoutMs else 250L)
+                    // 播放中按 40ms 步进轮询并补静音保活，满 idlePauseTimeoutMs 再优雅 stop()（零欠载、零二次拉起咔嗒）
+                    val chunk = queue.poll(if (playing) IDLE_KEEPALIVE_STEP_MS else 250L)
                     if (chunk == null) {
                         if (playing) {
-                            activeTrack?.let { t ->
-                                runCatching { t.write(tailSilence, 0, tailSilence.size, AudioTrack.WRITE_BLOCKING) }
-                                runCatching { t.stop() }
+                            idleSilenceElapsedMs += IDLE_KEEPALIVE_STEP_MS
+                            if (idleSilenceElapsedMs >= idlePauseTimeoutMs) {
+                                activeTrack?.let { t ->
+                                    runCatching { t.stop() }
+                                }
+                                upsampler.reset()
+                                playing = false
+                                idleSilenceElapsedMs = 0L
+                                isPlaying.set(false)
+                            } else {
+                                activeTrack?.let { t ->
+                                    runCatching { t.write(idleSilenceStep, 0, idleSilenceStep.size, AudioTrack.WRITE_BLOCKING) }
+                                }
                             }
-                            upsampler.reset()
-                            playing = false
-                            isPlaying.set(false)
                         }
                         continue
                     }
+                    idleSilenceElapsedMs = 0L
                     val track = ensureTrack() ?: continue
+                    if (requireHeadsetRoute()) {
+                        val routed = runCatching { track.routedDevice }.getOrNull()
+                        if (!HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(routed)) {
+                            // 二次确认（间隔 25ms），避开蓝牙 A2DP/SCO 瞬态切轨单帧误报，同时守住真切外放的防啸叫保护
+                            val hits = unsafeRouteHits.incrementAndGet()
+                            val stillUnsafe = if (hits >= 2) {
+                                true
+                            } else {
+                                try {
+                                    Thread.sleep(25L)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                                !HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(
+                                    runCatching { track.routedDevice }.getOrNull(),
+                                )
+                            }
+                            if (stillUnsafe) {
+                                flush()
+                                playing = false
+                                runCatching { onUnsafeRouteDetected() }
+                                continue
+                            } else {
+                                unsafeRouteHits.set(0)
+                            }
+                        } else {
+                            unsafeRouteHits.set(0)
+                        }
+                    }
                     val stereo48k = upsampler.mono24kLeToStereo48k(chunk)
                     if (!playing || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                         // 从空闲起播前预攒抖动缓冲，显著压低流式网络欠载卡顿
@@ -322,6 +367,18 @@ class LocalMonitorPlayer(
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
             .build()
         return if (created.state == AudioTrack.STATE_INITIALIZED) {
+            val listener = AudioRouting.OnRoutingChangedListener { routing ->
+                if (!requireHeadsetRoute()) return@OnRoutingChangedListener
+                val dev = routing?.routedDevice
+                if (HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(dev)) {
+                    unsafeRouteHits.set(0)
+                } else if (unsafeRouteHits.incrementAndGet() >= 2) {
+                    flush()
+                    runCatching { onUnsafeRouteDetected() }
+                }
+            }
+            runCatching { created.addOnRoutingChangedListener(listener, null) }
+            activeRoutingListener = listener
             activeTrack = created
             trackForCommunication = wantComm
             created
@@ -333,9 +390,14 @@ class LocalMonitorPlayer(
 
     private fun releaseTrack() {
         val t = activeTrack
+        val listener = activeRoutingListener
         activeTrack = null
+        activeRoutingListener = null
         trackForCommunication = null
         if (t != null) {
+            if (listener != null) {
+                runCatching { t.removeOnRoutingChangedListener(listener) }
+            }
             runCatching { t.pause() }
             runCatching { t.flush() }
             runCatching { t.stop() }
@@ -350,7 +412,8 @@ class LocalMonitorPlayer(
         private const val DEFAULT_LEAD_SILENCE_MS = 60
         private const val DEFAULT_PREBUFFER_MS = 40
         private const val DEFAULT_PREBUFFER_MAX_WAIT_MS = 60L
-        private const val DEFAULT_IDLE_PAUSE_TIMEOUT_MS = 480L
+        private const val DEFAULT_IDLE_PAUSE_TIMEOUT_MS = 850L
+        private const val IDLE_KEEPALIVE_STEP_MS = 40L
         private const val MONITOR_HW_BUFFER_BYTES = 48_000 * 2 * 2 * 320 / 1000 // 320ms @ 48k stereo
     }
 }

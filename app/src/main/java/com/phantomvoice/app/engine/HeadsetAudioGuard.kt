@@ -16,21 +16,31 @@ object HeadsetAudioGuard {
     const val TIP_REMOTE_SPEAK_NEEDS_HEADSET = "请先佩戴耳机 · 外放防回声已禁止开启语音播报"
     const val TIP_MONITOR_OPENED = "耳返已开 · 监听你发出的声音"
 
+    fun isHeadsetDeviceType(deviceType: Int): Boolean = when (deviceType) {
+        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_USB_HEADSET,
+        AudioDeviceInfo.TYPE_USB_DEVICE,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLE_HEADSET,
+        -> true
+        else -> false
+    }
+
+    /**
+     * 核验 AudioTrack 实际路由目标设备是否安全（防「耳机虽连着但系统输出被切到手机扬声器」导致外放回声自激，修复 B11）：
+     * - 刚建轨尚未上报 routedDevice（null）时暂放行，一旦系统明确上报路由目标，非耳机类设备一律判为不安全。
+     */
+    fun isActualRouteSafeForHeadsetGuard(routedDevice: AudioDeviceInfo?): Boolean {
+        val dev = routedDevice ?: return true
+        return isHeadsetDeviceType(dev.type)
+    }
+
     fun isHeadsetOutputConnected(audioManager: AudioManager): Boolean {
         val outputs = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
             ?: return false
-        return outputs.any { dev ->
-            when (dev.type) {
-                AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_USB_HEADSET,
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                AudioDeviceInfo.TYPE_BLE_HEADSET,
-                -> true
-                else -> false
-            }
-        }
+        return outputs.any { dev -> isHeadsetDeviceType(dev.type) }
     }
 
     /** 当前场景与耳机状态下是否允许开启「耳返」。 */
@@ -39,6 +49,14 @@ object HeadsetAudioGuard {
 
     /** 当前耳机状态下是否允许开启「对方译文语音播报」。 */
     fun canEnableRemoteSpeak(headsetConnected: Boolean): Boolean = headsetConnected
+
+    /** 仅当连着耳机且处于实时翻译 + 听对方 + 开启语音播报 + 用户显式开启消原声时，才屏蔽对方通话原声。 */
+    fun shouldMuteRemoteOriginalVoice(settings: PhantomSettings, headsetConnected: Boolean): Boolean =
+        headsetConnected &&
+            settings.sceneMode == SceneMode.TRANSLATE &&
+            settings.remoteListenEnabled &&
+            settings.remoteSpeakTranslation &&
+            settings.remoteMuteOriginalVoice
 
     /** 代码层硬保护清洗：未连耳机时强制复位实时场景耳返与对方播报。 */
     fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {
@@ -49,14 +67,17 @@ object HeadsetAudioGuard {
             false
         }
         val nextRemoteSpeak = false
+        val nextMuteOriginal = false
         if (nextMonitor == settings.localMonitorEnabled &&
-            nextRemoteSpeak == settings.remoteSpeakTranslation
+            nextRemoteSpeak == settings.remoteSpeakTranslation &&
+            nextMuteOriginal == settings.remoteMuteOriginalVoice
         ) {
             return settings
         }
         return settings.copy(
             localMonitorEnabled = nextMonitor,
             remoteSpeakTranslation = nextRemoteSpeak,
+            remoteMuteOriginalVoice = nextMuteOriginal,
         )
     }
 }

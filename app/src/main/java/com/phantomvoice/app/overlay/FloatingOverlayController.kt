@@ -756,11 +756,17 @@ class FloatingOverlayController(
             }
         }
 
-        // 严格按 Z=1 (微标) → Z=2 (面板) → Z=3 (圆球) 顺序挂载，保证圆球终身位于最顶层！
-        runCatching {
+        // 严格按 Z=1 (微标) → Z=2 (面板) → Z=3 (圆球) 顺序挂载，任意一层失败即完整回滚已挂载窗口，绝不残留僵尸窗！
+        var badgeAdded = false
+        var panelAdded = false
+        var orbAdded = false
+        try {
             wm.addView(bRoot, bParams)
+            badgeAdded = true
             wm.addView(pRoot, pParams)
+            panelAdded = true
             wm.addView(oRoot, oParams)
+            orbAdded = true
             lastAppliedOrbX = oParams.x
             lastAppliedOrbY = oParams.y
             oView.setEdgeGravityImmediate(computeEdgeGravityTarget(oParams.x, initBounds.width()))
@@ -770,6 +776,17 @@ class FloatingOverlayController(
             oView.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(190L).start()
             oView.startAnimating()
             render(latestSnapshot)
+        } catch (_: Throwable) {
+            if (orbAdded) runCatching { wm.removeViewImmediate(oRoot) }
+            if (panelAdded) runCatching { wm.removeViewImmediate(pRoot) }
+            if (badgeAdded) runCatching { wm.removeViewImmediate(bRoot) }
+            orbView = null
+            orbRoot = null
+            orbParams = null
+            panelRoot = null
+            panelParams = null
+            badgeRoot = null
+            badgeParams = null
         }
     }
 
@@ -2118,13 +2135,13 @@ class FloatingOverlayController(
             toggleDrawer(OrbDrawerMode.VOICE)
         }
         voiceLink?.text = if (isAst2) {
-            "原声复刻"
+            if (snapshot.liveInterpret2PreserveTimbre) "降噪:关" else "降噪:开"
         } else {
             "${DoubaoVoicePresets.displayName(snapshot.speakerId, snapshot.customVoices)} $arrow"
         }
         voiceLink?.setTextColor(
             when {
-                isAst2 -> (if (snapshot.liveInterpret2PreserveTimbre) TERRACOTTA else INK_FAINT).toColorInt()
+                isAst2 -> (if (!snapshot.liveInterpret2PreserveTimbre) TERRACOTTA else INK_MAIN).toColorInt()
                 voiceDrawerOpen -> TERRACOTTA.toColorInt()
                 else -> INK_MAIN.toColorInt()
             },

@@ -6,7 +6,7 @@
 
 </div>
 
-> 本文档严格对应 **v2.2.2** 最新代码实现，面向希望理解零 Hook 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
+> 本文档严格对应 **v2.2.4** 最新代码实现，面向希望理解零 Hook 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
 
 ---
 
@@ -79,14 +79,14 @@ com.phantomvoice.app
 1. **上行虚拟麦克风轨（`MIX_ROLE_INJECTOR` + `ROUTE_FLAG_LOOP_BACK`）**：
    - 规则限定 `RULE_MATCH_UID` 仅匹配用户勾选的第三方应用 UID（硬排除 `< 10000` 系统进程、本应用与隔离应用）；
    - 当目标 App 打开麦克风录音时，系统 AudioFlinger 自动将其输入路由到本虚拟轨，子进程持续将合成的 48kHz 立体声 PCM16（空闲期输出 -78 dBFS 舒适底噪）注入其中。
-2. **下行白名单播放内录轨（`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER`）**：
+2. **下行白名单播放内录轨（`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER` / 可选通话纯回环）**：
    - 仅在「实时翻译」且开启「听对方」时动态激活；
-   - 仅捕获白名单目标应用的下行播放音频（队友/对方人声），同时保持原声正常渲染到扬声器或耳机，抽样为 16kHz 单声道回传宿主送入下行翻译链路。
+   - 默认以 `LOOP_BACK_AND_RENDER` 捕获白名单目标应用的下行播放音频并保持原声正常渲染；若用户在佩戴耳机开启译文语音播报时显式打开「屏蔽对方原声（仅听译文）」，则仅针对 `USAGE_VOICE_COMMUNICATION` 通话轨切换为纯 `ROUTE_FLAG_LOOP_BACK`（不静音游戏音效与媒体音轨），抽样为 16kHz 单声道回传宿主送入下行翻译链路。
 3. **系统事件感知与自动退让**：
-   - 通过 `AudioRecordingCallback` 0ms 感知目标应用开始/停止录音（驱动「录音发送」自动灌注）；
-   - 通过 `AudioManager.OnModeChangedListener` 监听蜂窝通话（`MODE_IN_CALL` / `MODE_RINGTONE`），来电或外呼立即注销 `AudioPolicy` 退让释放，挂断后自动恢复。
+   - 通过 `AudioRecordingCallback` 实时感知目标应用开始/停止录音（驱动「录音发送」自动灌注与提前松手即时中止）；
+   - 通过 `TelephonyCallback` + `AudioManager.mode` 轮询与子进程 250ms 守护联合监测蜂窝通话（`MODE_IN_CALL` / `MODE_RINGTONE`），来电或外呼立即递增启动代次、注销 `AudioPolicy` 退让释放，挂断后按用户期望状态自动恢复。
 4. **并发录音放行**：
-   - 双后端统一使用 AOSP 标准 `AudioSystem.setA11yServicesUids` 临时放行并发录音（OPLUS Root 机型额外叠加 ColorOS 双保险），并在子进程退出时原样还原。
+   - 双后端统一使用 AOSP 标准 `AudioSystem.setA11yServicesUids` 临时放行并发录音（OPLUS Root 机型额外叠加 ColorOS 双保险），并在子进程退出时按系统无障碍列表还原。
 
 ### 2.2 Root vs Shizuku 双通道对比
 
@@ -132,13 +132,13 @@ flowchart TD
     ASR --> SPLIT["增量分句发射器\nIncrementalClauseEmitter"]
     SPLIT --> TTS["豆包 TTS 3.0 持久连接池\n69 款内置 + 自定义复刻"]
 
-    VAD -->|"实时翻译 · 引擎 A（方舟）"| ASR2["豆包流式 ASR"]
+    VAD -->|"实时翻译 · 引擎 A（方舟）"| ASR2["豆包 ASR（中英流式 / 多语句级路由）"]
     ASR2 --> ARK["VolcArkTranslationEngine\n并行预取保序翻译"]
     ARK --> TTS
 
-    VAD -->|"实时翻译 · 引擎 B（同传 2.0）"| AST["VolcLiveInterpret2Engine\n纯 Protobuf 端到端原声复刻\nFloat32 → PCM16 本地转码"]
+    VAD -->|"实时翻译 · 引擎 B（同传 2.0）"| AST["VolcLiveInterpret2Engine\n纯 Protobuf 端到端语音同传\n支持 auto→zh/en 与 Float32→PCM16"]
 
-    TTS --> PACE["400ms 自适应流式起播 + 40ms 节拍泵送"]
+    TTS --> PACE["450ms/420ms 防断粮起播 + 硬件时钟直驱（≤2.5s 护栏）"]
     AST --> PACE
     PACE --> INJ
     PACE -. "可选（耳机硬保护）" .-> MON["LocalMonitorPlayer\n低延迟耳返"]
@@ -150,17 +150,17 @@ flowchart TD
 flowchart LR
     APP["白名单目标 App 下行播放音频"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER\n原声照常外放/入耳"]
     CAP -->|"48k → 16kHz 回传"| REM["RemoteTranslationPipeline"]
-    REM -->|"引擎 A：方舟"| R1["豆包多语 ASR（支持 auto）\n→ 方舟翻译 → 译给我看语种"]
-    REM -->|"引擎 B：同传 2.0"| R2["同声传译 2.0 s2t 纯字幕模式"]
+    REM -->|"引擎 A：方舟"| R1["豆包 ASR（中英流式 / 非中英多语路由）\n→ 方舟翻译 → 译给我看语种"]
+    REM -->|"引擎 B：同传 2.0"| R2["同声传译 2.0（仅字幕 s2t / 播报 s2s）"]
     R1 --> SUB["SubtitleOverlayController\n点击穿透双语字幕条"]
     R2 --> SUB
     R1 -. "可选（仅连耳机开启）" .-> SPK["豆包 TTS 3.0 耳机轻播报\n+ 350ms 尾音回声门控"]
-    R2 -. "可选（仅连耳机开启）" .-> SPK
+    R2 -. "可选（s2s 直出音频）" .-> SPK
 ```
 
-### 3.3 声学安全保护（`HeadsetAudioGuard`）
-- **实时对话 & 实时翻译**：只有检测到有线 / USB / 蓝牙耳机输出时才允许开启「耳返」或「语音播报对方译文」；耳机拔出经 800ms 防抖确认后自动强制关闭并同步持久化。
-- **录音发送**：灌注音频直接走 `r_submix` 虚拟轨且不采集物理麦克风，外放与耳机全状态允许安全耳返监听。
+### 3.3 声学安全保护（`HeadsetAudioGuard` + 实际音轨路由监听）
+- **实时对话 & 实时翻译**：只有检测到有线 / USB / 蓝牙耳机输出时才允许开启「耳返」或「语音播报对方译文」；`LocalMonitorPlayer` 同时挂载 `AudioRouting.OnRoutingChangedListener` 实时校验 `AudioTrack.routedDevice`，即使耳机已连接但系统输出被切到手机扬声器也会立即暂停清缓存；耳机拔出经 800ms 防抖确认后自动强制关闭并同步持久化。
+- **录音发送**：灌注音频直接走 `r_submix` 虚拟轨且严格隔离真实麦克风透传，外放与耳机全状态允许安全耳返监听。
 
 ---
 
@@ -170,7 +170,7 @@ flowchart LR
 
 | 层级 | 窗口句柄 | 尺寸与属性 | 职责 |
 | :--- | :--- | :--- | :--- |
-| **Z=3（最顶层）** | `orbWindow` | **终身固定 `64dp × 64dp`** | 承载 5 瓣呼吸波浪球（`WavyOrbView`）与长按隐藏侧边微标（`EdgeDockPeekView`）；展开、收起、抽屉开关全程 **0 次 `relayoutWindow`**，支持 0ms 满屏跟手拖拽、2D 临界阻尼弹簧贴边与可选「屏幕边缘液态引力」 |
+| **Z=3（最顶层）** | `orbWindow` | **终身固定 `64dp × 64dp`** | 承载 5 瓣呼吸波浪球（`WavyOrbView`）与长按隐藏侧边微标（`EdgeDockPeekView`）；展开、收起、抽屉开关全程 **0 次 `relayoutWindow`**，支持跟手满屏拖拽、2D 临界阻尼弹簧贴边与可选「屏幕边缘液态引力」 |
 | **Z=2（中层）** | `panelWindow` | 展开前一次性预分配 `300dp × (76dp + 自适应抽屉高)` | 承载单一暖棉纸波浪云控制条与音色/语种滚动抽屉（`WavyPanelLayout`）；横竖屏按真实上下可用空间自动决策方向与抽屉高度，开关抽屉全程纯 GPU 120Hz 形变，0 次窗口尺寸重排 |
 | **Z=1（最底层）** | `badgeWindow` | `68dp × 28dp`，`FLAG_NOT_TOUCHABLE` | 独立承载球体正下方 0.00px 居中的暖纸状态微胶囊（带状态主色圆点），展开淡出、收起淡入，完全穿透点击 |
 
@@ -180,10 +180,11 @@ flowchart LR
 
 ## 5. 本地回环 MCP 架构（`mcp/`）
 
-- **网络边界**：`LocalMcpHttpServer` 强制绑定 `127.0.0.1`（默认端口 `18765`），拒绝任何非回环访问；所有请求均强制常量时间校验 256-bit 随机 `Bearer Token`（Fail-Closed）。
+- **网络边界**：`LocalMcpHttpServer` 强制绑定 `127.0.0.1`（默认端口 `18765`），限制并发与排队连接上限；`McpProtocolRouter` 遵循 MCP 2025-11-25 规范校验 `Origin` 头（非本机源返回 `403` 防 DNS 重绑定），所有 `/mcp` 业务请求均强制常量时间校验 256-bit 随机 `Bearer Token`（Fail-Closed，`OPTIONS` 与 `/health` 为无敏感信息轻量探活）。
 - **协议兼容**：`McpProtocolRouter` 同时兼容标准 Streamable HTTP MCP（JSON-RPC 2.0 `initialize` / `tools/list` / `tools/call`）与本地 AI Agent 直连发现。
-- **权限与隔离**：
+- **权限、隔离与隐私**：
   - 开放 7 个受控业务工具：`get_status`、`list_voices`、`list_target_apps`、`start_voice_changer`、`stop_voice_changer`、`update_voice_settings`、`prepare_voice_message`；
+  - 隐私边界：`get_status` 默认不返回敏感对话字幕与待发正文（需显式传 `include_transcript=true`）；`start_voice_changer` 先预检权限与配置再原子提交增量补丁；
   - 密钥隔离：所有工具返回均脱敏，绝不读取或暴露火山引擎 API Key；
   - UID 隔离：与配置层、音频桥子进程共同组成三层硬隔离，拒绝将系统进程、本应用与隔离应用加入白名单。
 
@@ -196,4 +197,4 @@ flowchart LR
   - 运行态遥测、耳机状态、字幕与引擎状态由 `PhantomRuntimeHub` 聚合为不可变 `RuntimeSnapshot`，同步驱动 Compose 主界面、悬浮球与双语字幕条。
 - **三页保活与焦点管理**：
   - `MainScreen` 采用三页保活 + `graphicsLayer` 满帧切换，配合 `MainActivity` 的 `adjustResize|stateAlwaysHidden`、`ON_STOP` / 切页 / 滑动 / 关抽屉统一失焦收键盘与 `imePadding()`，确保输入体验连贯利落。
-- **测试覆盖**：`app/src/test` 包含 37 项单元测试，覆盖编解码器、增量分句与精确尾缀切片、方舟翻译保序队列、同声传译 2.0 Protobuf 编解码、耳机防回声规则、启动前预检守卫与安全白名单硬隔离。
+- **测试覆盖**：`app/src/test` 包含 **58 项**单元测试与集成回归用例（57 项离线确定性运行 + 1 项按环境变量触发的实网云端延迟冒烟测试），覆盖二进制协议负向边界、Shizuku 进程存活 Binder 异常兼容、流式起播防断粮与短句直出、语音条原子状态机、录音发送真麦隔离、上下行跨语种代次隔离、TTS 单句异常与结束原因处理、多语 ASR 路由、增量分句数字/英文/回改保护、方舟 TTL 回退、同传 2.0 `auto→zh/en`、耳机路由守卫及 MCP `Origin`/鉴权/溢出攻击防护。

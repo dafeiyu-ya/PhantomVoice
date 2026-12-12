@@ -105,6 +105,9 @@ class VoiceChangerService : Service() {
     private var activeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU
 
     @Volatile
+    private var activeMuteRemoteOriginal: Boolean = false
+
+    @Volatile
     private var lastNotificationKey: String = ""
 
     @Volatile
@@ -112,6 +115,14 @@ class VoiceChangerService : Service() {
 
     @Volatile
     private var foregroundActive: Boolean = false
+
+    @Volatile
+    private var userWantsRunning: Boolean = false
+
+    @Volatile
+    private var launchGeneration: Long = 0L
+
+    private val remoteCaptureDesiredFlow = MutableStateFlow(false)
 
     private var stopGeneration: Int = 0
 
@@ -160,8 +171,26 @@ class VoiceChangerService : Service() {
         registerHeadsetProtection()
 
         scope.launch {
-            settingsStore.settingsFlow.collectLatest { settings ->
+            settingsStore.settingsFlow.collectLatest { rawSettings ->
                 val prev = settingsState.value
+                // 从原声透传切入「录音发送」时自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
+                val settings = if (rawSettings.sceneMode == SceneMode.RECORD_SEND &&
+                    rawSettings.voiceMode == VoiceMode.PASSTHROUGH &&
+                    prev.sceneMode != SceneMode.RECORD_SEND
+                ) {
+                    scope.launch {
+                        settingsStore.update { cur ->
+                            if (cur.sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
+                                cur.copy(voiceMode = VoiceMode.AI_CHANGE)
+                            } else {
+                                cur
+                            }
+                        }
+                    }
+                    rawSettings.copy(voiceMode = VoiceMode.AI_CHANGE)
+                } else {
+                    rawSettings
+                }
                 settingsState.value = settings
                 modeState.value = settings.voiceMode
                 PhantomRuntimeHub.update {
@@ -192,15 +221,25 @@ class VoiceChangerService : Service() {
                 if (bridgeHost != null && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
                     syncFloatingOverlayVisibility()
                 }
-                // 若运行中用户连续勾选多个白名单应用或切换 Root/Shizuku 后端，350ms 防抖合并后平滑重启一次音频桥
+                // 若运行中用户变更白名单、切换 Root/Shizuku 后端或切换「屏蔽对方原声」路由策略，350ms 防抖合并后平滑重启一次音频桥
+                val wantMuteOriginal = HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(settings, isHeadsetOutputConnected())
                 if (bridgeHost != null && !yieldedForCall &&
-                    (settings.targetPackages != activeTargetSignature || settings.bridgeBackendMode != activeBackendMode)
+                    (settings.targetPackages != activeTargetSignature ||
+                        settings.bridgeBackendMode != activeBackendMode ||
+                        wantMuteOriginal != activeMuteRemoteOriginal)
                 ) {
                     delay(350)
+                    val latestAfterDelay = settingsState.value
+                    val latestMuteOriginal = HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(
+                        latestAfterDelay,
+                        isHeadsetOutputConnected(),
+                    )
                     if (bridgeHost != null && !yieldedForCall &&
-                        (settings.targetPackages != activeTargetSignature || settings.bridgeBackendMode != activeBackendMode)
+                        (latestAfterDelay.targetPackages != activeTargetSignature ||
+                            latestAfterDelay.bridgeBackendMode != activeBackendMode ||
+                            latestMuteOriginal != activeMuteRemoteOriginal)
                     ) {
-                        launchBridgeAndPipeline(settings)
+                        launchBridgeAndPipeline(latestAfterDelay)
                     }
                 }
             }
@@ -216,23 +255,8 @@ class VoiceChangerService : Service() {
         }
     }
 
-    @Volatile
-    private var desiredRemoteCapture: Boolean = false
-
     private fun dispatchRemoteCaptureEnabled(enabled: Boolean) {
-        desiredRemoteCapture = enabled
-        val host = bridgeHost ?: return
-        // 严格单任务最新值保序派发：快速切换场景/开关时绝不出现旧协程晚到反关内录的竞态
-        if (remoteCaptureSyncJob?.isActive == true) return
-        remoteCaptureSyncJob = scope.launch(Dispatchers.IO) {
-            while (true) {
-                val target = desiredRemoteCapture
-                val curHost = bridgeHost ?: break
-                if (curHost !== host) break
-                curHost.setRemoteCaptureEnabled(target)
-                if (desiredRemoteCapture == target) break
-            }
-        }
+        remoteCaptureDesiredFlow.value = enabled
     }
 
     private fun syncFloatingOverlayVisibility() {
@@ -313,6 +337,7 @@ class VoiceChangerService : Service() {
             }
             else -> {
                 stopGeneration++
+                userWantsRunning = true
                 try {
                     startForegroundCompat("正在初始化零 Hook 音频通道…")
                     foregroundActive = true
@@ -365,12 +390,27 @@ class VoiceChangerService : Service() {
         if (dropMonitor) {
             pipeline?.flushMonitor()
         }
+        val autoSwitchFromPassthrough = sceneMode == SceneMode.RECORD_SEND &&
+            (modeState.value == VoiceMode.PASSTHROUGH || settingsState.value.voiceMode == VoiceMode.PASSTHROUGH)
+        if (autoSwitchFromPassthrough) {
+            modeState.value = VoiceMode.AI_CHANGE
+        }
         scope.launch {
             settingsStore.update { cur ->
-                HeadsetAudioGuard.sanitizeSettings(cur.copy(sceneMode = sceneMode), hasHeadset)
+                val adjusted = if (sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
+                    cur.copy(sceneMode = sceneMode, voiceMode = VoiceMode.AI_CHANGE)
+                } else {
+                    cur.copy(sceneMode = sceneMode)
+                }
+                HeadsetAudioGuard.sanitizeSettings(adjusted, hasHeadset)
             }
         }
-        PhantomRuntimeHub.update { it.copy(sceneMode = sceneMode) }
+        PhantomRuntimeHub.update {
+            it.copy(
+                sceneMode = sceneMode,
+                mode = if (autoSwitchFromPassthrough) VoiceMode.AI_CHANGE else it.mode,
+            )
+        }
         dispatchRemoteCaptureEnabled(sceneMode == SceneMode.TRANSLATE && settingsState.value.remoteListenEnabled)
         val snap = PhantomRuntimeHub.snapshot.value
         overlayController?.render(snap)
@@ -627,10 +667,12 @@ class VoiceChangerService : Service() {
     }
 
     private fun launchBridgeAndPipeline(settings: PhantomSettings) {
+        val myGen = ++launchGeneration
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = scope.launch {
             teardownBridgeAndPipeline(keepYieldState = false)
 
+            if (!userWantsRunning || myGen != launchGeneration) return@launch
             if (isCellularCallActive()) {
                 enterCallYieldState()
                 return@launch
@@ -702,8 +744,13 @@ class VoiceChangerService : Service() {
                 }
             }
 
+            val wantMuteRemoteOriginal = HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(
+                settings,
+                isHeadsetOutputConnected(),
+            )
             activeTargetSignature = settings.targetPackages
             activeBackendMode = settings.bridgeBackendMode
+            activeMuteRemoteOriginal = wantMuteRemoteOriginal
             val backendLabel = if (settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU) "Shizuku 免 Root" else "Root"
             PhantomRuntimeHub.update {
                 it.copy(
@@ -729,6 +776,7 @@ class VoiceChangerService : Service() {
             }
             updateNotification()
 
+            val hostHolder = java.util.concurrent.atomic.AtomicReference<AudioBridgeHost?>(null)
             val started = withContext(Dispatchers.IO) {
                 awaitPendingTeardown()
                 runCatching {
@@ -736,12 +784,20 @@ class VoiceChangerService : Service() {
                         context = applicationContext,
                         targetUids = uids,
                         backendMode = settings.bridgeBackendMode,
+                        muteRemoteCommVoice = wantMuteRemoteOriginal,
                         onCellularCallYield = {
-                            mainHandler.post { enterCallYieldState() }
+                            mainHandler.post {
+                                if (myGen == launchGeneration) enterCallYieldState()
+                            }
                         },
                         onUnexpectedExit = { reason ->
                             mainHandler.post {
-                                if (!yieldedForCall && bridgeHost != null) {
+                                val currentExpected = hostHolder.get()
+                                if (!yieldedForCall &&
+                                    myGen == launchGeneration &&
+                                    currentExpected != null &&
+                                    bridgeHost === currentExpected
+                                ) {
                                     teardownBridgeAndPipeline(keepYieldState = false)
                                     PhantomRuntimeHub.update {
                                         it.copy(
@@ -758,6 +814,9 @@ class VoiceChangerService : Service() {
             }
 
             val host = started.getOrElse { err ->
+                if (myGen != launchGeneration || !userWantsRunning || yieldedForCall) {
+                    return@launch
+                }
                 val fallbackMsg = if (settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU) {
                     "启动 Shizuku 音频桥失败，请确认 Shizuku 已启动并授权幻声AI"
                 } else {
@@ -772,21 +831,49 @@ class VoiceChangerService : Service() {
                 stopSelfSafely(keepErrorState = true)
                 return@launch
             }
+            hostHolder.set(host)
+
+            // 代次/来电/用户停机竞态防护（修复 B9）：握手返回时若已失效，立即释放刚建好的子进程与句柄
+            if (myGen != launchGeneration || !userWantsRunning || yieldedForCall) {
+                enqueueAsyncTeardown(null, null, null, host)
+                return@launch
+            }
 
             bridgeHost = host
             runCatching { wakeLock?.acquire(4 * 60 * 60 * 1000L) }
 
-            // Root 模式：宿主采物理麦（100% 沿用 v2.0.0 稳态）；
+            // Root 模式：宿主采物理麦；
             // Shizuku 模式：由 uid=2000 子进程采物理麦经匿名管道回传，免 Root 并发录音不被系统静音。
             val mic: HostMicCapture? = if (host.capturesMicInChild) {
                 null
             } else {
-                val localMic = HostMicCapture()
+                lateinit var localMicRef: HostMicCapture
+                localMicRef = HostMicCapture(
+                    onCaptureError = { errMsg ->
+                        mainHandler.post {
+                            if (micCapture === localMicRef && myGen == launchGeneration && !yieldedForCall) {
+                                teardownBridgeAndPipeline(keepYieldState = false)
+                                PhantomRuntimeHub.update {
+                                    it.copy(
+                                        runState = EngineRunState.ERROR,
+                                        statusMessage = errMsg,
+                                    )
+                                }
+                                stopSelfSafely(keepErrorState = true)
+                            }
+                        }
+                    },
+                )
                 val micStarted = withContext(Dispatchers.IO) {
-                    runCatching { localMic.start() }
+                    runCatching { localMicRef.start() }
+                }
+                if (myGen != launchGeneration || !userWantsRunning || yieldedForCall) {
+                    runCatching { localMicRef.close() }
+                    teardownBridgeAndPipeline(keepYieldState = yieldedForCall)
+                    return@launch
                 }
                 if (micStarted.isFailure) {
-                    runCatching { localMic.close() }
+                    runCatching { localMicRef.close() }
                     teardownBridgeAndPipeline(keepYieldState = false)
                     PhantomRuntimeHub.update {
                         it.copy(
@@ -797,8 +884,8 @@ class VoiceChangerService : Service() {
                     stopSelfSafely(keepErrorState = true)
                     return@launch
                 }
-                micCapture = localMic
-                localMic
+                micCapture = localMicRef
+                localMicRef
             }
 
             val inVoipMode: () -> Boolean = {
@@ -828,49 +915,101 @@ class VoiceChangerService : Service() {
             lastTargetRecording = false
             pipe.start(mic?.frames ?: host.micFrames)
             remotePipe.start(host.remotePlaybackFrames)
-            dispatchRemoteCaptureEnabled(
-                settingsState.value.sceneMode == SceneMode.TRANSLATE && settingsState.value.remoteListenEnabled,
-            )
 
-            // 启动就绪立即切入 RUNNING，避免等待首条遥测延迟，并错开 160ms 轻盈浮现悬浮球以免抢占主界面动画帧
-            PhantomRuntimeHub.update { snap ->
-                val sceneLabel = when (snap.sceneMode) {
-                    SceneMode.RECORD_SEND -> "录音发送"
-                    SceneMode.TRANSLATE -> "实时翻译"
-                    SceneMode.REALTIME_CHAT -> "实时对话"
+            // B13：使用 StateFlow 单协程严格串行同步下行内录开关，并在每次新桥建好时强制下发当前期望态
+            remoteCaptureDesiredFlow.value =
+                settingsState.value.sceneMode == SceneMode.TRANSLATE && settingsState.value.remoteListenEnabled
+            remoteCaptureSyncJob?.cancel()
+            remoteCaptureSyncJob = scope.launch(Dispatchers.IO) {
+                remoteCaptureDesiredFlow.collect { want ->
+                    if (bridgeHost === host && host.isAlive) {
+                        host.setRemoteCaptureEnabled(want)
+                    }
                 }
-                val modeTag = if (host.backendMode == BridgeBackendMode.SHIZUKU) "Shizuku" else "Root"
+            }
+
+            // B10：音频桥认证通过后先报告「音轨初始化中」，待首条 running 遥测抵达（或 1.2s 兜底）再进入 RUNNING
+            val bridgeReadyConfirmed = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun promoteToRunningIfReady() {
+                if (!bridgeReadyConfirmed.compareAndSet(false, true)) return
+                if (myGen != launchGeneration || bridgeHost !== host) return
+                PhantomRuntimeHub.update { snap ->
+                    val sceneLabel = when (snap.sceneMode) {
+                        SceneMode.RECORD_SEND -> "录音发送"
+                        SceneMode.TRANSLATE -> "实时翻译"
+                        SceneMode.REALTIME_CHAT -> "实时对话"
+                    }
+                    val modeTag = if (host.backendMode == BridgeBackendMode.SHIZUKU) "Shizuku" else "Root"
+                    snap.copy(
+                        runState = if (yieldedForCall) EngineRunState.YIELDED_FOR_CELLULAR_CALL else EngineRunState.RUNNING,
+                        bridgeBackendMode = host.backendMode,
+                        aecActive = if (host.capturesMicInChild) false else snap.aecActive,
+                        telemetry = snap.telemetry.copy(
+                            state = if (snap.telemetry.state == "idle") "running" else snap.telemetry.state,
+                            bridgeUid = host.bridgeUid,
+                        ),
+                        statusMessage = "$sceneLabel · $modeTag 零 Hook 路由运行中（白名单 ${snap.activeTargetCount} 个应用）",
+                    )
+                }
+                subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
+                updateNotification()
+                if (settingsState.value.floatingOverlayEnabled && !PhantomRuntimeHub.appInForeground.value) {
+                    scope.launch {
+                        delay(160)
+                        if (myGen == launchGeneration && bridgeHost === host) {
+                            syncFloatingOverlayVisibility()
+                        }
+                    }
+                }
+            }
+
+            PhantomRuntimeHub.update { snap ->
                 snap.copy(
-                    runState = if (yieldedForCall) EngineRunState.YIELDED_FOR_CELLULAR_CALL else EngineRunState.RUNNING,
+                    runState = EngineRunState.STARTING,
                     bridgeBackendMode = host.backendMode,
-                    aecActive = if (host.capturesMicInChild) false else snap.aecActive,
                     telemetry = BridgeTelemetry(
-                        state = "running",
+                        state = "authenticating",
                         bridgeUid = host.bridgeUid,
                     ),
-                    statusMessage = "$sceneLabel · $modeTag 零 Hook 路由运行中（白名单 ${snap.activeTargetCount} 个应用）",
+                    statusMessage = "音频桥已认证，正在初始化虚拟音轨…",
                 )
             }
-            subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
             updateNotification()
-            if (settingsState.value.floatingOverlayEnabled && !PhantomRuntimeHub.appInForeground.value) {
-                scope.launch {
-                    delay(160)
-                    syncFloatingOverlayVisibility()
+            scope.launch {
+                delay(1200L)
+                if (myGen == launchGeneration && bridgeHost === host && host.isAlive) {
+                    promoteToRunningIfReady()
                 }
             }
 
             telemetryJob = scope.launch {
                 host.telemetry.collectLatest { t ->
+                    if (t.state == "idle" && !bridgeReadyConfirmed.get()) {
+                        return@collectLatest
+                    }
+                    if (t.state == "running") {
+                        promoteToRunningIfReady()
+                    }
                     val prevRec = lastTargetRecording
                     if (t.targetRecording != prevRec) {
                         lastTargetRecording = t.targetRecording
                         pipe.onTargetRecordingChanged(t.targetRecording)
                     }
                     PhantomRuntimeHub.update { snap ->
+                        val remoteUnavailableHint = if (snap.sceneMode == SceneMode.TRANSLATE &&
+                            snap.remoteListenEnabled &&
+                            t.state == "running" &&
+                            !t.remoteCaptureReady &&
+                            snap.remoteLastError.isBlank()
+                        ) {
+                            "目标应用音频回环捕获不可用（上行变声/翻译仍正常运行）"
+                        } else {
+                            snap.remoteLastError
+                        }
                         snap.copy(
                             runState = if (yieldedForCall) EngineRunState.YIELDED_FOR_CELLULAR_CALL else EngineRunState.RUNNING,
                             bridgeBackendMode = host.backendMode,
+                            remoteLastError = remoteUnavailableHint,
                             telemetry = snap.telemetry.copy(
                                 state = t.state,
                                 micDevice = if (host.capturesMicInChild) t.micDevice else snap.telemetry.micDevice,
@@ -899,7 +1038,24 @@ class VoiceChangerService : Service() {
                         )
                     }
                     overlayController?.render(PhantomRuntimeHub.snapshot.value)
+                    subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
                     updateNotification()
+                }
+            }
+
+            // B15：若握手期间用户变更了白名单、后端模式或屏蔽对方原声路由，立即按最新配置平滑重建一次
+            val latestNow = settingsState.value
+            val latestMuteNow = HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(latestNow, isHeadsetOutputConnected())
+            if (myGen == launchGeneration && !yieldedForCall &&
+                (latestNow.targetPackages != activeTargetSignature ||
+                    latestNow.bridgeBackendMode != activeBackendMode ||
+                    latestMuteNow != activeMuteRemoteOriginal)
+            ) {
+                scope.launch {
+                    delay(200L)
+                    if (myGen == launchGeneration && userWantsRunning && !yieldedForCall) {
+                        launchBridgeAndPipeline(settingsState.value)
+                    }
                 }
             }
 
@@ -944,21 +1100,36 @@ class VoiceChangerService : Service() {
     }
 
     private fun enterCallYieldState() {
-        if (yieldedForCall && bridgeHost == null) return
+        if (yieldedForCall && bridgeHost == null && bridgeLaunchJob?.isActive != true) return
         yieldedForCall = true
+        ++launchGeneration
+        bridgeLaunchJob?.cancel()
+        bridgeLaunchJob = null
         teardownBridgeAndPipeline(keepYieldState = true)
         PhantomRuntimeHub.update {
             it.copy(
                 runState = EngineRunState.YIELDED_FOR_CELLULAR_CALL,
+                remoteListeningActive = false,
+                remoteSourceSubtitle = "",
+                remoteTranslatedSubtitle = "",
+                remoteLastError = "",
+                metrics = it.metrics.copy(
+                    liveSubtitle = "",
+                    lastTranslatedText = "",
+                    asrActive = false,
+                    translatingActive = false,
+                    ttsActive = false,
+                ),
                 statusMessage = "检测到电话/大肥鱼通话，已自动暂停并彻底释放音频通道",
             )
         }
         overlayController?.render(PhantomRuntimeHub.snapshot.value)
+        subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
         updateNotification()
     }
 
     private fun resumeFromCallYieldIfIdle() {
-        if (!yieldedForCall) return
+        if (!yieldedForCall || !userWantsRunning) return
         if (isCellularCallActive()) return
         yieldedForCall = false
         launchBridgeAndPipeline(settingsState.value)
@@ -1110,6 +1281,8 @@ class VoiceChangerService : Service() {
 
     private fun stopSelfSafely(keepErrorState: Boolean = false) {
         foregroundActive = false
+        userWantsRunning = false
+        ++launchGeneration
         val gen = ++stopGeneration
         lastNotificationKey = ""
         mainHandler.removeCallbacksAndMessages(null)
@@ -1158,7 +1331,7 @@ class VoiceChangerService : Service() {
                     overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
                     headsetConnected = currentHeadset,
                     bridgeBackendMode = settingsState.value.bridgeBackendMode,
-                    statusMessage = "已停止（AudioPolicy 已注销，零残留）",
+                    statusMessage = "已停止（AudioPolicy 已注销）",
                 )
             }
         }
@@ -1213,7 +1386,7 @@ class VoiceChangerService : Service() {
             VoiceMode.AI_CHANGE -> if (snap.sceneMode == SceneMode.TRANSLATE &&
                 snap.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
             ) {
-                val cloneLabel = if (snap.liveInterpret2PreserveTimbre) "原声复刻" else "纯净降噪"
+                val cloneLabel = if (snap.liveInterpret2PreserveTimbre) "原声细节" else "环境降噪"
                 "$sceneTag · 同传 2.0 ($cloneLabel)"
             } else {
                 "$sceneTag · ${if (snap.sceneMode == SceneMode.TRANSLATE) "同传" else "AI 变声"} (${DoubaoVoicePresets.displayName(snap.speakerId, snap.customVoices)})"

@@ -94,4 +94,17 @@ class VolcArkTranslationEngineTest {
         assertTrue(cfg.isConfigured())
         assertFalse(cfg.toString().contains("secret-ark-key-999"))
     }
+
+    @Test
+    fun protocolPreferenceCacheRespectsShortTtlAndDefaultsToResponses() {
+        VolcArkTranslationEngine.clearProtocolCache()
+        val key = "https://ark.cn-beijing.volces.com|doubao-seed-translation-250915"
+        assertTrue(VolcArkTranslationEngine.shouldPreferResponses(key, nowMs = 1_000L))
+
+        VolcArkTranslationEngine.recordProtocolPreference(key, preferResponses = false, nowMs = 1_000L)
+        assertFalse(VolcArkTranslationEngine.shouldPreferResponses(key, nowMs = 60_000L))
+        // 超过 10 分钟 TTL 后自动恢复优先尝试 Responses，避免永久缓存污染
+        assertTrue(VolcArkTranslationEngine.shouldPreferResponses(key, nowMs = 1_000L + 10 * 60 * 1000L + 1L))
+        VolcArkTranslationEngine.clearProtocolCache()
+    }
 }

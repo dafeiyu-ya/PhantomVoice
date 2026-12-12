@@ -111,6 +111,7 @@ object AudioBridgeChildMain {
                 throw IllegalArgumentException("No valid whitelisted target UIDs")
             }
 
+            val muteRemoteCommVoice = cfg.optBoolean("muteRemoteCommVoice", false)
             runBridge(
                 rawStdin = rawStdin,
                 rawStdout = rawStdout,
@@ -120,6 +121,7 @@ object AudioBridgeChildMain {
                 expectedHostUid = expectedHostUid,
                 targetUids = targetUids,
                 captureMicInChild = captureMicInChild,
+                muteRemoteCommVoice = muteRemoteCommVoice,
             )
         } catch (t: Throwable) {
             val root = unwrapReflectionCause(t)
@@ -166,6 +168,7 @@ object AudioBridgeChildMain {
         expectedHostUid: Int,
         targetUids: List<Int>,
         captureMicInChild: Boolean,
+        muteRemoteCommVoice: Boolean,
     ) {
         val myUid = Process.myUid()
         val isShellIdentity = myUid == 2000
@@ -293,7 +296,7 @@ object AudioBridgeChildMain {
 
         // 4. 注册白名单 AudioPolicy（r_submix 环回注入，零 Hook）
         val policyHandle = try {
-            registerWhitelistAudioPolicy(ctx, audioManager, targetUids)
+            registerWhitelistAudioPolicy(ctx, audioManager, targetUids, muteRemoteCommVoice)
         } catch (t: Throwable) {
             if (a11yApplied.getAndSet(false)) {
                 setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
@@ -942,6 +945,7 @@ object AudioBridgeChildMain {
         ctx: Context,
         am: AudioManager,
         targetUids: List<Int>,
+        muteRemoteCommVoice: Boolean = false,
     ): PolicyHandle {
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -1003,7 +1007,10 @@ object AudioBridgeChildMain {
         mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(injMixBuilder, routeFlagLoopBack)
         val injectorMix = mixBuilderCls.getMethod("build").invoke(injMixBuilder)!!
 
-        // Mix 2（可选）：白名单目标应用播放音轨回环捕获（LOOP_BACK_AND_RENDER，耳机继续正常听原声，同时供实时翻译字幕使用）
+        // Mix 2（可选）：白名单目标应用播放音轨回环捕获
+        // - 默认 LOOP_BACK_AND_RENDER：耳机照常听原声，同时供实时翻译字幕/播报使用；
+        // - 用户显式开启「屏蔽对方原声（仅听译文）」时：仅拦截 USAGE_VOICE_COMMUNICATION 通话轨并改用纯 ROUTE_FLAG_LOOP_BACK，
+        //   屏蔽对方原声防叠音，同时绝不静音游戏音效与媒体音轨！
         val captureMix = runCatching {
             val capRuleBuilder = ruleBuilderCls.getConstructor().newInstance()
             ruleBuilderCls.getMethod("setTargetMixRole", Int::class.javaPrimitiveType)
@@ -1012,12 +1019,16 @@ object AudioBridgeChildMain {
                 ruleBuilderCls.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType)
                     .invoke(capRuleBuilder, true)
             }
-            val allowedUsages = intArrayOf(
-                AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                AudioAttributes.USAGE_GAME,
-                AudioAttributes.USAGE_MEDIA,
-                AudioAttributes.USAGE_UNKNOWN,
-            )
+            val allowedUsages = if (muteRemoteCommVoice) {
+                intArrayOf(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            } else {
+                intArrayOf(
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                    AudioAttributes.USAGE_GAME,
+                    AudioAttributes.USAGE_MEDIA,
+                    AudioAttributes.USAGE_UNKNOWN,
+                )
+            }
             for (usage in allowedUsages) {
                 val attr = AudioAttributes.Builder().setUsage(usage).build()
                 addRuleMethod.invoke(capRuleBuilder, attr, ruleMatchUsage)
@@ -1033,7 +1044,8 @@ object AudioBridgeChildMain {
                 .build()
             val capMixBuilder = mixBuilderCls.getConstructor(ruleCls).newInstance(capRule)
             mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(capMixBuilder, capFormat)
-            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(capMixBuilder, routeFlagLoopBackAndRender)
+            val capRouteFlags = if (muteRemoteCommVoice) routeFlagLoopBack else routeFlagLoopBackAndRender
+            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(capMixBuilder, capRouteFlags)
             mixBuilderCls.getMethod("build").invoke(capMixBuilder)
         }.getOrNull()
 

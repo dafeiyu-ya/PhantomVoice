@@ -475,6 +475,7 @@ fun PhantomMainScreen(
             onPickRemoteSourceLang = { languagePickerKind = LanguagePickerKind.REMOTE_SOURCE },
             onPickRemoteTargetLang = { languagePickerKind = LanguagePickerKind.REMOTE_TARGET },
             onToggleRemoteSpeak = { showTransientTip(viewModel.toggleRemoteSpeakTranslation()) },
+            onToggleRemoteMuteOriginal = { showTransientTip(viewModel.toggleRemoteMuteOriginalVoice()) },
             onToggleSubtitleLock = { showTransientTip(viewModel.toggleSubtitleTouchLock()) },
             onDismiss = { showRemoteListenSheet = false },
         )
@@ -483,7 +484,7 @@ fun PhantomMainScreen(
         val activeKind = languagePickerKind ?: LanguagePickerKind.MY_SOURCE
         val activeSelectedCode = when (activeKind) {
             LanguagePickerKind.MY_SOURCE -> if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-                TranslationLanguages.resolveConcreteSource(settings.translationSourceLang, settings.translationTargetLang)
+                TranslationLanguages.resolveAst2Source(settings.translationSourceLang, settings.translationTargetLang)
             } else {
                 settings.translationSourceLang
             }

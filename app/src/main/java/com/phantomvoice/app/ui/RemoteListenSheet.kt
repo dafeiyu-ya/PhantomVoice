@@ -66,6 +66,7 @@ internal fun RemoteListenSheetOverlay(
     onPickRemoteSourceLang: () -> Unit,
     onPickRemoteTargetLang: () -> Unit,
     onToggleRemoteSpeak: () -> Unit,
+    onToggleRemoteMuteOriginal: () -> Unit,
     onToggleSubtitleLock: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -73,6 +74,7 @@ internal fun RemoteListenSheetOverlay(
     val remoteOn = settings.remoteListenEnabled
     val canSpeak = HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected)
     val speakOn = settings.remoteSpeakTranslation && canSpeak
+    val muteOriginalOn = speakOn && settings.remoteMuteOriginalVoice
     val unlocked = !settings.subtitleOverlayTouchLocked
 
     val (effRemoteSrc, effRemoteTgt) = remember(
@@ -346,6 +348,48 @@ internal fun RemoteListenSheetOverlay(
                             fontWeight = if (speakOn) FontWeight.SemiBold else FontWeight.Medium,
                         )
                     }
+                }
+
+                HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                // 行 1.5：可选屏蔽对方通话原声（仅听译文，默认关闭，不静音游戏音效）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "屏蔽对方原声（仅听译文）",
+                            color = if (speakOn) InkMain else InkSub,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = when {
+                                !speakOn -> "先佩戴耳机并开启上方「语音播报对方译文」后可用"
+                                muteOriginalOn -> "已拦截通话音轨对方原声（不消游戏音），约 1~2 秒后仅听译文"
+                                else -> "仅拦截通话音轨防叠音（不消游戏音效），关闭或切场景自动恢复"
+                            },
+                            color = InkFaint,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                    }
+                    Switch(
+                        checked = muteOriginalOn,
+                        enabled = speakOn,
+                        onCheckedChange = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleRemoteMuteOriginal()
+                        },
+                        colors = warmSwitchColors(),
+                    )
                 }
 
                 HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)

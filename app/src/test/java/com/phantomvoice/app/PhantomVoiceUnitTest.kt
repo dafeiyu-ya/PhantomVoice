@@ -1,5 +1,6 @@
 package com.phantomvoice.app
 
+import android.media.AudioDeviceInfo
 import com.phantomvoice.app.bridge.AudioBridgeProtocol
 import com.phantomvoice.app.bridge.PcmMath
 import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
@@ -20,6 +21,7 @@ import com.phantomvoice.app.doubao.DoubaoApiException
 import com.phantomvoice.app.doubao.DoubaoAsrCodec
 import com.phantomvoice.app.doubao.DoubaoHttp
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
+import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
 import com.phantomvoice.app.doubao.IncrementalClauseEmitter
 import com.phantomvoice.app.engine.AdaptiveStreamPrebuffer
 import com.phantomvoice.app.engine.ByteBoundedAudioQueue
@@ -95,6 +97,82 @@ class PhantomVoiceUnitTest {
         assertEquals("wss://voice.cn-beijing.volces.com", DoubaoHttp.normalizeTts3WsBaseUrl(""))
         assertEquals("wss://voice.cn-beijing.volces.com", DoubaoHttp.normalizeTts3WsBaseUrl("https://openspeech.bytedance.com"))
         assertEquals("wss://proxy.example.com", DoubaoHttp.normalizeTts3WsBaseUrl("https://proxy.example.com/"))
+    }
+
+    @Test
+    fun doubaoTts3FinalEventDispositionDistinguishesFlushedClosedAndEmpty() {
+        assertTrue(DoubaoTtsConnectionPool.isFinalEventReusable(JSONObject("""{"event":"final","reason":"FLUSHED"}"""), receivedAudio = true))
+        assertTrue(DoubaoTtsConnectionPool.isFinalEventReusable(JSONObject("""{"event":"final"}"""), receivedAudio = true))
+        assertFalse(DoubaoTtsConnectionPool.isFinalEventReusable(JSONObject("""{"event":"final","reason":"CLOSED"}"""), receivedAudio = true))
+        assertFalse(DoubaoTtsConnectionPool.isFinalEventReusable(JSONObject("""{"event":"final","reason":"IDLE_TIMEOUT"}"""), receivedAudio = true))
+        assertFalse(DoubaoTtsConnectionPool.isFinalEventReusable(JSONObject("""{"event":"final","reason":"FLUSHED"}"""), receivedAudio = false))
+    }
+
+    @Test
+    fun doubaoAsrEndpointRoutesMultilingualToNostreamAndZhEnToAsync() {
+        assertEquals("/api/v3/sauc/bigmodel_async" to false, DoubaoStreamingClients.resolveAsrEndpoint("zh"))
+        assertEquals("/api/v3/sauc/bigmodel_async" to false, DoubaoStreamingClients.resolveAsrEndpoint("en"))
+        assertEquals("/api/v3/sauc/bigmodel_async" to false, DoubaoStreamingClients.resolveAsrEndpoint("auto"))
+        assertEquals("/api/v3/sauc/bigmodel_nostream" to true, DoubaoStreamingClients.resolveAsrEndpoint("ja"))
+        assertEquals("/api/v3/sauc/bigmodel_nostream" to true, DoubaoStreamingClients.resolveAsrEndpoint("ko"))
+        assertEquals("/api/v3/sauc/bigmodel_nostream" to true, DoubaoStreamingClients.resolveAsrEndpoint("ru"))
+    }
+
+    @Test
+    fun headsetAudioGuardDistinguishesActualHeadsetAndSpeakerRouteTypes() {
+        assertTrue(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
+        assertTrue(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_WIRED_HEADSET))
+        assertTrue(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_USB_HEADSET))
+        assertFalse(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER))
+        assertFalse(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE))
+        assertFalse(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_REMOTE_SUBMIX))
+        assertTrue(HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(null))
+
+        val base = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteSpeakTranslation = true,
+            remoteMuteOriginalVoice = true,
+        )
+        assertTrue(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base, headsetConnected = true))
+        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base, headsetConnected = false))
+        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(sceneMode = SceneMode.REALTIME_CHAT), headsetConnected = true))
+        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(remoteSpeakTranslation = false), headsetConnected = true))
+        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(remoteListenEnabled = false), headsetConnected = true))
+        val sanitized = HeadsetAudioGuard.sanitizeSettings(base, headsetConnected = false)
+        assertFalse(sanitized.remoteSpeakTranslation)
+        assertFalse(sanitized.remoteMuteOriginalVoice)
+    }
+
+    @Test
+    fun mcpRouterRejectsNonLoopbackOriginWith403AndAllowsLoopback() = runBlocking {
+        assertTrue(McpProtocolRouter.isAllowedOrigin(null))
+        assertTrue(McpProtocolRouter.isAllowedOrigin("http://127.0.0.1:18765"))
+        assertTrue(McpProtocolRouter.isAllowedOrigin("http://localhost:3000"))
+        assertTrue(McpProtocolRouter.isAllowedOrigin("http://[::1]:8080"))
+        assertFalse(McpProtocolRouter.isAllowedOrigin("https://evil.example.com"))
+        assertFalse(McpProtocolRouter.isAllowedOrigin("http://127.0.0.1.evil.com"))
+
+        val router = McpProtocolRouter(
+            serverVersion = "2.2.4",
+            bearerTokenProvider = { "tok" },
+            executor = object : McpToolExecutor {
+                override suspend fun execute(name: String, arguments: JSONObject) = McpToolCallResult(text = "ok")
+            },
+        )
+        val blocked = router.handle(
+            McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = mapOf(
+                    "Authorization" to "Bearer tok",
+                    "Origin" to "https://evil.example.com",
+                ),
+                body = """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}""",
+            ),
+        )
+        assertEquals(403, blocked.statusCode)
     }
 
     @Test(expected = DoubaoApiException::class)
@@ -265,6 +343,32 @@ class PhantomVoiceUnitTest {
         assertEquals("一二三四五六七八九十甲乙", emitter.onPreview(longText + "子"))
         // 句末冲刷剩余尾部
         assertEquals("丙丁戊己庚辛壬癸子", emitter.flushTail(longText + "子"))
+    }
+
+    @Test
+    fun incrementalClauseEmitterProtectsNumbersEnglishWordsAndAsrRevisions() {
+        // 1. 千分位逗号（1,000）与小数点（3.5）绝不被误判为断句标点
+        val numEmitter = IncrementalClauseEmitter()
+        assertEquals(null, numEmitter.onPreview("一共是1,000块钱"))
+        assertEquals(null, numEmitter.onPreview("一共是1,000块钱还有3.5元"))
+        assertEquals("一共是1,000块钱还有3.5元", numEmitter.flushTail("一共是1,000块钱还有3.5元"))
+
+        // 2. 英文长句无标点切分必须在词边界截断，绝不把单词 "the" 拦腰切成 "th" + "e"
+        val enEmitter = IncrementalClauseEmitter()
+        val en1 = "Please tell the team about this update"
+        assertEquals(null, enEmitter.onPreview(en1))
+        val firstChunk = enEmitter.onPreview("$en1 right now")
+        assertTrue("英文稳定前缀应在词边界切出有效片段: $firstChunk", firstChunk != null && firstChunk.isNotEmpty())
+        val tail = enEmitter.flushTail("$en1 right now")
+        assertTrue("切分片段与尾部绝不能把 the 拦腰斩断: first=$firstChunk tail=$tail", !firstChunk!!.endsWith("th"))
+        assertEquals("Please tell the team about this update right now", "$firstChunk $tail".replace(Regex("\\s+"), " ").trim())
+
+        // 3. ASR 预览回改已发出前缀（插入否定词「不」）：预览期暂停激进切分，收尾按最长公共前缀保留「不」
+        val revEmitter = IncrementalClauseEmitter()
+        assertEquals("我今天订票，", revEmitter.onPreview("我今天订票，明天"))
+        assertEquals(null, revEmitter.onPreview("我今天不订票，明天再说"))
+        val revisedTail = revEmitter.flushTail("我今天不订票，明天再说")
+        assertTrue("前缀回改后必须保留修正后的否定词「不」: $revisedTail", revisedTail != null && revisedTail.contains("不订票"))
     }
 
     @Test
@@ -608,9 +712,10 @@ class PhantomVoiceUnitTest {
 
     @Test
     fun translationLanguagesAndArkPayloadParsersHandleBidirectionalRules() {
-        // 方舟支持多语 auto 自动识别；同传 2.0 必须为具体源语种且至少含中文或英语
+        // 方舟支持多语 auto 自动识别；同传 2.0 有限支持 auto->zh/en 中英混排自动识别，其余目标语自动落回具体源语种且至少含中/英
         assertEquals("auto" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
-        assertEquals("en" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.LIVE_INTERPRET_2))
+        assertEquals("auto" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.LIVE_INTERPRET_2))
+        assertEquals("zh" to "ja", TranslationLanguages.resolveRemotePair("auto", "ja", TranslationEngineType.LIVE_INTERPRET_2))
         assertEquals("zh" to "ja", TranslationLanguages.enforceAst2Pair("ko", "ja", preferKeepSource = false))
         assertEquals("ko" to "zh", TranslationLanguages.enforceAst2Pair("ko", "ja", preferKeepSource = true))
 

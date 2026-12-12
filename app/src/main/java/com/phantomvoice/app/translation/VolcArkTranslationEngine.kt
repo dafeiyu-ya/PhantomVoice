@@ -48,18 +48,19 @@ class VolcArkTranslationEngine(
         val base = cfg.baseUrl.trim().ifEmpty { ArkTranslationConfig.DEFAULT_BASE_URL }.trimEnd('/')
         val cacheKey = "$base|$model"
         val startedAt = System.currentTimeMillis()
-        // 统一优先尝试方舟 /api/v3/responses（同时兼容模型 ID 与 ep-xxx 翻译接入点），
-        // 若接入点仅支持 chat/completions 则自动回退并按模型缓存协议偏好，后续句子 0 额外试错延迟。
-        val preferResponsesApi = responsesSupportCache[cacheKey] ?: true
+        // 统一优先尝试方舟 /api/v3/responses；仅当明确确认接入点不兼容且备用 chat/completions 成功时才短期缓存回退（10min TTL），
+        // 避免误填模型 ID 触发 404 时永久污染后续请求协议缓存。
+        val preferResponsesApi = shouldPreferResponses(cacheKey, startedAt)
 
         val translated = if (preferResponsesApi) {
             try {
                 val out = callResponsesApi(base, apiKey, model, text, src, tgt)
-                responsesSupportCache[cacheKey] = true
+                recordProtocolPreference(cacheKey, preferResponses = true, nowMs = startedAt)
                 out
             } catch (_: FallbackToChatException) {
-                responsesSupportCache[cacheKey] = false
-                callChatCompletionsApi(base, apiKey, model, text, src, tgt)
+                val out = callChatCompletionsApi(base, apiKey, model, text, src, tgt)
+                recordProtocolPreference(cacheKey, preferResponses = false, nowMs = startedAt)
+                out
             }
         } else {
             callChatCompletionsApi(base, apiKey, model, text, src, tgt)
@@ -164,10 +165,40 @@ class VolcArkTranslationEngine(
 
     private class FallbackToChatException : RuntimeException()
 
+    private data class CachedProtocolPreference(
+        val preferResponses: Boolean,
+        val expiresAtMs: Long,
+    )
+
     companion object {
         const val ENGINE_NAME = "豆包翻译大模型（火山方舟）"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val responsesSupportCache = ConcurrentHashMap<String, Boolean>()
+        private const val FALLBACK_CACHE_TTL_MS = 10 * 60 * 1000L
+        private val responsesSupportCache = ConcurrentHashMap<String, CachedProtocolPreference>()
+
+        internal fun shouldPreferResponses(cacheKey: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+            val cached = responsesSupportCache[cacheKey] ?: return true
+            if (nowMs >= cached.expiresAtMs) {
+                responsesSupportCache.remove(cacheKey, cached)
+                return true
+            }
+            return cached.preferResponses
+        }
+
+        internal fun recordProtocolPreference(
+            cacheKey: String,
+            preferResponses: Boolean,
+            nowMs: Long = System.currentTimeMillis(),
+        ) {
+            responsesSupportCache[cacheKey] = CachedProtocolPreference(
+                preferResponses = preferResponses,
+                expiresAtMs = nowMs + FALLBACK_CACHE_TTL_MS,
+            )
+        }
+
+        internal fun clearProtocolCache() {
+            responsesSupportCache.clear()
+        }
 
         private val sharedHttpClient: OkHttpClient by lazy {
             // 与豆包语音共用底层 ConnectionPool / Dispatcher，避免重复维护多套 OkHttp 线程池

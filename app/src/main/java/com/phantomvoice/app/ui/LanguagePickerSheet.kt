@@ -60,8 +60,7 @@ internal fun LanguagePickerSheetOverlay(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val allowAuto = engineType == TranslationEngineType.ARK_SEED_TRANSLATION &&
-        (kind == LanguagePickerKind.MY_SOURCE || kind == LanguagePickerKind.REMOTE_SOURCE)
+    val allowAuto = (kind == LanguagePickerKind.MY_SOURCE || kind == LanguagePickerKind.REMOTE_SOURCE)
     val options: List<TranslationLanguage> = remember(allowAuto) {
         if (allowAuto) TranslationLanguages.sourceOptions else TranslationLanguages.targetOptions
     }
@@ -100,20 +99,20 @@ internal fun LanguagePickerSheetOverlay(
             )
             Text(
                 text = when (kind) {
-                    LanguagePickerKind.MY_SOURCE -> if (allowAuto) {
-                        "支持自动识别或指定语种，游戏报点更精准"
+                    LanguagePickerKind.MY_SOURCE -> if (engineType == TranslationEngineType.LIVE_INTERPRET_2) {
+                        "同传 2.0 仅在目标为中文/英语时支持「自动识别」（中英混排）；其他语种请手动指定"
                     } else {
-                        "同传 2.0 需指定我说的具体源语种（自动识别请用方舟）"
+                        "实时识别以中/英流式最稳，说日/韩/俄等其他语种建议手动指定源语种"
                     }
                     LanguagePickerKind.MY_TARGET -> if (engineType == TranslationEngineType.LIVE_INTERPRET_2) {
-                        "同声传译 2.0 将以原声复刻直接向对方说出该语种"
+                        "同声传译 2.0 将端到端直接向对方说出该语种（至少一侧需含中文或英语）"
                     } else {
                         "将以当前豆包 3.0 AI 声线实时向对方说出该语种"
                     }
-                    LanguagePickerKind.REMOTE_SOURCE -> if (allowAuto) {
-                        "选「自动识别」可通吃英/日/韩/俄等多国队友发言"
+                    LanguagePickerKind.REMOTE_SOURCE -> if (engineType == TranslationEngineType.LIVE_INTERPRET_2) {
+                        "目标译为中文/英语时可选「自动识别」（中英混排）；日/韩/俄队友请手动指定对应语种"
                     } else {
-                        "同传 2.0 需指定对方语种（多国混排自动识别请切换方舟）"
+                        "「自动识别」适合中/英混排发言；若对方主要说日/韩/俄等语种，手动指定可自动切至多语识别接口"
                     }
                     LanguagePickerKind.REMOTE_TARGET ->
                         "对方发言将实时译为该语种显示在悬浮字幕（戴耳机可开播报）"

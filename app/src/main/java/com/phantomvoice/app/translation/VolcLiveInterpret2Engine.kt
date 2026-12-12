@@ -346,8 +346,10 @@ class VolcLiveInterpret2Engine(
         }
 
         val resolvedTarget = TranslationLanguages.normalizeTarget(targetLang)
-        val resolvedSource = TranslationLanguages.resolveConcreteSource(sourceLang, resolvedTarget)
-        if (resolvedSource != "zh" && resolvedSource != "en" && resolvedTarget != "zh" && resolvedTarget != "en") {
+        val resolvedSource = TranslationLanguages.resolveAst2Source(sourceLang, resolvedTarget)
+        val validZhEn = resolvedSource == "zh" || resolvedSource == "en" ||
+            resolvedTarget == "zh" || resolvedTarget == "en"
+        if (!validZhEn) {
             throw IllegalArgumentException("同声传译 2.0 要求源语种或目标语种至少包含中文或英语；其他语种互译请切换「方舟翻译 + 3.0 声线」")
         }
         val sessionId = UUID.randomUUID().toString()

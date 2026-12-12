@@ -42,7 +42,7 @@ enum class ClauseSplitMode {
 internal class IncrementalClauseEmitter(
     private val strongPunctOnly: Boolean = false,
 ) {
-    private var emittedCleanCount = 0
+    private val emittedCleanText = StringBuilder()
     private var lastCandidatePrefix = ""
     private var candidateStableTicks = 0
 
@@ -52,7 +52,15 @@ internal class IncrementalClauseEmitter(
     fun onPreview(fullText: String): String? {
         val full = fullText.trim()
         if (full.isEmpty()) return null
-        val remainder = sliceAfterCleanChars(full, emittedCleanCount)
+        val cleanFull = stripPunc(full)
+        val emitted = emittedCleanText.toString()
+        // 若 ASR 对已发出的前缀发生了回改（如补入否定词“不”），预览阶段暂停激进切分，交由定稿/收尾按最长公共前缀纠偏
+        if (emitted.isNotEmpty() && !cleanFull.startsWith(emitted)) {
+            lastCandidatePrefix = ""
+            candidateStableTicks = 0
+            return null
+        }
+        val remainder = sliceAfterCleanChars(full, emitted.length)
         if (remainder.isEmpty()) return null
 
         val punctSet = if (strongPunctOnly) STRONG_PUNCTUATION else CLAUSE_PUNCTUATION
@@ -61,8 +69,8 @@ internal class IncrementalClauseEmitter(
         for (i in remainder.indices) {
             val ch = remainder[i]
             if (ch in punctSet) {
-                // 避免把小数点或版本号（如 3.5 / 2.0）误判为英语句号
-                if (ch == '.' && i > 0 && i + 1 < remainder.length &&
+                // 避免把小数点/版本号（3.5 / 2.0）或千分位逗号（1,000）误判为断句标点
+                if ((ch == '.' || ch == ',') && i > 0 && i + 1 < remainder.length &&
                     remainder[i - 1].isDigit() && remainder[i + 1].isDigit()
                 ) {
                     continue
@@ -76,9 +84,9 @@ internal class IncrementalClauseEmitter(
         }
         if (splitIdx >= 0) {
             val clause = remainder.substring(0, splitIdx + 1).trim()
-            val cleanLen = countCleanChars(clause)
-            if (cleanLen >= MIN_PUNCT_CLAUSE_CHARS) {
-                emittedCleanCount += cleanLen
+            val cleanClause = stripPunc(clause)
+            if (cleanClause.length >= MIN_PUNCT_CLAUSE_CHARS) {
+                emittedCleanText.append(cleanClause)
                 lastCandidatePrefix = ""
                 candidateStableTicks = 0
                 return clause
@@ -89,12 +97,12 @@ internal class IncrementalClauseEmitter(
             return null
         }
 
-        // 策略 2：无标点长句兜底（仅 FULL_INCREMENTAL 启用，连续快说超过 18 字且前 12 字跨帧稳定，提前切分防止干等）
+        // 策略 2：无标点长句兜底（仅 FULL_INCREMENTAL 启用，连续快说超过 18 字且稳定前缀 >= 12 字，保护英文单词与数字不被拦腰截断）
         val remCleanLen = countCleanChars(remainder)
         if (remCleanLen >= LONG_CLAUSE_TRIGGER_CHARS) {
-            val stableSlice = takeCleanChars(remainder, LONG_CLAUSE_EMIT_CHARS).trim()
+            val stableSlice = takeCleanCharsRespectingWords(remainder, LONG_CLAUSE_EMIT_CHARS).trim()
             val stableClean = stripPunc(stableSlice)
-            if (stableClean.length >= LONG_CLAUSE_EMIT_CHARS) {
+            if (stableClean.length >= MIN_WORD_SAFE_EMIT_CHARS) {
                 if (stableClean == lastCandidatePrefix) {
                     candidateStableTicks++
                 } else {
@@ -102,7 +110,7 @@ internal class IncrementalClauseEmitter(
                     candidateStableTicks = 1
                 }
                 if (candidateStableTicks >= 2) {
-                    emittedCleanCount += stableClean.length
+                    emittedCleanText.append(stableClean)
                     lastCandidatePrefix = ""
                     candidateStableTicks = 0
                     return stableSlice
@@ -112,14 +120,32 @@ internal class IncrementalClauseEmitter(
         return null
     }
 
-    /** ASR 服务端返回 `definite=true` 分句时，按累计已发有效字数去重后输出增量部分。 */
+    /** ASR 服务端返回 `definite=true` 分句时，按稳定前缀精准去重后输出增量部分（前缀被回改时从分歧处保留完整修正）。 */
     fun onDefiniteFullOrUtterance(fullOrAccumulatedText: String): String? {
         val text = fullOrAccumulatedText.trim()
         if (text.isEmpty()) return null
-        val tail = sliceAfterCleanChars(text, emittedCleanCount).trim()
+        val cleanText = stripPunc(text)
+        if (cleanText.isEmpty()) return null
+        val emitted = emittedCleanText.toString()
+        val skipClean = if (emitted.isEmpty()) {
+            0
+        } else if (cleanText.startsWith(emitted)) {
+            emitted.length
+        } else {
+            commonPrefixLength(emitted, cleanText)
+        }
+        if (skipClean >= cleanText.length) {
+            if (cleanText.length > emitted.length) {
+                emittedCleanText.setLength(0)
+                emittedCleanText.append(cleanText)
+            }
+            return null
+        }
+        val tail = sliceAfterCleanChars(text, skipClean).trim()
         val tailClean = countCleanChars(tail)
         if (tailClean == 0) return null
-        emittedCleanCount += tailClean
+        emittedCleanText.setLength(0)
+        emittedCleanText.append(cleanText)
         lastCandidatePrefix = ""
         candidateStableTicks = 0
         return tail
@@ -135,11 +161,22 @@ internal class IncrementalClauseEmitter(
         private const val MIN_CONFIRM_TRAILING_CHARS = 2
         private const val LONG_CLAUSE_TRIGGER_CHARS = 18
         private const val LONG_CLAUSE_EMIT_CHARS = 12
+        private const val MIN_WORD_SAFE_EMIT_CHARS = 6
 
         internal fun stripPunc(s: String): String =
             s.replace(Regex("[\\s，。！？、；：,.!?;:\"'“”‘’（）()]+"), "")
 
         internal fun countCleanChars(s: String): Int = stripPunc(s).length
+
+        private fun commonPrefixLength(a: String, b: String): Int {
+            val limit = minOf(a.length, b.length)
+            var i = 0
+            while (i < limit && a[i] == b[i]) i++
+            return i
+        }
+
+        private fun isAsciiWordChar(ch: Char): Boolean =
+            (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '\'' || ch == '_'
 
         internal fun sliceAfterCleanChars(full: String, skipClean: Int): String {
             if (skipClean <= 0) return full
@@ -161,17 +198,34 @@ internal class IncrementalClauseEmitter(
             return ""
         }
 
-        private fun takeCleanChars(text: String, targetClean: Int): String {
+        private fun takeCleanCharsRespectingWords(text: String, targetClean: Int): String {
             var seen = 0
+            var cutIdx = text.length - 1
             for (i in text.indices) {
                 if (!isIgnorablePuncOrSpace(text[i])) {
                     seen++
                     if (seen >= targetClean) {
-                        return text.substring(0, i + 1)
+                        cutIdx = i
+                        break
                     }
                 }
             }
-            return text
+            // 若切分点恰好落在英文单词或数字串中间，优先回退到该词之前；若整段前缀本身是长词则向后延至词尾
+            if (cutIdx + 1 < text.length && isAsciiWordChar(text[cutIdx]) && isAsciiWordChar(text[cutIdx + 1])) {
+                var back = cutIdx
+                while (back >= 0 && isAsciiWordChar(text[back])) {
+                    back--
+                }
+                if (back >= 0 && countCleanChars(text.substring(0, back + 1)) >= MIN_WORD_SAFE_EMIT_CHARS) {
+                    return text.substring(0, back + 1)
+                }
+                var forward = cutIdx + 1
+                while (forward < text.length && isAsciiWordChar(text[forward])) {
+                    forward++
+                }
+                return text.substring(0, forward)
+            }
+            return text.substring(0, cutIdx + 1)
         }
 
         private fun isIgnorablePuncOrSpace(ch: Char): Boolean =
@@ -219,7 +273,7 @@ class DoubaoTtsConnectionPool : Closeable {
                 attempt++
                 val socket = ensureConnectedLocked(config, voice)
                 try {
-                    runSessionOnSocket(
+                    val reusable = runSessionOnSocket(
                         socket = socket,
                         text = cleaned,
                         onAudio24k = { chunk ->
@@ -227,7 +281,12 @@ class DoubaoTtsConnectionPool : Closeable {
                             onAudio24k(chunk)
                         },
                     )
-                    lastActiveAtMs = System.currentTimeMillis()
+                    if (reusable) {
+                        lastActiveAtMs = System.currentTimeMillis()
+                    } else {
+                        Log.i(TAG, "TTS 3.0 socket ended non-reusable (closed/empty), dropping from pool")
+                        dropLocked()
+                    }
                     return
                 } catch (ce: CancellationException) {
                     dropLocked()
@@ -318,7 +377,7 @@ class DoubaoTtsConnectionPool : Closeable {
         socket: DoubaoWebSocket,
         text: String,
         onAudio24k: suspend (ByteArray) -> Unit,
-    ) = withTimeout(SESSION_TIMEOUT_MS) {
+    ): Boolean = withTimeout(SESSION_TIMEOUT_MS) {
         socket.sendText(
             JSONObject()
                 .put("event", "text")
@@ -327,6 +386,7 @@ class DoubaoTtsConnectionPool : Closeable {
         )
         socket.sendText("""{"event":"flush"}""")
 
+        var receivedAudio = false
         for (bytes in socket.messages) {
             val obj = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: continue
             when (obj.optString("event", "")) {
@@ -335,11 +395,12 @@ class DoubaoTtsConnectionPool : Closeable {
                     if (b64.isNotEmpty()) {
                         val pcm = runCatching { Base64.getDecoder().decode(b64) }.getOrNull()
                         if (pcm != null && pcm.isNotEmpty()) {
+                            receivedAudio = true
                             onAudio24k(pcm)
                         }
                     }
                 }
-                "final" -> return@withTimeout
+                "final" -> return@withTimeout isFinalEventReusable(obj, receivedAudio)
                 "error" -> {
                     val errObj = obj.optJSONObject("error")
                     val code = errObj?.optString("code", "ERR").orEmpty()
@@ -377,9 +438,35 @@ class DoubaoTtsConnectionPool : Closeable {
 
     companion object {
         private const val TAG = "PhantomVoice.TtsPool"
-        private const val IDLE_TTL_MS = 42_000L
+        // 放宽至 90s（配合 OkHttp 20s WebSocket Ping 保活，大幅降低短停顿后撞上 3s 冷建连的概率；若服务端提前关闭会自动透明重连一次）
+        private const val IDLE_TTL_MS = 90_000L
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val SESSION_TIMEOUT_MS = 20_000L
+
+        /**
+         * 判断豆包 TTS 3.0 `final` 事件结束后底层 WebSocket 是否仍可安全复用：
+         * - 仅健康 `FLUSHED`（或未标明异常结束原因）且收到有效音频时允许复用；
+         * - `CLOSED`、异常结束原因或无音频返回时必须丢弃重建，避免下一句撞上半关闭连接。
+         */
+        internal fun isFinalEventReusable(finalObj: JSONObject, receivedAudio: Boolean): Boolean {
+            if (!receivedAudio) return false
+            val reason = (
+                finalObj.optString("reason", "").ifBlank {
+                    finalObj.optString("finish_reason", "").ifBlank {
+                        finalObj.optString("status", "")
+                    }
+                }
+                ).trim().uppercase()
+            if (reason.isEmpty() || reason == "FLUSHED" || reason == "OK" || reason == "COMPLETED") {
+                return true
+            }
+            if (reason.contains("CLOSE") || reason.contains("ERROR") || reason.contains("FAIL") ||
+                reason.contains("TIMEOUT") || reason.contains("ABORT")
+            ) {
+                return false
+            }
+            return true
+        }
     }
 }
 
@@ -392,6 +479,20 @@ object DoubaoStreamingClients {
     private const val TTS_SINGLE_TURN_TIMEOUT_MS = 20_000L
 
     /**
+     * 按官方豆包 ASR 能力路由端点：
+     * - 中文/英语/auto 走高速流式 `/api/v3/sauc/bigmodel_async`；
+     * - 明确指定日/韩/俄/欧/东南亚等非中英语种时，切换官方多语种句级端点 `/api/v3/sauc/bigmodel_nostream` 并启用二遍增强。
+     */
+    internal fun resolveAsrEndpoint(sourceLang: String): Pair<String, Boolean> {
+        val norm = sourceLang.trim().lowercase()
+        return if (norm.isEmpty() || norm == "zh" || norm == "en" || norm == "auto") {
+            "/api/v3/sauc/bigmodel_async" to false
+        } else {
+            "/api/v3/sauc/bigmodel_nostream" to true
+        }
+    }
+
+    /**
      * 豆包大模型流式 ASR（带 3.5s 收尾看门狗 + 分级增量提前分句）：
      * - [ClauseSplitMode.FULL_INCREMENTAL]（实时对话）：标点与稳定长短语即刻推送，边说边变；
      * - [ClauseSplitMode.STRONG_PUNCT_ONLY]（实时翻译）：仅在句末强标点安全切分，兼顾连说低延迟与外语语序完整；
@@ -402,11 +503,13 @@ object DoubaoStreamingClients {
         audioFrames: ReceiveChannel<ByteArray>,
         endpointSilenceMs: Int,
         splitMode: ClauseSplitMode = ClauseSplitMode.NONE,
+        sourceLang: String = "zh",
         onPreview: (String) -> Unit,
         onDefiniteClause: suspend (String) -> Unit,
     ): String = withTimeout(ASR_MAX_SESSION_MS) {
         coroutineScope {
-            val url = DoubaoHttp.normalizeWsBaseUrl(config.baseUrl) + "/api/v3/sauc/bigmodel_async"
+            val (asrPath, enableNonstream) = resolveAsrEndpoint(sourceLang)
+            val url = DoubaoHttp.normalizeWsBaseUrl(config.baseUrl) + asrPath
             val request = Request.Builder()
                 .url(url)
                 .applyDoubaoHeaders(config, DoubaoEndpointConfig.DEFAULT_ASR_RESOURCE_ID)
@@ -430,9 +533,9 @@ object DoubaoStreamingClients {
                         JSONObject()
                             .put("model_name", "bigmodel")
                             .put("result_type", "full")
-                            .put("enable_nonstream", false)
+                            .put("enable_nonstream", enableNonstream)
                             .put("show_utterances", true)
-                            .put("end_window_size", endpointSilenceMs.coerceIn(250, 1500))
+                            .put("end_window_size", endpointSilenceMs.coerceIn(250, 2000))
                             .put("enable_itn", true)
                             .put("enable_punc", true),
                     )

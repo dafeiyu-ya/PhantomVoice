@@ -53,7 +53,7 @@ class AudioBridgeHost private constructor(
     val telemetry: StateFlow<BridgeTelemetry> get() = _telemetry.asStateFlow()
     val micFrames: ReceiveChannel<ByteArray> get() = _micFrames
     val remotePlaybackFrames: ReceiveChannel<ByteArray> get() = _remotePlaybackFrames
-    val isAlive: Boolean get() = !closed.get() && process.isAlive
+    val isAlive: Boolean get() = !closed.get() && isProcessAliveSafe(process)
 
     fun sendInjectPcm24k(pcm24kMonoLe: ByteArray) {
         if (closed.get() || pcm24kMonoLe.isEmpty()) return
@@ -82,11 +82,13 @@ class AudioBridgeHost private constructor(
         }
     }
 
-    /** 按需开关白名单目标应用播放音轨回环内录（内部状态去重，仅状态变化时发送控制帧）。 */
-    fun setRemoteCaptureEnabled(enabled: Boolean) {
-        if (closed.get() || lastRemoteCaptureSent == enabled) return
+    /** 按需开关白名单目标应用播放音轨回环内录（内部状态去重，返回写入是否成功）。 */
+    fun setRemoteCaptureEnabled(enabled: Boolean): Boolean {
+        if (closed.get()) return false
+        if (lastRemoteCaptureSent == enabled) return true
         synchronized(writeLock) {
-            if (closed.get() || lastRemoteCaptureSent == enabled) return
+            if (closed.get()) return false
+            if (lastRemoteCaptureSent == enabled) return true
             val ok = runCatching {
                 AudioBridgeProtocol.writeFrame(
                     output,
@@ -97,6 +99,7 @@ class AudioBridgeHost private constructor(
             if (ok) {
                 lastRemoteCaptureSent = enabled
             }
+            return ok
         }
     }
 
@@ -114,7 +117,12 @@ class AudioBridgeHost private constructor(
         _micFrames.close()
         _remotePlaybackFrames.close()
         runCatching {
-            if (!process.waitFor(2000, TimeUnit.MILLISECONDS)) {
+            val exited = try {
+                process.waitFor(2000, TimeUnit.MILLISECONDS)
+            } catch (_: IllegalArgumentException) {
+                false
+            }
+            if (!exited) {
                 process.destroyForcibly()
             }
         }
@@ -127,6 +135,23 @@ class AudioBridgeHost private constructor(
     companion object {
         private const val CHILD_CLASS = "com.phantomvoice.app.bridge.AudioBridgeChildMain"
         private const val HANDSHAKE_TIMEOUT_MS = 8_000
+
+        /**
+         * 跨进程安全存活判定：
+         * - 标准本地 Process 运行中调用 exitValue() 抛出 IllegalThreadStateException；
+         * - ShizukuRemoteProcess 跨 Binder IPC 时 Android Parcel 会把 IllegalThreadStateException
+         *   降级反序列化为 IllegalArgumentException("process hasn't exited")，导致 JDK 默认 Process.isAlive() 直接崩溃！
+         */
+        internal fun isProcessAliveSafe(proc: java.lang.Process): Boolean = try {
+            proc.exitValue()
+            false
+        } catch (_: IllegalThreadStateException) {
+            true
+        } catch (iae: IllegalArgumentException) {
+            iae.message?.contains("exit", ignoreCase = true) == true
+        } catch (_: Throwable) {
+            false
+        }
 
         /**
          * 启动前轻量 Root 可用性探测（零副作用、最长耗时 1.5s），用于在未授予 Root 时提前友好拦截。
@@ -155,6 +180,7 @@ class AudioBridgeHost private constructor(
             context: Context,
             targetUids: List<Int>,
             backendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
+            muteRemoteCommVoice: Boolean = false,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -162,12 +188,14 @@ class AudioBridgeHost private constructor(
                 BridgeBackendMode.ROOT_KSU -> startRootBridge(
                     context = context,
                     targetUids = targetUids,
+                    muteRemoteCommVoice = muteRemoteCommVoice,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
                 BridgeBackendMode.SHIZUKU -> startShizukuBridge(
                     context = context,
                     targetUids = targetUids,
+                    muteRemoteCommVoice = muteRemoteCommVoice,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
@@ -177,6 +205,7 @@ class AudioBridgeHost private constructor(
         private fun startShizukuBridge(
             context: Context,
             targetUids: List<Int>,
+            muteRemoteCommVoice: Boolean,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -202,6 +231,7 @@ class AudioBridgeHost private constructor(
                 val bootstrap = JSONObject()
                     .put("transport", "stdio")
                     .put("captureMicInChild", true)
+                    .put("muteRemoteCommVoice", muteRemoteCommVoice)
                     .put("authToken", authToken)
                     .put("expectedHostUid", Process.myUid())
                     .put("targetUids", JSONArray(safeTargets))
@@ -274,6 +304,7 @@ class AudioBridgeHost private constructor(
         private fun startRootBridge(
             context: Context,
             targetUids: List<Int>,
+            muteRemoteCommVoice: Boolean,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -315,6 +346,7 @@ class AudioBridgeHost private constructor(
                 val bootstrap = JSONObject()
                     .put("transport", "socket")
                     .put("captureMicInChild", false)
+                    .put("muteRemoteCommVoice", muteRemoteCommVoice)
                     .put("socketName", socketName)
                     .put("authToken", authToken)
                     .put("expectedHostUid", Process.myUid())

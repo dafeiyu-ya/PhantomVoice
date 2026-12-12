@@ -10,6 +10,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,6 +32,7 @@ class LocalMcpHttpServer(
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectionLimiter = Semaphore(permits = MAX_CONCURRENT_CONNECTIONS)
+    private val queuedConnections = AtomicInteger(0)
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
@@ -57,9 +59,31 @@ class LocalMcpHttpServer(
                     }
                     break
                 }
+                if (queuedConnections.incrementAndGet() > MAX_QUEUED_CONNECTIONS) {
+                    queuedConnections.decrementAndGet()
+                    runCatching {
+                        client.use { s ->
+                            s.soTimeout = 1000
+                            writeHttpResponse(
+                                s.getOutputStream(),
+                                McpHttpResponse(
+                                    statusCode = 503,
+                                    statusText = "Service Unavailable",
+                                    headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                                    body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"Server busy: too many queued connections"}}""",
+                                ),
+                            )
+                        }
+                    }
+                    continue
+                }
                 launch {
-                    connectionLimiter.withPermit {
-                        handleConnection(client)
+                    try {
+                        connectionLimiter.withPermit {
+                            handleConnection(client)
+                        }
+                    } finally {
+                        queuedConnections.decrementAndGet()
                     }
                 }
             }
@@ -241,6 +265,7 @@ class LocalMcpHttpServer(
         private const val TAG = "PhantomVoice.McpHttp"
         private const val SOCKET_READ_TIMEOUT_MS = 15_000
         private const val MAX_CONCURRENT_CONNECTIONS = 16
+        private const val MAX_QUEUED_CONNECTIONS = 32
         private const val MAX_BODY_BYTES = 512 * 1024
         private const val MAX_LINE_BYTES = 8 * 1024
         private const val MAX_HEADERS = 64

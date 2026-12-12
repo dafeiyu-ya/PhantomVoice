@@ -35,7 +35,7 @@ data class McpHttpResponse(
  * 幻声AI 本地 MCP 协议路由器（纯 JSON-RPC 2.0 + Streamable HTTP，无外部框架依赖）：
  * - 完整支持标准 MCP 2024-11-05 / 2025-03-26 / 2025-06-18 / 2025-11-25 握手与会话；
  * - 同时原生支持大肥鱼直连无状态发现（tools/list 附带 `resultType: "complete"`），一次请求即完成发现；
- * - 所有请求强校验 Bearer Token（常量时间比对），绝不暴露任何火山引擎密钥。
+ * - 遵循 MCP 2025-11-25 安全规范：校验非本机 `Origin`（非法 403 拒绝防 DNS 重绑定），所有 `/mcp` 业务请求强校验 Bearer Token（`OPTIONS` 与 `/health` 为无敏感信息轻量探活）。
  */
 class McpProtocolRouter(
     private val serverVersion: String,
@@ -47,6 +47,16 @@ class McpProtocolRouter(
 
     suspend fun handle(request: McpHttpRequest): McpHttpResponse {
         val cleanPath = request.path.substringBefore('?').trimEnd('/').ifEmpty { "/" }
+
+        // MCP 2025-11-25 Streamable HTTP 合规校验：存在 Origin 头时仅放行本机回环源，防跨站 DNS 重绑定攻击
+        val origin = headerValue(request.headers, "Origin")
+        if (!isAllowedOrigin(origin)) {
+            return jsonResponse(
+                403,
+                "Forbidden",
+                jsonRpcError(null, -32003, "Forbidden: invalid Origin header").toString(),
+            )
+        }
 
         if (request.method.equals("OPTIONS", ignoreCase = true)) {
             return McpHttpResponse(
@@ -299,14 +309,29 @@ class McpProtocolRouter(
             "2025-11-25",
         )
 
+        /** 校验 MCP Streamable HTTP 的 Origin 头：未携带、`null` 或本机回环地址允许，其他跨站源一律 403 拒绝。 */
+        fun isAllowedOrigin(origin: String?): Boolean {
+            val raw = origin?.trim() ?: return true
+            if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return true
+            val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val host = uri.host?.lowercase() ?: return false
+            return host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
+        }
+
         fun buildToolCatalog(): JSONArray = JSONArray().apply {
             // 1. get_status
             put(
                 toolDef(
                     name = "get_status",
                     title = "查询幻声状态",
-                    description = "查询幻声AI 变声引擎当前运行状态、场景模式（实时对话/实时翻译/录音发送）、变声模式、当前音色、翻译语种对、耳返开关、耳机连接状态、白名单目标应用与预录语音条状态。",
-                    properties = JSONObject(),
+                    description = "查询幻声AI 变声引擎当前运行状态、场景模式（实时对话/实时翻译/录音发送）、变声模式、当前音色、翻译语种对、耳返开关、耳机连接状态、白名单目标应用与预录语音条状态。默认不返回敏感对话正文，如需读取字幕或待发文字请显式传 include_transcript=true。",
+                    properties = JSONObject()
+                        .put(
+                            "include_transcript",
+                            prop("boolean", "是否附带当前字幕与待发语音条正文，默认 false 保护隐私"),
+                        ),
                     readOnly = true,
                     idempotent = true,
                 ),

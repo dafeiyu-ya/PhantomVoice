@@ -519,8 +519,32 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         if (wantOn && !HeadsetAudioGuard.canEnableRemoteSpeak(hasHeadset)) {
             return HeadsetAudioGuard.TIP_REMOTE_SPEAK_NEEDS_HEADSET
         }
-        updateSettings { it.copy(remoteSpeakTranslation = wantOn) }
+        updateSettings {
+            it.copy(
+                remoteSpeakTranslation = wantOn,
+                remoteMuteOriginalVoice = if (!wantOn) false else it.remoteMuteOriginalVoice,
+            )
+        }
         return null
+    }
+
+    /** 切换「屏蔽对方原声（仅听译文）」：仅在连耳机且开启对方语音播报时允许开启。 */
+    fun toggleRemoteMuteOriginalVoice(): String? {
+        val cur = settings.value
+        val wantOn = !cur.remoteMuteOriginalVoice
+        val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
+        _headsetConnected.value = hasHeadset
+        PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+        if (wantOn) {
+            if (!HeadsetAudioGuard.canEnableRemoteSpeak(hasHeadset)) {
+                return HeadsetAudioGuard.TIP_REMOTE_SPEAK_NEEDS_HEADSET
+            }
+            if (!cur.remoteSpeakTranslation) {
+                return "请先开启「语音播报对方译文」后再屏蔽对方原声"
+            }
+        }
+        updateSettings { it.copy(remoteMuteOriginalVoice = wantOn) }
+        return if (wantOn) "已开启屏蔽对方通话原声（仅耳机听译文）" else "已恢复正常听对方原声"
     }
 
     /** 切换悬浮字幕拖动解锁（仅引擎运行且听对方开启时允许解锁拖动，防止待命态“解锁空气”）。 */

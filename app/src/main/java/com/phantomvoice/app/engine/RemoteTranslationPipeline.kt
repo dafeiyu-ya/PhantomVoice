@@ -15,19 +15,29 @@ import com.phantomvoice.app.translation.TranslationRequest
 import com.phantomvoice.app.translation.VolcArkTranslationEngine
 import com.phantomvoice.app.translation.VolcLiveInterpret2Engine
 import java.util.ArrayDeque
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+
+private data class QueuedRemoteSpeak(
+    val text: String,
+    val epoch: Long,
+)
 
 data class RemoteTranslationMetrics(
     val listeningActive: Boolean = false,
@@ -61,14 +71,19 @@ class RemoteTranslationPipeline(
         leadSilenceMs = 80,
         prebufferMs = 40,
         prebufferMaxWaitMs = 60L,
-        idlePauseTimeoutMs = 650L,
+        idlePauseTimeoutMs = 850L,
         isCommunicationMode = isCommunicationMode,
+        requireHeadsetRoute = { true },
     )
     private var mainJob: Job? = null
     private var speakWorkerJob: Job? = null
-    private var activeTurnJob: Job? = null
+    @Volatile
+    private var activeSpeakTurnJob: Job? = null
+    private val activeTurnJobs = Collections.synchronizedSet(HashSet<Job>())
+    private val activeListeningCount = AtomicInteger(0)
+    private val configEpoch = AtomicLong(0L)
     private var activeTurnCh: Channel<ByteArray>? = null
-    private var speakQueue: Channel<String>? = null
+    private var speakQueue: Channel<QueuedRemoteSpeak>? = null
     @Volatile
     private var lastRemoteSpeechAtMs: Long = 0L
 
@@ -80,11 +95,12 @@ class RemoteTranslationPipeline(
 
     fun start(remoteFrames: ReceiveChannel<ByteArray>) {
         stop()
-        val sq = Channel<String>(capacity = 8)
+        val sq = Channel<QueuedRemoteSpeak>(capacity = 8)
         speakQueue = sq
 
         speakWorkerJob = scope.launch(Dispatchers.IO) {
-            for (text in sq) {
+            for (item in sq) {
+                if (item.epoch != configEpoch.get()) continue
                 val cfg = settingsFlow.value
                 if (cfg.sceneMode != SceneMode.TRANSLATE ||
                     !cfg.remoteListenEnabled ||
@@ -95,54 +111,66 @@ class RemoteTranslationPipeline(
                 }
                 val ttsConfig = cfg.effectiveTtsConfig()
                 if (!ttsConfig.isConfigured()) continue
-                var streamedBytes = 0
-                val prebuffer = AdaptiveStreamPrebuffer(
-                    targetBytes = REMOTE_STREAM_PREBUFFER_BYTES,
-                    maxTotalBytes = MAX_REMOTE_SPEAK_BYTES,
-                    onEmit = { pcm ->
+                // 下行方舟 + TTS 3.0 整句收齐再直接送入硬件播报队列：彻底避免云端弱网块间抖动造成句中卡顿
+                val sentenceBuf = java.io.ByteArrayOutputStream(64 * 1024)
+                // 单句异常隔离在协程边界内：绝不因单句超时/网络报错终止常驻 speakWorkerJob
+                val turnJob = scope.launch(Dispatchers.IO) {
+                    try {
+                        ttsPool.synthesizeStream(
+                            config = ttsConfig,
+                            speakerId = cfg.speakerId,
+                            text = item.text,
+                            onAudio24k = { chunk ->
+                                val live = settingsFlow.value
+                                if (item.epoch == configEpoch.get() &&
+                                    chunk.isNotEmpty() &&
+                                    live.sceneMode == SceneMode.TRANSLATE &&
+                                    live.remoteListenEnabled &&
+                                    live.remoteSpeakTranslation &&
+                                    headsetConnectedFlow.value
+                                ) {
+                                    val remain = (MAX_REMOTE_SPEAK_BYTES - sentenceBuf.size()).coerceAtLeast(0)
+                                    if (remain > 0) {
+                                        val len = minOf(chunk.size, remain)
+                                        sentenceBuf.write(chunk, 0, len)
+                                    }
+                                }
+                            },
+                        )
                         val live = settingsFlow.value
-                        if (pcm.isNotEmpty() &&
+                        if (item.epoch == configEpoch.get() &&
                             live.sceneMode == SceneMode.TRANSLATE &&
                             live.remoteListenEnabled &&
                             live.remoteSpeakTranslation &&
                             headsetConnectedFlow.value
                         ) {
-                            streamedBytes += pcm.size
-                            remoteVoicePlayer.write24kMono(pcm)
-                        }
-                    },
-                )
-                try {
-                    // 流式起播 + 400ms 防抖水位：攒够 400ms 即刻直推本地耳机，后续分片 0 等待续播，
-                    // 搭配 650ms 空闲收尾阈值与预热 ttsPool 长连接，兼顾极速首字与蓝牙 SCO 不断音。
-                    ttsPool.synthesizeStream(
-                        config = ttsConfig,
-                        speakerId = cfg.speakerId,
-                        text = text,
-                        onAudio24k = { chunk ->
-                            val live = settingsFlow.value
-                            if (live.sceneMode == SceneMode.TRANSLATE &&
-                                live.remoteListenEnabled &&
-                                live.remoteSpeakTranslation &&
-                                headsetConnectedFlow.value
-                            ) {
-                                prebuffer.push(chunk)
+                            val fullPcm = sentenceBuf.toByteArray()
+                            if (fullPcm.isNotEmpty()) {
+                                remoteVoicePlayer.write24kMono(fullPcm)
+                                Log.i(TAG, "REMOTE_SPEAK_FULL_EMIT bytes=${fullPcm.size} chars=${item.text.length}")
                             }
-                        },
-                    )
-                    prebuffer.finish()
-                    if (streamedBytes > 0) {
-                        Log.i(TAG, "REMOTE_SPEAK_STREAM_DONE bytes=$streamedBytes chars=${text.length}")
+                        }
+                    } catch (te: TimeoutCancellationException) {
+                        if (item.epoch == configEpoch.get()) {
+                            Log.w(TAG, "REMOTE_TTS_TIMEOUT: ${te.message}")
+                            _metrics.update { it.copy(lastError = "对方译文播报超时，请稍后重试") }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        if (item.epoch == configEpoch.get()) {
+                            Log.w(TAG, "REMOTE_TTS_ERR: ${t.message}")
+                            _metrics.update {
+                                it.copy(lastError = "对方译文播报失败：${t.message ?: "合成异常"}")
+                            }
+                        }
                     }
-                } catch (ce: CancellationException) {
-                    prebuffer.reset()
-                    throw ce
-                } catch (t: Throwable) {
-                    prebuffer.reset()
-                    Log.w(TAG, "REMOTE_TTS_ERR: ${t.message}")
-                    _metrics.value = _metrics.value.copy(
-                        lastError = "对方译文播报失败：${t.message ?: "合成异常"}",
-                    )
+                }
+                activeSpeakTurnJob = turnJob
+                try {
+                    turnJob.join()
+                } finally {
+                    if (activeSpeakTurnJob === turnJob) activeSpeakTurnJob = null
                 }
             }
         }
@@ -194,18 +222,32 @@ class RemoteTranslationPipeline(
                     val enabled = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
 
                     if (wasSpeakEnabled && !speakNow) {
-                        // 关闭对方译文语音播报时立刻清掉缓冲与待播队列，避免继续播完半句话
+                        // 关闭对方译文语音播报时立刻失效旧代次播报并清音，同传 2.0 活跃会话也及时切回纯字幕 s2t
                         drainSpeakQueue()
+                        activeSpeakTurnJob?.cancel()
                         remoteVoicePlayer.flush()
+                        if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2 && activeTurnCh != null) {
+                            invalidateAllTurns()
+                            preRoll.clear()
+                            consecutiveSpeech = 0
+                            consecutiveSilence = 0
+                        }
                     } else if (!wasSpeakEnabled && speakNow && enabled) {
                         prewarmDownlinkTtsIfNeeded(settings)
+                        // 同传 2.0 开启播报时若已有仅字幕 s2t 会话在跑，立刻切换以让 s2s 即时生效
+                        if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2 && activeTurnCh != null) {
+                            invalidateAllTurns()
+                            preRoll.clear()
+                            consecutiveSpeech = 0
+                            consecutiveSilence = 0
+                        }
                     }
                     wasSpeakEnabled = speakNow
 
                     if (!enabled) {
                         if (wasEnabled) {
                             wasEnabled = false
-                            abortActiveTurn()
+                            invalidateAllTurns()
                             drainSpeakQueue()
                             preRoll.clear()
                             consecutiveSpeech = 0
@@ -216,7 +258,7 @@ class RemoteTranslationPipeline(
                         continue
                     }
 
-                    // 切换翻译引擎或更改对方/接收语种时立即中断旧回合，杜绝老配置继续跑完覆写字幕
+                    // 切换翻译引擎或更改对方/接收语种时递增代次并取消全部在途旧回合，杜绝老配置回写字幕或出声
                     val configChanged = settings.translationEngine != lastEngine ||
                         settings.remoteSourceLang != lastRemoteSrc ||
                         settings.remoteTargetLang != lastRemoteTgt
@@ -224,16 +266,20 @@ class RemoteTranslationPipeline(
                         lastEngine = settings.translationEngine
                         lastRemoteSrc = settings.remoteSourceLang
                         lastRemoteTgt = settings.remoteTargetLang
-                        abortActiveTurn()
+                        invalidateAllTurns()
                         drainSpeakQueue()
                         preRoll.clear()
                         consecutiveSpeech = 0
                         consecutiveSilence = 0
                         remoteVoicePlayer.flush()
-                        _metrics.value = _metrics.value.copy(
-                            listeningActive = false,
-                            lastError = "",
-                        )
+                        _metrics.update {
+                            it.copy(
+                                listeningActive = false,
+                                sourceSubtitle = "",
+                                translatedSubtitle = "",
+                                lastError = "",
+                            )
+                        }
                     }
 
                     if (!wasEnabled) {
@@ -243,10 +289,9 @@ class RemoteTranslationPipeline(
 
                     val isAst2 = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
                     val silenceCloseMs = (settings.endpointSilenceMs + 180).coerceAtLeast(380).toLong()
-                    // 同传 2.0 在目标应用持续有音轨流时保持 4 秒热尾窗（连续对话 0 握手）；
-                    // 若目标应用完全停播（frame == null）仍按 silenceCloseMs 及时收句，不挂死尾句。
+                    // 同传 2.0 停顿约 750ms 即收尾发送 FinishSession 催净尾句，避免长尾窗拖慢尾句出声
                     val silenceCloseFrames = if (isAst2) {
-                        (AST2_REMOTE_WARM_TAIL_MS / FRAME_MS).toInt()
+                        ((settings.endpointSilenceMs + 350) / FRAME_MS).coerceAtLeast(28)
                     } else {
                         (silenceCloseMs / FRAME_MS).toInt().coerceAtLeast(19)
                     }
@@ -330,10 +375,11 @@ class RemoteTranslationPipeline(
 
     private fun launchRemoteTurn(
         settings: PhantomSettings,
-        speakQueue: Channel<String>,
+        speakQueue: Channel<QueuedRemoteSpeak>,
     ): Channel<ByteArray> {
         val audioCh = Channel<ByteArray>(capacity = 256)
         activeTurnCh = audioCh
+        val turnEpoch = configEpoch.get()
 
         val (remoteSrc, remoteTgt) = TranslationLanguages.resolveRemotePair(
             remoteSourceCode = settings.remoteSourceLang,
@@ -343,19 +389,23 @@ class RemoteTranslationPipeline(
 
         if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
             if (!settings.effectiveLiveInterpret2Config().isConfigured()) {
-                _metrics.value = _metrics.value.copy(lastError = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填入火山引擎 API Key")
+                _metrics.update { it.copy(lastError = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填入火山引擎 API Key") }
                 audioCh.close()
                 activeTurnCh = null
                 return audioCh
             }
             val mode = if (settings.remoteSpeakTranslation && headsetConnectedFlow.value) "s2s" else "s2t"
-            activeTurnJob = scope.launch(Dispatchers.IO) {
-                _metrics.value = _metrics.value.copy(listeningActive = true, lastError = "")
+            lateinit var jobRef: Job
+            jobRef = scope.launch(Dispatchers.IO) {
+                if (turnEpoch != configEpoch.get()) return@launch
+                activeListeningCount.incrementAndGet()
+                _metrics.update { it.copy(listeningActive = true, lastError = "") }
                 val astPrebuffer = AdaptiveStreamPrebuffer(
                     targetBytes = REMOTE_STREAM_PREBUFFER_BYTES,
                     maxTotalBytes = MAX_REMOTE_SPEAK_BYTES,
                     onEmit = { pcm ->
-                        if (settingsFlow.value.remoteSpeakTranslation &&
+                        if (turnEpoch == configEpoch.get() &&
+                            settingsFlow.value.remoteSpeakTranslation &&
                             headsetConnectedFlow.value &&
                             pcm.isNotEmpty()
                         ) {
@@ -371,17 +421,18 @@ class RemoteTranslationPipeline(
                         mode = mode,
                         streamAudioChunks = true,
                         onSourceSubtitle = { src ->
-                            if (src.isNotEmpty()) {
-                                _metrics.value = _metrics.value.copy(sourceSubtitle = src)
+                            if (turnEpoch == configEpoch.get() && src.isNotEmpty()) {
+                                _metrics.update { it.copy(sourceSubtitle = src) }
                             }
                         },
                         onTranslatedSubtitle = { tr ->
-                            if (tr.isNotEmpty()) {
-                                _metrics.value = _metrics.value.copy(translatedSubtitle = tr, lastError = "")
+                            if (turnEpoch == configEpoch.get() && tr.isNotEmpty()) {
+                                _metrics.update { it.copy(translatedSubtitle = tr, lastError = "") }
                             }
                         },
                         onTranslatedAudio24k = { pcm24k ->
-                            if (settingsFlow.value.remoteSpeakTranslation &&
+                            if (turnEpoch == configEpoch.get() &&
+                                settingsFlow.value.remoteSpeakTranslation &&
                                 headsetConnectedFlow.value &&
                                 pcm24k.isNotEmpty()
                             ) {
@@ -389,44 +440,68 @@ class RemoteTranslationPipeline(
                             }
                         },
                         onTranslatedAudioSentenceEnd = {
-                            astPrebuffer.finish()
+                            if (turnEpoch == configEpoch.get()) {
+                                astPrebuffer.finish()
+                            } else {
+                                astPrebuffer.reset()
+                            }
                         },
                     )
+                } catch (te: TimeoutCancellationException) {
+                    astPrebuffer.reset()
+                    if (turnEpoch == configEpoch.get()) {
+                        Log.w(TAG, "REMOTE_AST2_TIMEOUT: ${te.message}")
+                        _metrics.update { it.copy(lastError = "对方语音同传超时，请稍后重试") }
+                    }
                 } catch (ce: CancellationException) {
                     astPrebuffer.reset()
                     throw ce
                 } catch (t: Throwable) {
                     astPrebuffer.reset()
-                    Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
-                    _metrics.value = _metrics.value.copy(lastError = t.message ?: "对方语音同传失败")
+                    if (turnEpoch == configEpoch.get()) {
+                        Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
+                        _metrics.update { it.copy(lastError = t.message ?: "对方语音同传失败") }
+                    }
                 } finally {
-                    astPrebuffer.finish()
+                    if (turnEpoch == configEpoch.get()) {
+                        astPrebuffer.finish()
+                    } else {
+                        astPrebuffer.reset()
+                    }
+                    activeTurnJobs.remove(jobRef)
                     if (activeTurnCh === audioCh) {
                         activeTurnCh = null
-                        _metrics.value = _metrics.value.copy(listeningActive = false)
+                    }
+                    val remaining = activeListeningCount.decrementAndGet().coerceAtLeast(0)
+                    if (remaining == 0) {
+                        _metrics.update { it.copy(listeningActive = false) }
                     }
                 }
             }
+            activeTurnJobs.add(jobRef)
             return audioCh
         }
 
         // 默认引擎：豆包 ASR + 火山方舟翻译（极速纯字幕，默认零 TTS 开销）
         val asrConfig = settings.effectiveAsrConfig()
         if (!asrConfig.isConfigured()) {
-            _metrics.value = _metrics.value.copy(lastError = "请先在「设置 → 豆包语音服务」填入 API Key")
+            _metrics.update { it.copy(lastError = "请先在「设置 → 豆包语音服务」填入 API Key") }
             audioCh.close()
             activeTurnCh = null
             return audioCh
         }
         if (!settings.arkTranslation.isConfigured()) {
-            _metrics.value = _metrics.value.copy(lastError = "请先在「设置 → 翻译引擎」填入火山方舟 API Key")
+            _metrics.update { it.copy(lastError = "请先在「设置 → 翻译引擎」填入火山方舟 API Key") }
             audioCh.close()
             activeTurnCh = null
             return audioCh
         }
 
-        activeTurnJob = scope.launch(Dispatchers.IO) {
-            _metrics.value = _metrics.value.copy(listeningActive = true, lastError = "")
+        lateinit var jobRef: Job
+        jobRef = scope.launch(Dispatchers.IO) {
+            if (turnEpoch != configEpoch.get()) return@launch
+            activeListeningCount.incrementAndGet()
+            _metrics.update { it.copy(listeningActive = true, lastError = "") }
             // 并行预取 + 顺序消费队列：即使短句比前面长句先译完，也严格按发言先后顺序呈现字幕与播报，绝不倒盖乱序
             val orderedQueue = Channel<Deferred<Result<String>>>(capacity = 16)
             val orderedConsumer = launch(Dispatchers.IO) {
@@ -436,22 +511,28 @@ class RemoteTranslationPipeline(
                     } catch (ce: CancellationException) {
                         throw ce
                     }
+                    if (turnEpoch != configEpoch.get()) continue
                     res.onSuccess { trText ->
-                        if (trText.isNotEmpty()) {
-                            _metrics.value = _metrics.value.copy(
-                                translatedSubtitle = trText,
-                                lastError = "",
-                            )
+                        if (trText.isNotEmpty() && turnEpoch == configEpoch.get()) {
+                            _metrics.update {
+                                it.copy(
+                                    translatedSubtitle = trText,
+                                    lastError = "",
+                                )
+                            }
                             if (settingsFlow.value.remoteSpeakTranslation && headsetConnectedFlow.value) {
-                                if (!speakQueue.trySend(trText).isSuccess) {
+                                val queued = QueuedRemoteSpeak(trText, turnEpoch)
+                                if (!speakQueue.trySend(queued).isSuccess) {
                                     speakQueue.tryReceive()
-                                    speakQueue.trySend(trText)
+                                    speakQueue.trySend(queued)
                                 }
                             }
                         }
                     }.onFailure { t ->
-                        Log.w(TAG, "REMOTE_ARK_ERR: ${t.message}")
-                        _metrics.value = _metrics.value.copy(lastError = t.message ?: "对方字幕翻译失败")
+                        if (turnEpoch == configEpoch.get()) {
+                            Log.w(TAG, "REMOTE_ARK_ERR: ${t.message}")
+                            _metrics.update { it.copy(lastError = t.message ?: "对方字幕翻译失败") }
+                        }
                     }
                 }
             }
@@ -461,16 +542,17 @@ class RemoteTranslationPipeline(
                     audioFrames = audioCh,
                     endpointSilenceMs = settings.endpointSilenceMs,
                     splitMode = ClauseSplitMode.STRONG_PUNCT_ONLY,
+                    sourceLang = remoteSrc,
                     onPreview = { text ->
                         val cleaned = text.trim()
-                        if (cleaned.isNotEmpty()) {
-                            _metrics.value = _metrics.value.copy(sourceSubtitle = cleaned)
+                        if (turnEpoch == configEpoch.get() && cleaned.isNotEmpty()) {
+                            _metrics.update { it.copy(sourceSubtitle = cleaned) }
                         }
                     },
                     onDefiniteClause = { clause ->
                         val cleaned = clause.trim()
-                        if (cleaned.isEmpty()) return@runAsrStream
-                        _metrics.value = _metrics.value.copy(sourceSubtitle = cleaned)
+                        if (cleaned.isEmpty() || turnEpoch != configEpoch.get()) return@runAsrStream
+                        _metrics.update { it.copy(sourceSubtitle = cleaned) }
                         val job = async(Dispatchers.IO) {
                             runCatching {
                                 textEngine.translate(
@@ -488,29 +570,57 @@ class RemoteTranslationPipeline(
                         }
                     },
                 )
+            } catch (te: TimeoutCancellationException) {
+                if (turnEpoch == configEpoch.get()) {
+                    Log.w(TAG, "REMOTE_ASR_TIMEOUT: ${te.message}")
+                    _metrics.update { it.copy(lastError = "对方语音识别超时") }
+                }
             } catch (ce: CancellationException) {
                 orderedConsumer.cancel()
                 throw ce
             } catch (t: Throwable) {
-                Log.w(TAG, "REMOTE_ASR_ERR: ${t.message}")
-                _metrics.value = _metrics.value.copy(lastError = t.message ?: "对方语音识别失败")
+                if (turnEpoch == configEpoch.get()) {
+                    Log.w(TAG, "REMOTE_ASR_ERR: ${t.message}")
+                    _metrics.update { it.copy(lastError = t.message ?: "对方语音识别失败") }
+                }
             } finally {
                 orderedQueue.close()
-                runCatching { orderedConsumer.join() }
+                if (turnEpoch == configEpoch.get()) {
+                    runCatching { orderedConsumer.join() }
+                } else {
+                    orderedConsumer.cancel()
+                }
+                activeTurnJobs.remove(jobRef)
                 if (activeTurnCh === audioCh) {
                     activeTurnCh = null
-                    _metrics.value = _metrics.value.copy(listeningActive = false)
+                }
+                val remaining = activeListeningCount.decrementAndGet().coerceAtLeast(0)
+                if (remaining == 0) {
+                    _metrics.update { it.copy(listeningActive = false) }
                 }
             }
         }
+        activeTurnJobs.add(jobRef)
         return audioCh
     }
 
-    private fun abortActiveTurn() {
+    private fun invalidateAllTurns() {
+        configEpoch.incrementAndGet()
         activeTurnCh?.close()
         activeTurnCh = null
-        activeTurnJob?.cancel()
-        activeTurnJob = null
+        val snapshot = synchronized(activeTurnJobs) {
+            val copy = activeTurnJobs.toList()
+            activeTurnJobs.clear()
+            copy
+        }
+        snapshot.forEach { it.cancel() }
+        activeSpeakTurnJob?.cancel()
+        activeSpeakTurnJob = null
+        activeListeningCount.set(0)
+    }
+
+    private fun abortActiveTurn() {
+        invalidateAllTurns()
     }
 
     /** 立即清空对方译文播报缓冲（如拔出耳机防回声或关闭播报时调用）。 */
@@ -552,11 +662,11 @@ class RemoteTranslationPipeline(
         private const val PRE_ROLL_FRAMES = 20 // 400ms
         private const val START_SPEECH_FRAMES = 3 // 60ms
         private const val MAX_TURN_MS = 20_000L // 收紧单回合上限，避免游戏持续背景音/枪声长拖流计费
-        private const val AST2_REMOTE_WARM_TAIL_MS = 3_000L // 同传 2.0 连续听译 3 秒热尾窗
         private const val REMOTE_VAD_ONSET_RMS = 220 // 下行纯数字内录独立起音门限
         private const val REMOTE_VAD_SUSTAIN_RMS = 130 // 下行发言态维持迟滞门限
         private const val REMOTE_ECHO_TAIL_GUARD_MS = 350L
-        private const val REMOTE_STREAM_PREBUFFER_BYTES = 24_000 * 2 * 400 / 1000 // 400ms 起播防抖水位（19,200B）
+        // 420ms 起播水位（20,160B）：跨过豆包 3.0（375ms）与同传 2.0（255ms）首包后的云端块间空洞，确保开声流畅不卡顿
+        private const val REMOTE_STREAM_PREBUFFER_BYTES = 24_000 * 2 * 420 / 1000
         private const val MAX_REMOTE_SPEAK_BYTES = 24_000 * 2 * 25
     }
 }

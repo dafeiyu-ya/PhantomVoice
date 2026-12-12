@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.2.2** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.2.4** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
@@ -79,14 +79,14 @@ PhantomVoice never injects into or modifies target processes. Instead, a short-l
 1. **Uplink Virtual Microphone (`MIX_ROLE_INJECTOR` + `ROUTE_FLAG_LOOP_BACK`)**:
    - Scoped via `RULE_MATCH_UID` strictly to user-selected third-party app UIDs (hard-excluding `< 10000` system processes, this app, and protected packages).
    - When a whitelisted app opens recording, AudioFlinger routes its input to the virtual track where synthesized 48kHz stereo PCM16 (with -78 dBFS idle comfort noise) is continuously injected.
-2. **Downlink Whitelisted Playback Capture (`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER`)**:
+2. **Downlink Whitelisted Playback Capture (`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER` / Optional Comm-Only Loopback)**:
    - Dynamically activated only in Live Translation mode when *Listen to Remote* is enabled.
-   - Captures downlink playback strictly from whitelisted apps while continuing to render original audio normally to headphones/speakers, decimating to 16kHz mono for the downlink translation pipeline.
+   - Defaults to `LOOP_BACK_AND_RENDER` so original audio continues rendering normally to headphones/speakers; when the user explicitly enables *Mute Remote Original Voice* while wearing a headset with spoken translation active, only `USAGE_VOICE_COMMUNICATION` switches to pure `ROUTE_FLAG_LOOP_BACK` (leaving game and media audio untouched) while decimating to 16kHz mono for the downlink translation pipeline.
 3. **System Awareness & Auto-Yield**:
-   - `AudioRecordingCallback` detects target app recording start/stop immediately (driving *Record & Send* auto-injection).
-   - `AudioManager.OnModeChangedListener` monitors cellular calls (`MODE_IN_CALL` / `MODE_RINGTONE`), immediately unregistering `AudioPolicy` on incoming/outgoing calls and restoring once ended.
+   - `AudioRecordingCallback` detects target app recording start/stop (driving *Record & Send* auto-injection and immediate early-release abort).
+   - `TelephonyCallback` + `AudioManager.mode` polling + child-process 250ms watchdog monitor cellular calls (`MODE_IN_CALL` / `MODE_RINGTONE`), advancing launch generation, unregistering `AudioPolicy` on calls, and restoring only if the user still intends to run.
 4. **Concurrent Recording Policy**:
-   - Both backends use standard AOSP `AudioSystem.setA11yServicesUids` to permit concurrent capture (with an extra ColorOS safeguard on OPLUS Root devices) and restore the original state cleanly on exit.
+   - Both backends use standard AOSP `AudioSystem.setA11yServicesUids` to permit concurrent capture (with an extra ColorOS safeguard on OPLUS Root devices) and recompute/restore system accessibility UIDs on exit.
 
 ### 2.2 Root vs Shizuku IPC Architecture
 
@@ -132,13 +132,13 @@ flowchart TD
     ASR --> SPLIT["IncrementalClauseEmitter"]
     SPLIT --> TTS["Doubao TTS 3.0 Pool\n69 Built-in + Custom Clones"]
 
-    VAD -->|"Translate · Engine A (Ark)"| ASR2["Doubao Streaming ASR"]
+    VAD -->|"Translate · Engine A (Ark)"| ASR2["Doubao ASR (zh/en Streaming / Multilingual Nostream)"]
     ASR2 --> ARK["VolcArkTranslationEngine\nOrdered Parallel Prefetch"]
     ARK --> TTS
 
-    VAD -->|"Translate · Engine B (AST 2.0)"| AST["VolcLiveInterpret2Engine\nProtobuf End-to-End Voice Cloning\nFloat32 → PCM16"]
+    VAD -->|"Translate · Engine B (AST 2.0)"| AST["VolcLiveInterpret2Engine\nProtobuf End-to-End Speech Translation\nauto→zh/en & Float32 → PCM16"]
 
-    TTS --> PACE["400ms Adaptive Stream Prebuffer + 40ms Paced Pump"]
+    TTS --> PACE["450ms/420ms Gap-Safe Prebuffer + HW-Clock Direct Feed (≤2.5s cap)"]
     AST --> PACE
     PACE --> INJ
     PACE -. "Optional (Headset-Gated)" .-> MON["LocalMonitorPlayer\nLow-Latency Monitor"]
@@ -150,17 +150,17 @@ flowchart TD
 flowchart LR
     APP["Whitelisted App Downlink Audio"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER\nOriginal Audio Renders Normally"]
     CAP -->|"48k → 16kHz"| REM["RemoteTranslationPipeline"]
-    REM -->|"Engine A: Ark"| R1["Multilingual ASR (auto)\n→ Ark Translate → Target Lang"]
-    REM -->|"Engine B: AST 2.0"| R2["LiveInterpret 2.0 s2t Subtitle Mode"]
+    REM -->|"Engine A: Ark"| R1["Doubao ASR (zh/en Streaming / Multilingual Route)\n→ Ark Translate → Target Lang"]
+    REM -->|"Engine B: AST 2.0"| R2["LiveInterpret 2.0 (s2t Subtitles / s2s Spoken)"]
     R1 --> SUB["SubtitleOverlayController\nClick-Through Bilingual Bar"]
     R2 --> SUB
     R1 -. "Optional (Headset Only)" .-> SPK["Doubao TTS 3.0 Headset Readout\n+ 350ms Echo-Tail Gate"]
-    R2 -. "Optional (Headset Only)" .-> SPK
+    R2 -. "Optional (s2s Direct Audio)" .-> SPK
 ```
 
-### 3.3 Acoustic Echo Protection (`HeadsetAudioGuard`)
-- **Realtime Chat & Live Translation**: Live ear-monitor and remote translated voice readout require a connected wired/USB/Bluetooth headset; unplugging automatically disables both after an 800ms debounce.
-- **Record & Send**: Injection targets the virtual track without physical mic capture, allowing safe ear-monitor across both headset and speaker output.
+### 3.3 Acoustic Echo Protection (`HeadsetAudioGuard` + Actual AudioTrack Routing)
+- **Realtime Chat & Live Translation**: Live ear-monitor and remote translated voice readout require a connected wired/USB/Bluetooth headset; `LocalMonitorPlayer` also registers `AudioRouting.OnRoutingChangedListener` to check `AudioTrack.routedDevice` and immediately flush playback if the active route falls back to the built-in speaker. Unplugging automatically disables both after an 800ms debounce.
+- **Record & Send**: Injection targets the virtual track while strictly isolating real-mic passthrough, allowing safe ear-monitor across both headset and speaker output.
 
 ---
 
@@ -180,9 +180,9 @@ Instead of resizing a single overlay window, the floating orb mounts **3 strictl
 
 ## 5. Local Loopback MCP Architecture (`mcp/`)
 
-- **Network Boundary**: `LocalMcpHttpServer` binds strictly to `127.0.0.1` (default port `18765`), enforcing fail-closed constant-time verification of a 256-bit random `Bearer Token`.
+- **Network Boundary**: `LocalMcpHttpServer` binds strictly to `127.0.0.1` (default port `18765`) with bounded concurrent and queued connection limits. `McpProtocolRouter` validates `Origin` per MCP 2025-11-25 (returning `403` on non-loopback origins against DNS rebinding) and enforces fail-closed constant-time verification of a 256-bit random `Bearer Token` on all `/mcp` business requests (`OPTIONS` and `/health` are unauthenticated lightweight probes exposing no secrets).
 - **Protocol**: `McpProtocolRouter` speaks JSON-RPC 2.0 / Streamable HTTP (`initialize`, `tools/list`, `tools/call`) alongside local AI agent discovery.
-- **Security**: Exposes 7 controlled tools (`get_status`, `list_voices`, `list_target_apps`, `start_voice_changer`, `stop_voice_changer`, `update_voice_settings`, `prepare_voice_message`); never reads or returns Volcengine API keys, and enforces the same three-layer UID hard isolation.
+- **Security & Privacy**: Exposes 7 controlled tools (`get_status`, `list_voices`, `list_target_apps`, `start_voice_changer`, `stop_voice_changer`, `update_voice_settings`, `prepare_voice_message`); `get_status` omits sensitive live transcripts unless `include_transcript=true` is explicitly requested; `start_voice_changer` validates preflight checks before atomically persisting field-level setting patches; never reads or returns Volcengine API keys, and enforces three-layer UID hard isolation.
 
 ---
 
@@ -190,4 +190,4 @@ Instead of resizing a single overlay window, the floating orb mounts **3 strictl
 
 - **Unidirectional State**: Persistent config flows from `SettingsStore` (DataStore + `kotlinx.serialization`) as `StateFlow<PhantomSettings>`; live telemetry, headset state, subtitles, and run state flow via `PhantomRuntimeHub`'s immutable `RuntimeSnapshot`.
 - **UI & Focus Discipline**: `MainScreen` keeps 3 tabs alive with `graphicsLayer` transitions while pairing `adjustResize|stateAlwaysHidden`, lifecycle/tab/scroll/sheet focus clearing, and `imePadding()`.
-- **Unit Test Suite**: 37 unit tests under `app/src/test` covering Doubao codecs, incremental clause emission & suffix slicing, ordered Ark translation queue, LiveInterpret 2.0 Protobuf frames, headset echo guard, preflight guard, and UID hard isolation.
+- **Unit & Integration Test Suite**: **58** tests under `app/src/test` (57 deterministic offline tests + 1 env-var-gated live cloud smoke test) covering binary bridge bounds, Shizuku Binder `isAlive` safety, gap-safe streaming prebuffer & short-sentence flush, atomic staged-clip state machine, Record & Send mic isolation, uplink/downlink cross-language epoch isolation, single-turn TTS fault/close-reason handling, multilingual ASR routing, clause-emitter number/word/revision guards, Ark TTL fallback, AST 2.0 `auto→zh/en`, actual headset route guard, and MCP Origin/auth/overflow protections.

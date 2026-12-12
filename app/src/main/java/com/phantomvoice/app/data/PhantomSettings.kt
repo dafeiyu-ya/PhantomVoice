@@ -161,6 +161,8 @@ data class PhantomSettings(
     val remoteTargetLang: String = "zh",
     /** 实时翻译二期：接收对方语音时是否额外合成中文语音播报到耳机（默认关闭，免合成直出字幕不挡脚步声）。 */
     val remoteSpeakTranslation: Boolean = false,
+    /** 可选：开启耳机语音播报对方译文时，屏蔽白名单通话轨（USAGE_VOICE_COMMUNICATION）对方原声以防叠音（默认关闭）。 */
+    val remoteMuteOriginalVoice: Boolean = false,
     /** 底层音频桥授权后端：Root（KernelSU）或免 Root Shizuku。 */
     val bridgeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
     /** 悬浮双语字幕条默认点击穿透不挡游戏操作，设为 false 可临时拖动调整字幕位置。 */

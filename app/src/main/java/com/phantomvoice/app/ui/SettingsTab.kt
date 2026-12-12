@@ -1105,14 +1105,14 @@ internal fun SettingsTab(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text("保留原声复刻音色", color = InkMain, fontSize = 13.5.sp)
-                                    Text("关闭服务端强降噪以保留本人自然声线与情绪", color = InkFaint, fontSize = 11.5.sp)
+                                    Text("同传环境降噪", color = InkMain, fontSize = 13.5.sp)
+                                    Text("开启后抑制环境杂音（适合嘈杂场景）；关闭可保留更多原始人声细节", color = InkFaint, fontSize = 11.5.sp)
                                 }
                                 Switch(
-                                    checked = !settings.liveInterpret2.denoise,
-                                    onCheckedChange = { preserve ->
+                                    checked = settings.liveInterpret2.denoise,
+                                    onCheckedChange = { denoiseEnabled ->
                                         onUpdate {
-                                            it.copy(liveInterpret2 = it.liveInterpret2.copy(denoise = !preserve))
+                                            it.copy(liveInterpret2 = it.liveInterpret2.copy(denoise = denoiseEnabled))
                                         }
                                     },
                                     colors = warmSwitchColors(),
