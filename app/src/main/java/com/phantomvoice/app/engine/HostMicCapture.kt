@@ -5,6 +5,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Process
 import com.phantomvoice.app.bridge.PcmMath
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,6 +67,7 @@ class HostMicCapture : Closeable {
         rec.startRecording()
 
         worker = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
             val buf = ByteArray(CHUNK_BYTES)
             var ticks = 0
             var consecutiveErrors = 0

@@ -626,6 +626,14 @@ class VoiceChangerPipeline(
                         } else {
                             consecutiveSilenceFrames++
                             updateVad(false)
+                            if (isAst2Session && !ast2SentenceActive &&
+                                (_metrics.value.asrActive || _metrics.value.translatingActive)
+                            ) {
+                                _metrics.value = _metrics.value.copy(
+                                    asrActive = false,
+                                    translatingActive = false,
+                                )
+                            }
                         }
 
                         // 同声传译 2.0 保留 3 秒热对话尾窗（连续交流 0 握手且原声复刻稳定，超时立即关流止费）
@@ -660,6 +668,10 @@ class VoiceChangerPipeline(
 
     /** 开始录制一段待发送的变声语音条（先完整识别与合成缓存，再 0ms 灌入微信/QQ）。 */
     fun startRecordClip() {
+        if (modeFlow.value != VoiceMode.AI_CHANGE) {
+            _metrics.value = _metrics.value.copy(lastError = "当前处于原声/闭麦模式，请切回 AI 变声后再录制")
+            return
+        }
         val settings = settingsFlow.value
         val asrConfig = settings.effectiveAsrConfig()
         val ttsConfig = settings.effectiveTtsConfig()
@@ -874,6 +886,8 @@ class VoiceChangerPipeline(
                         settingsFlow.value.sceneMode != SceneMode.RECORD_SEND
                     ) {
                         onClearQueue()
+                        monitorPlayer.flush()
+                        restoreIdleOrReadyState()
                         return@launch
                     }
                     val end = minOf(offset + STAGED_CHUNK_BYTES_40MS, pcm.size)
@@ -913,6 +927,7 @@ class VoiceChangerPipeline(
                 onStagedInjectComplete()
             } catch (ce: CancellationException) {
                 onClearQueue()
+                monitorPlayer.flush()
                 throw ce
             } finally {
                 _metrics.value = _metrics.value.copy(ttsActive = false)
@@ -1163,12 +1178,10 @@ class VoiceChangerPipeline(
                             firstTranslatedAt = 0L
                             // 句末立即切回热保活静默态：避免 3 秒热尾窗期间悬浮球死挂「翻译中」
                             ast2SentenceActive = false
-                            if (!_metrics.value.vadSpeaking) {
-                                _metrics.value = _metrics.value.copy(
-                                    asrActive = false,
-                                    translatingActive = false,
-                                )
-                            }
+                            _metrics.value = _metrics.value.copy(
+                                asrActive = _metrics.value.vadSpeaking,
+                                translatingActive = false,
+                            )
                         },
                     )
                     Log.i(TAG, "AST2_DONE elapsedMs=${System.currentTimeMillis() - startedAt}")

@@ -114,7 +114,7 @@ class AudioBridgeHost private constructor(
         _micFrames.close()
         _remotePlaybackFrames.close()
         runCatching {
-            if (!process.waitFor(1200, TimeUnit.MILLISECONDS)) {
+            if (!process.waitFor(2000, TimeUnit.MILLISECONDS)) {
                 process.destroyForcibly()
             }
         }
@@ -395,10 +395,17 @@ class AudioBridgeHost private constructor(
             val stderrBuf = StringBuilder()
             Thread({
                 runCatching {
+                    // 必须持续排空整个 errorStream 直至 EOF，避免 Shizuku 重定向 stdout->stderr 后满管阻塞或触发 SIGPIPE
                     proc.errorStream.bufferedReader().useLines { lines ->
-                        lines.take(30).forEach { line ->
-                            synchronized(stderrBuf) {
-                                if (stderrBuf.length < 1024) stderrBuf.append(line).append('\n')
+                        var capturedLines = 0
+                        lines.forEach { line ->
+                            if (capturedLines < 30) {
+                                synchronized(stderrBuf) {
+                                    if (stderrBuf.length < 1024) {
+                                        stderrBuf.append(line).append('\n')
+                                    }
+                                }
+                                capturedLines++
                             }
                         }
                     }

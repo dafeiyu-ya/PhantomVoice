@@ -356,10 +356,29 @@ object AudioBridgeChildMain {
             }
         }
 
+        val policyUnregistered = AtomicBoolean(false)
+        val oplusRestored = AtomicBoolean(false)
+
+        fun cleanupSystemPolicies() {
+            if (policyUnregistered.compareAndSet(false, true)) {
+                runCatching { policyHandle.unregister(audioManager) }
+            }
+            if (a11yApplied.getAndSet(false)) {
+                setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
+            }
+            if (useOplusVip && oplusRestored.compareAndSet(false, true)) {
+                setOplusRecordPriority(audioManager, expectedHostUid, 0)
+            }
+        }
+
         fun requestStop(reason: String) {
             stopReason.compareAndSet(null, reason)
             if (!running.compareAndSet(true, false)) return
-            runCatching { injectorTrackRef.get()?.pause() }
+            injectorTrackRef.get()?.let { t ->
+                runCatching { t.pause() }
+                runCatching { t.flush() }
+                runCatching { t.stop() }
+            }
             runCatching { micRecordRef.get()?.stop() }
             runCatching { remoteRecordRef.get()?.stop() }
             closeTransport()
@@ -413,7 +432,8 @@ object AudioBridgeChildMain {
                         updateActiveTargetRecording(audioManager.activeRecordingConfigurations, pushOnChange = true)
                     }
                     guardTicks++
-                    if (guardTicks % 12 == 0) {
+                    // 按需补刷并发放行：仅在检测到物理麦被系统静音时才重下发 a11y 白名单（1s 冷却），正常态零额外 IPC
+                    if (lastMicSilenced.get() && guardTicks % 4 == 0) {
                         if (setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = true)) {
                             a11yApplied.set(true)
                         }
@@ -697,14 +717,18 @@ object AudioBridgeChildMain {
                 }
             }
 
-            injectorThread.join(1500)
+            // 优先注销系统策略与并发放行（<50ms），避免等待子线程 join 期间被宿主强杀导致全局策略漏恢复
+            cleanupSystemPolicies()
+            injectorThread.interrupt()
+            injectorThread.join(500)
             micCaptureThread?.interrupt()
-            micCaptureThread?.join(800)
+            micCaptureThread?.join(400)
             remoteCaptureThread?.interrupt()
-            remoteCaptureThread?.join(800)
+            remoteCaptureThread?.join(400)
         } finally {
             running.set(false)
             remoteCaptureActive.set(false)
+            cleanupSystemPolicies()
             recCallback?.let { cb -> runCatching { audioManager.unregisterAudioRecordingCallback(cb) } }
             recCallback = null
             runCatching { recCallbackThread?.quitSafely() }
@@ -720,13 +744,6 @@ object AudioBridgeChildMain {
             val remoteRecToRelease = remoteRecordRef.getAndSet(null)
             runCatching { remoteRecToRelease?.stop() }
             runCatching { remoteRecToRelease?.release() }
-            runCatching { policyHandle.unregister(audioManager) }
-            if (a11yApplied.getAndSet(false)) {
-                setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
-            }
-            if (useOplusVip) {
-                setOplusRecordPriority(audioManager, expectedHostUid, 0)
-            }
             closeTransport()
             stdinWatcher?.interrupt()
             callGuard.interrupt()
@@ -849,9 +866,7 @@ object AudioBridgeChildMain {
                             .setBufferSizeInBytes(bufSize)
                             .setTransferMode(AudioTrack.MODE_STREAM)
                             .setPerformanceMode(perfMode)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                            tb.setContext(ctx)
-                        }
+                            .setContext(ctx)
                         tb.build()
                     }.getOrNull()
                     if (candidate != null && candidate.state == AudioTrack.STATE_INITIALIZED) {

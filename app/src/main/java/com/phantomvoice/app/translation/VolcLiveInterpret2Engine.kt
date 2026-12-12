@@ -2,6 +2,7 @@ package com.phantomvoice.app.translation
 
 import android.util.Log
 import com.phantomvoice.app.data.LiveInterpret2Config
+import com.phantomvoice.app.doubao.DoubaoHttp
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -767,7 +768,8 @@ class VolcLiveInterpret2Engine(
         }
 
         private val defaultClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
+            // 共享底层 ConnectionPool 与 Dispatcher，复用同域名 TLS 建连并减少常驻线程
+            DoubaoHttp.client.newBuilder()
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)

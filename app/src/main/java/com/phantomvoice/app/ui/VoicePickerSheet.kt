@@ -9,6 +9,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,12 +57,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -100,22 +97,20 @@ internal fun VoicePickerSheetOverlay(
     var editingVoice by remember { mutableStateOf<CustomVoicePreset?>(null) }
     var showCustomEditor by remember { mutableStateOf(false) }
 
-    val hideKeyboardOnScroll = remember(focusManager, keyboardController) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y != 0f) {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                }
-                return Offset.Zero
-            }
-        }
-    }
-
     val queryState = rememberTextFieldState()
     val query = queryState.text.toString()
     var selectedCategory by remember { mutableStateOf(VoiceCategory.ALL) }
     val listState = rememberLazyListState()
+
+    // 仅在用户手指真实拖拽声线列表时收起键盘，不误拦自动 BringIntoView
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+            }
+        }
+    }
 
     val categoryCounts = remember(customVoices) {
         VoiceCategory.entries.associateWith { DoubaoVoicePresets.countFor(it, customVoices) }
@@ -312,8 +307,7 @@ internal fun VoicePickerSheetOverlay(
                     state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 430.dp)
-                        .nestedScroll(hideKeyboardOnScroll),
+                        .heightIn(max = 430.dp),
                     contentPadding = PaddingValues(top = 12.dp, bottom = 18.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {

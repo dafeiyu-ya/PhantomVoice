@@ -14,6 +14,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -69,9 +70,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -141,14 +139,13 @@ internal fun SettingsTab(
     var apiExpanded by remember { mutableStateOf(!isApiConfigured) }
     var arkExpanded by remember { mutableStateOf(false) }
 
-    val hideKeyboardOnScroll = remember(focusManager, keyboardController) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y != 0f) {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                }
-                return Offset.Zero
+    val scrollState = rememberScrollState()
+    // 仅在用户手指真实拖拽滚动时收起键盘；绝不误拦截输入法弹出时 Compose 自动 BringIntoView 滚屏！
+    LaunchedEffect(scrollState) {
+        scrollState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                focusManager.clearFocus()
+                keyboardController?.hide()
             }
         }
     }
@@ -227,7 +224,6 @@ internal fun SettingsTab(
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
-            .nestedScroll(hideKeyboardOnScroll)
             .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = {
@@ -236,7 +232,7 @@ internal fun SettingsTab(
                     },
                 )
             }
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = PageHorizontalPadding, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {

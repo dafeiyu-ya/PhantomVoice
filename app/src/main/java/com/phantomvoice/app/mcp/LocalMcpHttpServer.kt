@@ -17,6 +17,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
  * 极轻量本机回环 HTTP/1.1 服务端（严格仅绑定 `127.0.0.1`，零第三方依赖）：
@@ -28,6 +30,7 @@ class LocalMcpHttpServer(
     private val router: McpProtocolRouter,
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectionLimiter = Semaphore(permits = MAX_CONCURRENT_CONNECTIONS)
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
@@ -55,7 +58,9 @@ class LocalMcpHttpServer(
                     break
                 }
                 launch {
-                    handleConnection(client)
+                    connectionLimiter.withPermit {
+                        handleConnection(client)
+                    }
                 }
             }
         }
@@ -70,14 +75,14 @@ class LocalMcpHttpServer(
                 readHttpRequest(input)
             } catch (_: SocketTimeoutException) {
                 return
-            } catch (tooLarge: PayloadTooLargeException) {
+            } catch (_: PayloadTooLargeException) {
                 writeHttpResponse(
                     output,
                     McpHttpResponse(
                         statusCode = 413,
                         statusText = "Payload Too Large",
                         headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
-                        body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"${tooLarge.message}"}}""",
+                        body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Payload too large"}}""",
                     ),
                 )
                 return
@@ -179,15 +184,23 @@ class LocalMcpHttpServer(
         while (true) {
             val sizeLine = readAsciiLine(input)?.substringBefore(';')?.trim() ?: break
             val chunkSize = sizeLine.toIntOrNull(16) ?: break
+            if (chunkSize < 0) {
+                throw PayloadTooLargeException("Negative chunk size")
+            }
             if (chunkSize == 0) {
-                // 跳过可能的 trailer 空行
+                // 跳过可能的 trailer 空行（限制行数防止恶意无限 trailer 攻击）
+                var trailerLines = 0
                 while (true) {
                     val trailer = readAsciiLine(input) ?: break
                     if (trailer.isEmpty()) break
+                    trailerLines++
+                    if (trailerLines > MAX_HEADERS) {
+                        throw PayloadTooLargeException("Too many chunk trailers")
+                    }
                 }
                 break
             }
-            if (out.size() + chunkSize > MAX_BODY_BYTES) {
+            if (chunkSize > MAX_BODY_BYTES - out.size()) {
                 throw PayloadTooLargeException("Chunked body exceeds $MAX_BODY_BYTES bytes")
             }
             val chunk = readExactBytes(input, chunkSize)
@@ -227,6 +240,7 @@ class LocalMcpHttpServer(
     companion object {
         private const val TAG = "PhantomVoice.McpHttp"
         private const val SOCKET_READ_TIMEOUT_MS = 15_000
+        private const val MAX_CONCURRENT_CONNECTIONS = 16
         private const val MAX_BODY_BYTES = 512 * 1024
         private const val MAX_LINE_BYTES = 8 * 1024
         private const val MAX_HEADERS = 64

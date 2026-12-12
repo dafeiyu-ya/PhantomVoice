@@ -271,6 +271,9 @@ class VoiceChangerService : Service() {
                 return START_STICKY
             }
             ACTION_RECORD_START -> {
+                if (settingsState.value.voiceMode != VoiceMode.AI_CHANGE) {
+                    setMode(VoiceMode.AI_CHANGE)
+                }
                 pipeline?.startRecordClip()
                 return START_STICKY
             }

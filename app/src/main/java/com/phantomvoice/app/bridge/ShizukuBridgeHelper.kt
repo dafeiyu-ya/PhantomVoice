@@ -134,6 +134,9 @@ object ShizukuBridgeHelper {
         }
     }
 
+    internal fun quotePosixShellArg(raw: String): String =
+        "'" + raw.replace("'", "'\"'\"'") + "'"
+
     /**
      * 经 Shizuku 拉起 `app_process64` 执行受控音频桥：
      * - 常规免 Root 无线调试（uid=2000）：直接以 `com.android.shell` 身份拉起；
@@ -141,14 +144,20 @@ object ShizukuBridgeHelper {
      */
     @Throws(IOException::class)
     fun launchBridgeProcess(apkPath: String, mainClass: String): Process {
+        require(!apkPath.contains('\u0000') && !apkPath.contains('\n') && !apkPath.contains('\r')) {
+            "非法的 APK 路径"
+        }
+        require(mainClass.matches(Regex("^[A-Za-z0-9_.]+$"))) {
+            "非法的入口类名"
+        }
         val shizukuUid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
         val appProcess = resolveAppProcessPath()
         val cmd: Array<String> = if (shizukuUid == 0) {
-            val inner = "env CLASSPATH='$apkPath' $appProcess /system/bin $mainClass"
+            val inner = "env CLASSPATH=${quotePosixShellArg(apkPath)} ${quotePosixShellArg(appProcess)} /system/bin ${quotePosixShellArg(mainClass)}"
             arrayOf(
                 "sh",
                 "-c",
-                "if command -v su >/dev/null 2>&1; then exec su 2000 -c \"$inner\"; else exec $inner; fi",
+                "if command -v su >/dev/null 2>&1; then exec su 2000 -c ${quotePosixShellArg(inner)}; else exec $inner; fi",
             )
         } else {
             arrayOf(

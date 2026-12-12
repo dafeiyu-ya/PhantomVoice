@@ -76,7 +76,8 @@ object DoubaoHttp {
 class DoubaoWebSocket(request: Request) : Closeable {
     private val ready = CompletableDeferred<Unit>()
     private val openFlag = AtomicBoolean(true)
-    val messages = Channel<ByteArray>(capacity = 64)
+    // 扩容至 512 槽：防止豆包 TTS 3.0 合成 30~60 秒长语音条突发回包时误触 BACKPRESSURE 强断
+    val messages = Channel<ByteArray>(capacity = 512)
     val isOpen: Boolean get() = openFlag.get()
 
     private val ws: WebSocket = DoubaoHttp.client.newWebSocket(request, object : WebSocketListener() {

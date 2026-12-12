@@ -1,6 +1,8 @@
 package com.phantomvoice.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +38,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -44,7 +48,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -52,7 +55,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phantomvoice.app.BuildConfig
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 
 // 与主界面完全一致的 Warm Minimalism + Editorial Design 色板
 private val ManualPaperBg = Color(0xFFF6F2EA)
@@ -84,8 +86,7 @@ fun PhantomManualScreen(
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { ManualChapters.size })
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val pageProgress = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-        .coerceIn(0f, (ManualChapters.size - 1).toFloat())
+    val currentChapter by remember { derivedStateOf { pagerState.currentPage } }
 
     Box(
         modifier = Modifier
@@ -171,12 +172,14 @@ fun PhantomManualScreen(
                 val tabWidth = maxWidth / ManualChapters.size
                 val tabWidthPx = with(density) { tabWidth.toPx() }
 
-                // L1 柔白棉纸滑块（纯 GPU 平移 1:1 跟手）
+                // L1 柔白棉纸滑块（纯 GPU 绘制阶段读取偏移，滑页全程零重组）
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
                         .graphicsLayer {
-                            translationX = pageProgress * tabWidthPx
+                            val progress = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                                .coerceIn(0f, (ManualChapters.size - 1).toFloat())
+                            translationX = progress * tabWidthPx
                         }
                         .width(tabWidth)
                         .fillMaxHeight()
@@ -190,9 +193,12 @@ fun PhantomManualScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ManualChapters.forEachIndexed { idx, label ->
-                        val proximity = (1f - abs(pageProgress - idx)).coerceIn(0f, 1f)
-                        val labelColor = lerp(ManualInkSub, ManualTerracotta, proximity)
-                        val active = pagerState.currentPage == idx
+                        val active = currentChapter == idx
+                        val labelColor by animateColorAsState(
+                            targetValue = if (active) ManualTerracotta else ManualInkSub,
+                            animationSpec = tween(durationMillis = 160),
+                            label = "manualChapterColor",
+                        )
                         Box(
                             modifier = Modifier
                                 .weight(1f)

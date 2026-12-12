@@ -1,6 +1,7 @@
 package com.phantomvoice.app.translation
 
 import com.phantomvoice.app.data.ArkTranslationConfig
+import com.phantomvoice.app.doubao.DoubaoHttp
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -168,12 +169,16 @@ class VolcArkTranslationEngine(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val responsesSupportCache = ConcurrentHashMap<String, Boolean>()
 
-        private val sharedHttpClient: OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+        private val sharedHttpClient: OkHttpClient by lazy {
+            // 与豆包语音共用底层 ConnectionPool / Dispatcher，避免重复维护多套 OkHttp 线程池
+            DoubaoHttp.client.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
+                .pingInterval(0, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
 
         /** 解析火山方舟 `/api/v3/responses` 响应文本（兼容 `output_text` 与 `output[].content[].text`）。 */
         internal fun parseResponsesPayload(rawJson: String): String? {
