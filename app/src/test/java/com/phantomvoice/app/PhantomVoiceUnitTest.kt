@@ -1081,4 +1081,29 @@ class PhantomVoiceUnitTest {
         assertFalse(normalTr.isError)
         assertEquals("你好", normalTr.primaryText)
     }
+
+    @Test
+    fun floatingOrbMorphReversalPreservesVisualContinuityWithoutJump() {
+        for (t in listOf(0.25f, 0.5f, 0.75f)) {
+            // 展开中途反向为收起：视觉进度必须无缝衔接（误差 < 1e-4），不再从 0.875 骤降到 0.205
+            val openVisual = com.phantomvoice.app.overlay.FloatingOverlayController.easeMorph(t, opening = true)
+            val remappedCloseT = com.phantomvoice.app.overlay.FloatingOverlayController.remapMorphForDirectionChange(
+                t = t,
+                wasOpening = true,
+                nowOpening = false,
+            )
+            val closeVisual = com.phantomvoice.app.overlay.FloatingOverlayController.easeMorph(remappedCloseT, opening = false)
+            assertEquals("展开->收起在 t=$t 必须视觉连续", openVisual, closeVisual, 0.001f)
+
+            // 收起中途反向为展开：视觉进度同样无缝衔接
+            val curCloseVisual = com.phantomvoice.app.overlay.FloatingOverlayController.easeMorph(t, opening = false)
+            val remappedOpenT = com.phantomvoice.app.overlay.FloatingOverlayController.remapMorphForDirectionChange(
+                t = t,
+                wasOpening = false,
+                nowOpening = true,
+            )
+            val reopenedVisual = com.phantomvoice.app.overlay.FloatingOverlayController.easeMorph(remappedOpenT, opening = true)
+            assertEquals("收起->展开在 t=$t 必须视觉连续", curCloseVisual, reopenedVisual, 0.001f)
+        }
+    }
 }

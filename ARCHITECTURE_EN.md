@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.2.6** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.2.7** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
@@ -177,7 +177,7 @@ Instead of resizing a single overlay window, the floating orb mounts **3 strictl
 | **Z=2 (Middle)** | `panelWindow` | Pre-allocated once per open: `300dp × (76dp + adaptive drawer)` | Hosts the unified wavy-cloud control bar and scrollable voice/language drawer (`WavyPanelLayout`). Chooses expand direction & drawer height from real available screen space in portrait and landscape; pure GPU 120Hz morph with zero window resizing |
 | **Z=1 (Bottom)** | `badgeWindow` | `68dp × 28dp`, `FLAG_NOT_TOUCHABLE` | Centered status pill with accent-colored indicator dot beneath the orb; fades out on expand and in on collapse with full touch passthrough |
 
-**Unified Wavy-Cloud Morph**: The same VSync `morphX` progress drives both `panelWindow` and `orbWindow`. Between `0 → 0.30`, `orbWindow` smoothly relaxes its petals, shadow, and edge gravity into a clean circular avatar embedded seamlessly inside `panelWindow`'s single outer wavy cloud.
+**Unified Wavy-Cloud Morph**: The same VSync `morphX` progress drives both `panelWindow` and `orbWindow`. Between `0 → 0.30`, `orbWindow` smoothly relaxes its petals, shadow, and edge gravity into a clean circular avatar embedded seamlessly inside `panelWindow`'s single outer wavy cloud. Mid-animation direction reversals remap the internal progress via the inverse easing curve to preserve visual continuity with zero single-frame jumps.
 
 ---
 
@@ -193,4 +193,4 @@ Instead of resizing a single overlay window, the floating orb mounts **3 strictl
 
 - **Unidirectional State**: Persistent config flows from `SettingsStore` (DataStore + `kotlinx.serialization`) as `StateFlow<PhantomSettings>`; live telemetry, headset state, subtitles, and run state flow via `PhantomRuntimeHub`'s immutable `RuntimeSnapshot`.
 - **UI & Focus Discipline**: `MainScreen` keeps 3 tabs alive with `graphicsLayer` transitions while pairing `adjustResize|stateAlwaysHidden`, lifecycle/tab/scroll/sheet focus clearing, and `imePadding()`.
-- **Unit & Integration Test Suite**: **68** tests under `app/src/test` (67 deterministic offline tests + 1 env-var-gated live cloud smoke test) covering binary bridge bounds, Shizuku Binder `isAlive` safety, gap-safe streaming prebuffer & short-sentence flush, staged-clip transaction ownership (local-validation disarm, ASR missing-final rejection, late-commit isolation, multi-target recording conflict pause), Record & Send mic isolation, uplink/downlink cross-language & same-epoch ordering, cancellable Ark translation & TTL fallback, 12-language ASR `audio.language` payload verification, AST 2.0 `auto→zh/en`, generation-tagged monitor flush guards, consecutive downlink failure auto-restore, actual headset route guard, subtitle error priority, and MCP Origin/auth/truthful-ack/overflow protections.
+- **Unit & Integration Test Suite**: **71** tests under `app/src/test` (70 deterministic offline tests + 1 env-var-gated live cloud smoke test) covering binary bridge bounds, Shizuku Binder `isAlive` safety, gap-safe streaming prebuffer & stalled-turn skip, staged-clip transaction ownership (local-validation disarm, ASR missing-final rejection, late-commit isolation, mid-injection multi-target/UID conflict abort, mute disarm, clear subtitle wipe & scoped cancel), Record & Send mic isolation, uplink/downlink cross-language & same-epoch ordering with stale-translation clearing, cancellable Ark translation & TTL fallback, 12-language ASR `audio.language` payload verification, AST 2.0 `auto→zh/en`, generation-tagged monitor flush guards, audio-verified downlink failure auto-restore, actual headset route guard, floating orb mid-reversal continuity, subtitle error priority, and MCP Origin/auth/ambiguous-remove/truthful-ack/overflow protections.

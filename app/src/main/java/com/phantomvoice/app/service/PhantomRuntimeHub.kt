@@ -10,6 +10,7 @@ import com.phantomvoice.app.translation.TranslationEngineType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 enum class EngineRunState {
     STOPPED,
@@ -61,6 +62,6 @@ object PhantomRuntimeHub {
     }
 
     internal fun update(transform: (RuntimeSnapshot) -> RuntimeSnapshot) {
-        _snapshot.value = transform(_snapshot.value)
+        _snapshot.update(transform)
     }
 }

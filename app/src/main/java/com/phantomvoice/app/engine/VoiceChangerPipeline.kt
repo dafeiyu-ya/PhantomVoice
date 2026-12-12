@@ -193,6 +193,8 @@ class VoiceChangerPipeline(
     @Volatile
     private var stagedCompletedNaturally: Boolean = false
     @Volatile
+    private var activeInjectTargetUid: Int = 0
+    @Volatile
     private var stagedRecordCh: Channel<ByteArray>? = null
     @Volatile
     private var stagedJob: Job? = null
@@ -273,6 +275,7 @@ class VoiceChangerPipeline(
     private fun invalidateLiveEpoch(
         clearStagedTransient: Boolean,
         prewarmIfNeeded: Boolean,
+        disarmStagedAutoSend: Boolean = false,
     ) {
         configEpoch.incrementAndGet()
         highestCommittedTurnSeq.set(0L)
@@ -294,6 +297,12 @@ class VoiceChangerPipeline(
         if (clearStagedTransient) {
             synchronized(stagedLock) {
                 activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
+                // R03：主动闭麦或中断灌入时撤销自动待发资格（保留草稿，解除闭麦后需显式再备）
+                if (disarmStagedAutoSend || _metrics.value.stagedState == StagedClipState.INJECTING) {
+                    stagedLastStableState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
+                    stagedCompletedNaturally = false
+                }
+                activeInjectTargetUid = 0
             }
             cancelStagedTransientWork()
             restoreStableStagedState()
@@ -345,7 +354,11 @@ class VoiceChangerPipeline(
                 if (nextMode != prevMode) {
                     prevMode = nextMode
                     val clearStaged = nextMode != VoiceMode.AI_CHANGE
-                    invalidateLiveEpoch(clearStagedTransient = clearStaged, prewarmIfNeeded = true)
+                    invalidateLiveEpoch(
+                        clearStagedTransient = clearStaged,
+                        prewarmIfNeeded = true,
+                        disarmStagedAutoSend = nextMode == VoiceMode.MUTE,
+                    )
                 }
             }
         }
@@ -570,7 +583,22 @@ class VoiceChangerPipeline(
                             ) {
                                 return@launch
                             }
-                            val recv = turn.chunks.receiveCatching()
+                            // R06：若后续已有新句排队，对尚未开播的不完整旧流设 2.5s 无进展上限，超时放弃旧残片立即播新句
+                            val hasNextQueued = pendingPlaybackCount.get() > 0
+                            if (hasNextQueued && turn.turnSeq > 0L && turn.turnSeq < highestCommittedTurnSeq.get()) {
+                                turn.chunks.close()
+                                return@launch
+                            }
+                            val recv = if (hasNextQueued) {
+                                withTimeoutOrNull(LIVE_STALLED_TURN_TIMEOUT_MS) { turn.chunks.receiveCatching() }
+                                    ?: run {
+                                        Log.w(TAG, "PLAYBACK_SKIP_STALLED_TURN seq=${turn.turnSeq} prebufBytes=${prebuf.size()}")
+                                        turn.chunks.close()
+                                        return@launch
+                                    }
+                            } else {
+                                turn.chunks.receiveCatching()
+                            }
                             val chunk = recv.getOrNull()
                             if (chunk == null) {
                                 streamEnded = true
@@ -1055,10 +1083,14 @@ class VoiceChangerPipeline(
         }
     }
 
-    /** 取消当前预录/合成/灌入动作，恢复到最近一次安全稳定态（绝不把 DONE 复活成 READY）。 */
-    fun cancelRecordOrInject() {
+    /** 取消当前预录/合成/灌入动作，恢复到最近一次安全稳定态；若指定 [expectedReqSeq] 则仅匹配当前活跃事务时才执行（修复 R07）。 */
+    fun cancelRecordOrInject(expectedReqSeq: Long = 0L) {
         synchronized(stagedLock) {
+            if (expectedReqSeq > 0L && activeStagedOwnerSeq != expectedReqSeq) {
+                return
+            }
             activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
+            activeInjectTargetUid = 0
         }
         cancelStagedTransientWork()
         onClearQueue()
@@ -1169,11 +1201,15 @@ class VoiceChangerPipeline(
             stagedClip = null
             stagedLastStableState = StagedClipState.IDLE
             stagedCompletedNaturally = false
+            activeInjectTargetUid = 0
             _metrics.update {
                 it.copy(
                     asrActive = false,
                     ttsActive = false,
                     vadSpeaking = false,
+                    // R04：清空语音条时同步清理实时字幕/最近播报引用，防止切回实时对话页残留已清空正文
+                    liveSubtitle = "",
+                    lastSpokenClause = "",
                     stagedState = StagedClipState.IDLE,
                     stagedText = "",
                     stagedDurationMs = 0,
@@ -1191,13 +1227,19 @@ class VoiceChangerPipeline(
         }
     }
 
-    /** 开始将缓存好的变声语音条按实时节拍 0ms 灌入 `r_submix`。 */
+    /** 开始将缓存好的变声语音条按实时节拍灌入 `r_submix`。 */
     fun startInjectStagedClip(triggeredByTargetApp: Boolean = false) {
         if (modeFlow.value != VoiceMode.AI_CHANGE) return
+        val curState = _metrics.value.stagedState
+        if (curState == StagedClipState.INJECTING ||
+            curState == StagedClipState.RECORDING ||
+            curState == StagedClipState.SYNTHESIZING
+        ) {
+            return
+        }
         val clip = stagedClip ?: return
         val pcm = clip.pcm24k
         if (pcm.isEmpty()) return
-        if (_metrics.value.stagedState == StagedClipState.INJECTING) return
 
         stagedPreviewPlayer?.stopImmediately()
         stagedPreviewPlayer = null
@@ -1265,6 +1307,7 @@ class VoiceChangerPipeline(
                     if (stagedClip?.clipId != clip.clipId) return@launch
                     stagedLastStableState = StagedClipState.DONE
                     stagedCompletedNaturally = true
+                    activeInjectTargetUid = 0
                     _metrics.update {
                         it.copy(
                             stagedState = StagedClipState.DONE,
@@ -1292,6 +1335,7 @@ class VoiceChangerPipeline(
         onClearQueue()
         monitorPlayer.flush()
         synchronized(stagedLock) {
+            activeInjectTargetUid = 0
             val clip = stagedClip
             val nextState = when {
                 rearmForRetry && clip != null -> StagedClipState.READY
@@ -1317,13 +1361,35 @@ class VoiceChangerPipeline(
     }
 
     /** 响应子进程感知到的白名单目标 App 录音状态变化（零 Hook `AudioRecordingCallback`）。 */
-    fun onTargetRecordingChanged(recording: Boolean, ambiguousMultipleTargets: Boolean = false) {
+    fun onTargetRecordingChanged(
+        recording: Boolean,
+        ambiguousMultipleTargets: Boolean = false,
+        targetUid: Int = 0,
+    ) {
         val settings = settingsFlow.value
         if (settings.sceneMode != SceneMode.RECORD_SEND) return
         if (modeFlow.value != VoiceMode.AI_CHANGE) return
 
         val curState = _metrics.value.stagedState
         if (recording) {
+            if (curState == StagedClipState.INJECTING) {
+                // R01：灌入途中若出现第二个白名单应用同时开麦，或录音目标 UID 发生替换，立即中止灌入并解除自动待发防串台
+                val uidSwitched = activeInjectTargetUid > 0 && targetUid > 0 && targetUid != activeInjectTargetUid
+                if (ambiguousMultipleTargets || uidSwitched) {
+                    Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=$ambiguousMultipleTargets prevUid=$activeInjectTargetUid newUid=$targetUid")
+                    stopInjectStagedClip(rearmForRetry = false)
+                    _metrics.update {
+                        it.copy(
+                            lastError = if (ambiguousMultipleTargets) {
+                                "灌入途中检测到多个白名单应用同时开麦，已中止灌入防串台（草稿已保留）"
+                            } else {
+                                "灌入途中检测到录音目标应用变更，已中止本次灌入（草稿已保留）"
+                            },
+                        )
+                    }
+                }
+                return
+            }
             if (curState == StagedClipState.READY) {
                 // A04 通用保护：同时检测到两个及以上白名单应用都在录音时暂停自动灌入防串台，单一应用保持原顺手体验
                 if (ambiguousMultipleTargets) {
@@ -1333,6 +1399,7 @@ class VoiceChangerPipeline(
                     }
                     return
                 }
+                activeInjectTargetUid = targetUid
                 startInjectStagedClip(triggeredByTargetApp = true)
             }
         } else {
@@ -1896,6 +1963,10 @@ class VoiceChangerPipeline(
         ttsWorkerJob = null
         playbackWorkerJob?.cancel()
         playbackWorkerJob = null
+        synchronized(stagedLock) {
+            activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
+            activeInjectTargetUid = 0
+        }
         ttsPool.close()
         monitorPlayer.release()
         val clip = stagedClip
@@ -1948,5 +2019,7 @@ class VoiceChangerPipeline(
         private const val MAX_STAGED_PCM_BYTES = PCM_24K_BYTES_PER_SEC * 60 // 最长 60 秒语音条
         /** 同配置代次内相邻回合的有界等待上限：正常抖动严格 1->2 保序，超时自动跳过绝不倒播。 */
         internal const val SAME_EPOCH_ORDER_WAIT_MS = 1_800L
+        /** R06：后句已在排队时，对未开播的不完整旧流最多等待 2.5s，避免旧流卡死阻塞新句播放。 */
+        private const val LIVE_STALLED_TURN_TIMEOUT_MS = 2_500L
     }
 }

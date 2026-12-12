@@ -106,6 +106,7 @@ class PhantomMcpToolExecutor(
                     .put("remote_target_lang", settings.remoteTargetLang)
                     .put("remote_speak_translation", settings.remoteSpeakTranslation)
                     .put("remote_mute_original_voice", settings.remoteMuteOriginalVoice)
+                    .put("remote_original_muted", runtime.telemetry.remoteOriginalMuted)
                     .put("remote_capture_ready", runtime.telemetry.remoteCaptureReady)
                     .put("last_latency_ms", runtime.metrics.lastTranslationLatencyMs)
                     .apply {
@@ -492,15 +493,29 @@ class PhantomMcpToolExecutor(
             )
         }
 
-        if (requestedVoice.isNotEmpty()) {
-            val voicePatch = applySettingsPatch(JSONObject().put("voice", requestedVoice), allowEarMonitorWhenStopped = false)
-            if (voicePatch.isError) return voicePatch
-        }
-
         val running = PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
         when (action) {
             "clear" -> {
-                if (running) VoiceChangerService.clearStagedClip(context)
+                if (!running) {
+                    return McpToolCallResult(text = "变声引擎当前未运行，无需清空缓存语音条。")
+                }
+                val hadClip = PhantomRuntimeHub.snapshot.value.metrics.stagedHasClip
+                VoiceChangerService.clearStagedClip(context)
+                if (hadClip) {
+                    val clearDeadline = System.currentTimeMillis() + 600L
+                    while (System.currentTimeMillis() < clearDeadline) {
+                        val cur = PhantomRuntimeHub.snapshot.value.metrics
+                        if (!cur.stagedHasClip && cur.stagedState == StagedClipState.IDLE) break
+                        delay(30)
+                    }
+                    val after = PhantomRuntimeHub.snapshot.value.metrics
+                    if (after.stagedHasClip || after.stagedState != StagedClipState.IDLE) {
+                        return McpToolCallResult(
+                            text = "已发出清空指令，但尚未确认旧语音条解除待发（当前状态：${after.stagedState.name.lowercase()}），请稍后调用 get_status 复核。",
+                            isError = true,
+                        )
+                    }
+                }
                 return McpToolCallResult(text = "已清空当前缓存的变声语音条。")
             }
             "rearm" -> {
@@ -548,19 +563,33 @@ class PhantomMcpToolExecutor(
             }
         }
 
-        // action == "synthesize"
+        // action == "synthesize"：先完成全部参数/密钥/模式校验再落盘修改全局音色（修复 R09/R07）
         val text = args.optString("text", "").trim()
         if (text.isEmpty()) {
             return McpToolCallResult(text = "请提供要合成的 text 文本内容。", isError = true)
         }
-        val settings = settingsStore.current()
-        val ttsConfig = settings.effectiveTtsConfig()
+        val currentSettings = settingsStore.current()
+        val ttsConfig = currentSettings.effectiveTtsConfig()
         if (!ttsConfig.isConfigured()) {
             return McpToolCallResult(
                 text = "尚未在幻声AI「设置 → 豆包语音服务」填写火山引擎 API Key。",
                 isError = true,
             )
         }
+        if (running) {
+            val snapNow = PhantomRuntimeHub.snapshot.value
+            if (snapNow.mode != VoiceMode.AI_CHANGE) {
+                return McpToolCallResult(
+                    text = "当前处于 ${snapNow.mode.name.lowercase()} 模式，请先切回 ai_change 后再合成语音条。",
+                    isError = true,
+                )
+            }
+        }
+        if (requestedVoice.isNotEmpty()) {
+            val voicePatch = applySettingsPatch(JSONObject().put("voice", requestedVoice), allowEarMonitorWhenStopped = false)
+            if (voicePatch.isError) return voicePatch
+        }
+        val settings = settingsStore.current()
         val voiceName = DoubaoVoicePresets.displayName(settings.speakerId, settings.customVoices)
 
         // 若引擎正在运行：切到「录音发送」并等待音色/场景同步到位后再合成，防止竞态复用旧音色或误判旧缓存
@@ -575,8 +604,15 @@ class PhantomMcpToolExecutor(
                 if (snap.speakerId == settings.speakerId && snap.sceneMode == SceneMode.RECORD_SEND) break
                 delay(30)
             }
+            val syncedSnap = PhantomRuntimeHub.snapshot.value
+            if (syncedSnap.mode != VoiceMode.AI_CHANGE || syncedSnap.sceneMode != SceneMode.RECORD_SEND) {
+                return McpToolCallResult(
+                    text = "引擎未处于「录音发送 + AI 变声」就绪态，已拒绝发起合成。",
+                    isError = true,
+                )
+            }
 
-            val beforeMetrics = PhantomRuntimeHub.snapshot.value.metrics
+            val beforeMetrics = syncedSnap.metrics
             val prevReqSeq = beforeMetrics.stagedRequestSeq
             val prevClipId = beforeMetrics.stagedClipId
 
@@ -624,10 +660,12 @@ class PhantomMcpToolExecutor(
                 }
                 delay(100)
             }
-            // 超时后主动取消在途合成，防止工具已报错后后台仍悄悄落定成 READY 自动灌入（修复 E01）
-            VoiceChangerService.cancelRecordClip(context)
+            // R07：仅当本次请求已确认被服务分配序号时才按该序号精准取消，绝不盲发全局取消误杀用户刚发起的新录音！
+            if (assignedReqSeq > 0L) {
+                VoiceChangerService.cancelRecordClip(context, expectedReqSeq = assignedReqSeq)
+            }
             return McpToolCallResult(
-                text = "语音条合成等待超时并已中止本次待发，请稍后调用 get_status 检查状态或重试。",
+                text = "语音条合成等待超时，请稍后调用 get_status 检查状态或重试。",
                 isError = true,
             )
         }
@@ -897,13 +935,29 @@ class PhantomMcpToolExecutor(
                 for (i in 0 until removeArr.length()) {
                     val token = removeArr.optString(i, "").trim()
                     if (token.isEmpty()) continue
-                    val matchedPkg = nextTargets.firstOrNull { it.equals(token, ignoreCase = true) }
-                        ?: installedApps.firstOrNull {
-                            it.packageName in nextTargets &&
-                                (it.label.equals(token, ignoreCase = true) || it.label.contains(token, ignoreCase = true))
-                        }?.packageName
-                    if (matchedPkg != null && nextTargets.remove(matchedPkg)) {
-                        changes.add("白名单移除 $matchedPkg")
+                    // R09：与添加路径对齐，精确包名/精确名称优先；模糊命中多个目标时拒绝猜测并给出候选列表
+                    val exactPkg = nextTargets.firstOrNull { it.equals(token, ignoreCase = true) }
+                    if (exactPkg != null) {
+                        nextTargets.remove(exactPkg)
+                        changes.add("白名单移除 $exactPkg")
+                        continue
+                    }
+                    val exactLabels = installedApps.filter {
+                        it.packageName in nextTargets && it.label.equals(token, ignoreCase = true)
+                    }
+                    val candidates = exactLabels.ifEmpty {
+                        installedApps.filter {
+                            it.packageName in nextTargets && it.label.contains(token, ignoreCase = true)
+                        }
+                    }
+                    if (candidates.size > 1) {
+                        val pkgs = candidates.take(4).joinToString(" / ") { "${it.label}(${it.packageName})" }
+                        rejectedApps.add("移除 $token（命中多个白名单应用存在歧义，请改传精确包名：$pkgs）")
+                    } else if (candidates.size == 1) {
+                        val pkg = candidates.first().packageName
+                        if (nextTargets.remove(pkg)) {
+                            changes.add("白名单移除 $pkg")
+                        }
                     }
                 }
             }

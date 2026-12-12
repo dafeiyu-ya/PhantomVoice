@@ -178,8 +178,10 @@ class FloatingOverlayController(
     // 面板纯 GPU VSync 形变状态（0..1，全程不触碰 orbWindow！）
     private var morphXTarget = 0f
     private var morphX = 0f
+    private var morphXOpening = true
     private var morphYTarget = 0f
     private var morphY = 0f
+    private var morphYOpening = true
     private var animLoopRunning = false
     private var lastMorphNs = 0L
 
@@ -245,16 +247,26 @@ class FloatingOverlayController(
             val dtMs = ((now - lastMorphNs) / 1_000_000f).coerceIn(1f, 48f)
             lastMorphNs = now
 
-            // 1. 水平展开/收起（关闭时若抽屉仍开着，先快速收纵向再收水平）
+            // 1. 水平展开/收起（关闭时若抽屉仍开着，先快速收纵向再收水平；中途反向按当前视觉进度无缝换算曲线起点，消除跳变）
             val effectiveXTarget = if (morphXTarget == 0f && morphY > 0.25f) 1f else morphXTarget
+            val nextXOpening = effectiveXTarget >= morphX
+            if (nextXOpening != morphXOpening && morphX > 0.001f && morphX < 0.999f) {
+                morphX = remapMorphForDirectionChange(morphX, wasOpening = morphXOpening, nowOpening = nextXOpening)
+            }
+            morphXOpening = nextXOpening
             morphX = stepTowards(morphX, effectiveXTarget, dtMs, openMs = 230f, closeMs = 175f)
 
             // 2. 纵向抽屉展开/收起
             val effectiveYTarget = if (morphYTarget > 0f && morphX < 0.55f) 0f else morphYTarget
+            val nextYOpening = effectiveYTarget >= morphY
+            if (nextYOpening != morphYOpening && morphY > 0.001f && morphY < 0.999f) {
+                morphY = remapMorphForDirectionChange(morphY, wasOpening = morphYOpening, nowOpening = nextYOpening)
+            }
+            morphYOpening = nextYOpening
             morphY = stepTowards(morphY, effectiveYTarget, dtMs, openMs = 210f, closeMs = 155f)
 
-            val easedX = easeMorph(morphX, opening = effectiveXTarget >= morphX)
-            val easedY = easeMorph(morphY, opening = effectiveYTarget >= morphY)
+            val easedX = easeMorph(morphX, opening = morphXOpening)
+            val easedY = easeMorph(morphY, opening = morphYOpening)
 
             applyPanelMorphFrame(body, easedX, easedY)
 
@@ -2395,9 +2407,6 @@ class FloatingOverlayController(
         }
     }
 
-    private fun easeMorph(t: Float, opening: Boolean): Float =
-        if (opening) 1f - (1f - t).pow(3) else t * t
-
     private fun makeSegItem(label: String, onClick: () -> Unit): TextView =
         TextView(context).apply {
             text = label
@@ -2528,6 +2537,26 @@ class FloatingOverlayController(
 
         @Volatile
         private var cachedOrbLogo: Bitmap? = null
+
+        internal fun easeMorph(t: Float, opening: Boolean): Float {
+            val c = t.coerceIn(0f, 1f)
+            return if (opening) 1f - (1f - c).pow(3) else c * c
+        }
+
+        /**
+         * 悬浮球展开/收起中途反向时的视觉连续性换算（修复 R15/D02）：
+         * 保持原有开合曲线与手感不变，仅将原曲线下的当前视觉值反算为新曲线起点，消除反向首帧跳变。
+         */
+        internal fun remapMorphForDirectionChange(t: Float, wasOpening: Boolean, nowOpening: Boolean): Float {
+            val clamped = t.coerceIn(0f, 1f)
+            if (wasOpening == nowOpening || clamped <= 0f || clamped >= 1f) return clamped
+            val visual = easeMorph(clamped, opening = wasOpening).coerceIn(0f, 1f)
+            return if (nowOpening) {
+                (1.0 - Math.cbrt((1f - visual).toDouble())).toFloat().coerceIn(0f, 1f)
+            } else {
+                kotlin.math.sqrt(visual.toDouble()).toFloat().coerceIn(0f, 1f)
+            }
+        }
 
         /** 后台线程预解码悬浮球头像，避免 show() 时阻塞 UI 主线程导致启动动画掉帧。 */
         fun preloadLogo(context: Context): Bitmap? {

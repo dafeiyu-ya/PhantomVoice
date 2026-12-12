@@ -1579,8 +1579,9 @@ class CoreIntegrationAndSecurityTest {
                     // consume
                 }
                 if (n == 2) {
-                    // 第 2 次成功：应清零连续失败计数
+                    // 第 2 次真正产出可播译文音频：清零连续失败计数
                     onTranslatedSubtitle("恢复正常")
+                    onTranslatedAudio24k(ByteArray(4800) { 4 })
                     onTranslatedAudioSentenceEnd()
                 } else {
                     throw IOException("模拟断网_$n")
@@ -1628,6 +1629,211 @@ class CoreIntegrationAndSecurityTest {
             withTimeout(2500L) { restored.await() }
             assertEquals("C01：连续 2 次下行失败必须触发一次自动恢复原声", 1, restoreReasons.size)
         } finally {
+            remoteCh.close()
+            remotePipe.stop()
+            scope.cancel()
+        }
+    }
+
+    /**
+     * Audit 3.0 回归：
+     * - R01（P0）：灌入途中出现第二个白名单目标或目标 UID 替换时，必须立即中止灌入、停止后续出块、不触发完成震动且解除 READY；
+     * - R03（P1）：灌入途中主动闭麦再解除闭麦，旧稿不得重新自动待发；
+     * - R04（P1）：清空语音条后 liveSubtitle 与 lastSpokenClause 一并清空；
+     * - R07（P1）：带过期 expectedReqSeq 的取消指令绝不能误取消新发起的录音。
+     */
+    @Test
+    fun audit3_R01_R03_R04_R07_midInjectConflictAbortsMuteDisarmsClearWipesSubtitleAndScopedCancel() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(PhantomSettings(sceneMode = SceneMode.RECORD_SEND))
+        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
+        val chunkCount = AtomicInteger(0)
+        val doneCount = AtomicInteger(0)
+
+        val pipe = VoiceChangerPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = { chunkCount.incrementAndGet() },
+            onInject16k = {},
+            onClearQueue = {},
+            onStagedInjectComplete = { doneCount.incrementAndGet() },
+            ttsStreamOverride = { _, _, _, onAudio24k ->
+                // 1 秒 PCM（25 个 40ms 块）
+                onAudio24k(ByteArray(48_000) { 6 })
+            },
+            asrStreamOverride = { _, audioFrames, _, _, _, _ ->
+                for (ignored in audioFrames) {
+                    // keep recording active until explicitly finished/cancelled
+                }
+            },
+        )
+        val micCh = Channel<ByteArray>(capacity = 32)
+        pipe.start(micCh)
+        try {
+            // 1. R01：单目标 A(10100) 开始灌入中途突然引入第二个目标 -> 必须立刻中止、无完成回调、解除 READY
+            pipe.synthesizeTextClip("PRIVATE-R01")
+            withTimeout(2000L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.READY) delay(15L)
+            }
+            chunkCount.set(0)
+            doneCount.set(0)
+            pipe.onTargetRecordingChanged(recording = true, ambiguousMultipleTargets = false, targetUid = 10100)
+            withTimeout(1000L) {
+                while (chunkCount.get() < 4) delay(15L)
+            }
+            pipe.onTargetRecordingChanged(recording = true, ambiguousMultipleTargets = true, targetUid = 10100)
+            delay(120L)
+            val countAfterAbort = chunkCount.get()
+            assertEquals("R01：中途冲突必须解除 READY 退回 DONE 保留稿", StagedClipState.DONE, pipe.metrics.value.stagedState)
+            assertFalse("R01：冲突中止绝不能标为自然灌完", pipe.metrics.value.stagedCompletedNaturally)
+            assertEquals("R01：冲突中止绝不能触发完成震动", 0, doneCount.get())
+            delay(250L)
+            assertEquals("R01：中止后不得继续输出新块", countAfterAbort, chunkCount.get())
+            // 2 -> 1 回到单目标也不得自动补播
+            pipe.onTargetRecordingChanged(recording = true, ambiguousMultipleTargets = false, targetUid = 10200)
+            delay(120L)
+            assertEquals(countAfterAbort, chunkCount.get())
+
+            // 2. R03：主动闭麦中断灌入，解除闭麦后不得自动回到 READY
+            assertTrue(pipe.rearmStagedClip())
+            chunkCount.set(0)
+            pipe.onTargetRecordingChanged(recording = true, ambiguousMultipleTargets = false, targetUid = 10100)
+            withTimeout(1000L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.INJECTING) delay(15L)
+            }
+            modeFlow.value = VoiceMode.MUTE
+            delay(120L)
+            modeFlow.value = VoiceMode.AI_CHANGE
+            delay(120L)
+            assertEquals("R03：闭麦中断后再解除闭麦必须保持 DONE（需手动再备）", StagedClipState.DONE, pipe.metrics.value.stagedState)
+            val afterMuteChunks = chunkCount.get()
+            pipe.onTargetRecordingChanged(recording = true, ambiguousMultipleTargets = false, targetUid = 10100)
+            delay(120L)
+            assertEquals("R03：未手动再备不得自动重发旧稿", afterMuteChunks, chunkCount.get())
+
+            // 3. R04：清空语音条必须同步清空 liveSubtitle 与 lastSpokenClause
+            pipe.clearStagedClip()
+            assertEquals("", pipe.metrics.value.stagedText)
+            assertEquals("", pipe.metrics.value.liveSubtitle)
+            assertEquals("", pipe.metrics.value.lastSpokenClause)
+
+            // 4. R07：带过期 expectedReqSeq 的取消绝不能杀掉正在进行的新录音
+            val staleSeq = pipe.metrics.value.stagedRequestSeq
+            pipe.startRecordClip()
+            withTimeout(1000L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.RECORDING) delay(15L)
+            }
+            pipe.cancelRecordOrInject(expectedReqSeq = staleSeq)
+            delay(80L)
+            assertEquals("R07：过期取消指令不得打断新录音", StagedClipState.RECORDING, pipe.metrics.value.stagedState)
+            val activeSeq = pipe.metrics.value.stagedRequestSeq
+            pipe.cancelRecordOrInject(expectedReqSeq = activeSeq)
+            assertEquals(StagedClipState.IDLE, pipe.metrics.value.stagedState)
+        } finally {
+            micCh.close()
+            pipe.stop()
+            scope.cancel()
+        }
+    }
+
+    /**
+     * Audit 3.0 回归：
+     * - R02（P0）：开启「屏蔽对方原声（仅听译文）」时，若连续 2 轮只有译文字幕却没有可播语音（或出字幕后报错），
+     *   字幕成功绝不能清零语音失败计数，必须自动触发 onDownlinkUnusable 恢复原声；
+     * - R05（P1）：第 2 回合刚出原文 src-2、译文尚未到达时，translatedSubtitle 必须清空，绝不短暂拼出 src-2 + tr-1。
+     */
+    @Test
+    fun audit3_R02_R05_subtitleSuccessDoesNotMaskAudioFailureAndNewTurnClearsStaleTranslation() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                remoteListenEnabled = true,
+                remoteSpeakTranslation = true,
+                remoteMuteOriginalVoice = true,
+                endpointSilenceMs = 300,
+            ),
+        )
+        val restoreReasons = java.util.Collections.synchronizedList(ArrayList<String>())
+        val restored = CompletableDeferred<Unit>()
+        val turn2SrcSeen = CompletableDeferred<Unit>()
+        val releaseTurn2Tr = CompletableDeferred<Unit>()
+        val callIndex = AtomicInteger(0)
+
+        val ast = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                val n = callIndex.incrementAndGet()
+                for (ignored in audioFrames16k) {
+                    // consume
+                }
+                if (n == 1) {
+                    // 回合 1：仅出字幕无音频（失败 #1）
+                    onSourceSubtitle("src-1")
+                    onTranslatedSubtitle("tr-1")
+                    onTranslatedAudioSentenceEnd()
+                } else {
+                    // 回合 2：先出 src-2 并挂起译文以检验 R05 中间帧；随后出字幕仍无音频（连续失败 #2 -> 必须触发 R02 恢复！）
+                    onSourceSubtitle("src-2")
+                    turn2SrcSeen.complete(Unit)
+                    releaseTurn2Tr.await()
+                    onTranslatedSubtitle("tr-2")
+                    onTranslatedAudioSentenceEnd()
+                }
+            }
+        }
+
+        val remotePipe = RemoteTranslationPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            headsetConnectedFlow = MutableStateFlow(true),
+            onDownlinkUnusable = { reason ->
+                restoreReasons.add(reason)
+                restored.complete(Unit)
+            },
+            liveInterpret2Engine = ast,
+        )
+        val remoteCh = Channel<ByteArray>(capacity = 512)
+        remotePipe.start(remoteCh)
+        try {
+            val speech = ByteArray(640) { i -> if (i % 2 == 0) 0 else 10 }
+            val silence = ByteArray(640)
+
+            // 回合 1（字幕有 tr-1，但 0 字节可播音频 -> 失败 #1）
+            repeat(4) { remoteCh.send(speech) }
+            repeat(38) { remoteCh.send(silence) }
+            withTimeout(2000L) {
+                while (remotePipe.metrics.value.translatedSubtitle != "tr-1") delay(15L)
+            }
+            delay(100L)
+            assertEquals(0, restoreReasons.size)
+
+            // 回合 2：等待 src-2 出现、tr-2 尚未放行，核查中间帧绝不出现 src-2 + tr-1
+            repeat(4) { remoteCh.send(speech) }
+            repeat(38) { remoteCh.send(silence) }
+            withTimeout(2000L) { turn2SrcSeen.await() }
+            delay(60L)
+            assertEquals("src-2", remotePipe.metrics.value.sourceSubtitle)
+            assertEquals("R05：新回合原文到达后必须立即清掉上一句旧译文", "", remotePipe.metrics.value.translatedSubtitle)
+
+            // 放行回合 2 译文字幕（仍 0 音频 -> 连续 2 轮无声必须触发 R02 自动恢复原声）
+            releaseTurn2Tr.complete(Unit)
+            withTimeout(2500L) { restored.await() }
+            assertEquals("R02：字幕正常但连续 2 轮无语音必须触发自动恢复原声", 1, restoreReasons.size)
+        } finally {
+            releaseTurn2Tr.complete(Unit)
             remoteCh.close()
             remotePipe.stop()
             scope.cancel()

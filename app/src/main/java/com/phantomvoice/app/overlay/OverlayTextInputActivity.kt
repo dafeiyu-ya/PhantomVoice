@@ -485,34 +485,43 @@ class OverlayTextInputActivity : ComponentActivity() {
             editText.hint = "请先输入或粘贴需要变声的文字…"
             return
         }
-        val text = if (rawText.length > MAX_TEXT_LENGTH) rawText.take(MAX_TEXT_LENGTH) else rawText
-        // 提交时实时核对最新运行时状态（避免输入期间引擎已停止、来电退让、切离录发或处于闭麦时丢稿，修复 D04）
+        // R08：超出 1500 字上限直接提示并保留完整原稿，绝不静默截断（防止劈裂末尾 emoji 或丢字）
+        if (rawText.length > MAX_TEXT_LENGTH) {
+            savedDraft = rawText
+            titleView.text = "字数超限（${rawText.length}/$MAX_TEXT_LENGTH），请精简后再合成"
+            return
+        }
+        // 提交时实时核对最新运行时状态（避免输入期间引擎已停止、来电退让、切离录发或非 AI 模式时丢稿，修复 D04/R08）
         val snap = PhantomRuntimeHub.snapshot.value
         if (snap.runState != EngineRunState.RUNNING) {
             engineRunning = false
             syncEngineStateUi()
-            savedDraft = text
+            savedDraft = rawText
             titleView.text = "引擎未运行 · 草稿已保留"
             return
         }
         if (snap.sceneMode != SceneMode.RECORD_SEND) {
-            savedDraft = text
+            savedDraft = rawText
             titleView.text = "请先切回「录音发送」场景"
             return
         }
-        if (snap.mode == VoiceMode.MUTE) {
-            savedDraft = text
-            titleView.text = "当前已闭麦 · 请先解除闭麦再合成"
+        if (snap.mode != VoiceMode.AI_CHANGE) {
+            savedDraft = rawText
+            titleView.text = if (snap.mode == VoiceMode.MUTE) {
+                "当前已闭麦 · 请先解除闭麦再合成"
+            } else {
+                "当前非 AI 变声模式 · 请切回 AI 变声再合成"
+            }
             return
         }
         val intent = Intent(this, VoiceChangerService::class.java).apply {
             action = VoiceChangerService.ACTION_SYNTHESIZE_TEXT
-            putExtra(VoiceChangerService.EXTRA_TEXT, text)
+            putExtra(VoiceChangerService.EXTRA_TEXT, rawText)
         }
-        val dispatched = runCatching { startService(intent) }.isSuccess
-        if (!dispatched) {
-            savedDraft = text
-            titleView.text = "提交失败 · 草稿已保留，请重试"
+        val startedComponent = runCatching { startService(intent) }.getOrNull()
+        if (startedComponent == null) {
+            savedDraft = rawText
+            titleView.text = "提交未受理 · 草稿已保留，请重试"
             return
         }
         // 仅确认服务已受理后再清空草稿并收起浮卡

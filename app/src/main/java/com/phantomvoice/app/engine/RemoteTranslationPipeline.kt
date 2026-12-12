@@ -91,6 +91,7 @@ class RemoteTranslationPipeline(
     private val configEpoch = AtomicLong(0L)
     private val turnSeqCounter = AtomicLong(0L)
     private val highestCommittedTurnSeq = AtomicLong(0L)
+    private val lastSubtitleSourceTurnSeq = AtomicLong(0L)
     private val subtitleEventSeq = AtomicLong(0L)
     private val consecutiveFailureCount = AtomicInteger(0)
     private val turnOrderLock = Any()
@@ -187,6 +188,9 @@ class RemoteTranslationPipeline(
                                 recordDownlinkSuccess()
                                 remoteVoicePlayer.write24kMono(fullPcm)
                                 Log.i(TAG, "REMOTE_SPEAK_FULL_EMIT bytes=${fullPcm.size} chars=${item.text.length}")
+                            } else {
+                                // R02：方舟译文合成返回 0 字节可播音频，记为一次播报失败
+                                recordDownlinkFailure("译文语音合成返回为空")
                             }
                         }
                     } catch (te: TimeoutCancellationException) {
@@ -467,6 +471,9 @@ class RemoteTranslationPipeline(
                 }
                 var orderAwaited = false
                 var latestSrcForTurn = ""
+                var translatedSubtitleSeen = false
+                var audioDeliveredInTurn = false
+                var turnThrewError = false
                 fun ensureRemoteOrderReady(): Boolean {
                     if (!orderAwaited) {
                         orderAwaited = true
@@ -487,6 +494,8 @@ class RemoteTranslationPipeline(
                             headsetConnectedFlow.value &&
                             pcm.isNotEmpty()
                         ) {
+                            audioDeliveredInTurn = true
+                            recordDownlinkSuccess()
                             remoteVoicePlayer.write24kMono(pcm)
                         }
                     },
@@ -502,10 +511,12 @@ class RemoteTranslationPipeline(
                             if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
                             latestSrcForTurn = src
                             if (!ensureRemoteOrderReady()) return@runSession
+                            // R05：按实际展示的源文本回合号判断新回合，首次写入新回合原文即清上一句旧译文，同句增量不闪烁
+                            val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = src,
-                                    translatedSubtitle = if (it.sourceSubtitle != src && it.translatedSubtitle.isNotEmpty() && turnSeq > highestCommittedTurnSeq.get()) "" else it.translatedSubtitle,
+                                    translatedSubtitle = if (isNewSubtitleTurn) "" else it.translatedSubtitle,
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
@@ -513,7 +524,12 @@ class RemoteTranslationPipeline(
                         onTranslatedSubtitle = { tr ->
                             if (turnEpoch != configEpoch.get() || tr.isEmpty()) return@runSession
                             if (!ensureRemoteOrderReady()) return@runSession
-                            recordDownlinkSuccess()
+                            translatedSubtitleSeen = true
+                            lastSubtitleSourceTurnSeq.set(turnSeq)
+                            // R02：仅听译文（屏蔽原声）模式下，纯字幕成功不得清零语音播报连续失败计数
+                            if (!settingsFlow.value.remoteMuteOriginalVoice) {
+                                recordDownlinkSuccess()
+                            }
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = if (latestSrcForTurn.isNotEmpty()) latestSrcForTurn else it.sourceSubtitle,
@@ -526,7 +542,6 @@ class RemoteTranslationPipeline(
                         onTranslatedAudio24k = { pcm24k ->
                             if (turnEpoch != configEpoch.get() || pcm24k.isEmpty()) return@runSession
                             if (!ensureRemoteOrderReady()) return@runSession
-                            recordDownlinkSuccess()
                             if (settingsFlow.value.remoteSpeakTranslation &&
                                 headsetConnectedFlow.value
                             ) {
@@ -542,6 +557,7 @@ class RemoteTranslationPipeline(
                         },
                     )
                 } catch (te: TimeoutCancellationException) {
+                    turnThrewError = true
                     astPrebuffer.reset()
                     if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         Log.w(TAG, "REMOTE_AST2_TIMEOUT: ${te.message}")
@@ -554,9 +570,11 @@ class RemoteTranslationPipeline(
                         recordDownlinkFailure("同传连接超时")
                     }
                 } catch (ce: CancellationException) {
+                    turnThrewError = true
                     astPrebuffer.reset()
                     throw ce
                 } catch (t: Throwable) {
+                    turnThrewError = true
                     astPrebuffer.reset()
                     if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
@@ -572,6 +590,10 @@ class RemoteTranslationPipeline(
                     myTurnDone.countDown()
                     if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         astPrebuffer.finish()
+                        // R02：同传 s2s 模式下本回合收到了译文字幕却全程未产出可播音频，记为一次语音播报失败
+                        if (!turnThrewError && mode == "s2s" && translatedSubtitleSeen && !audioDeliveredInTurn) {
+                            recordDownlinkFailure("同传仅返回字幕未返回可播语音")
+                        }
                     } else {
                         astPrebuffer.reset()
                     }
@@ -647,7 +669,11 @@ class RemoteTranslationPipeline(
                     if (turnEpoch != configEpoch.get() || !claimOrCheckRemoteTurnOrder(turnSeq)) continue
                     res.onSuccess { trText ->
                         if (trText.isNotEmpty() && turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
-                            recordDownlinkSuccess()
+                            // R02：方舟路径下仅字幕成功不得清零语音播报失败计数（等 speakWorker 实际播报成功再清零）
+                            if (!settingsFlow.value.remoteMuteOriginalVoice) {
+                                recordDownlinkSuccess()
+                            }
+                            lastSubtitleSourceTurnSeq.set(turnSeq)
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = srcClause,
@@ -689,9 +715,11 @@ class RemoteTranslationPipeline(
                     onPreview = { text ->
                         val cleaned = text.trim()
                         if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get() && cleaned.isNotEmpty()) {
+                            val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = cleaned,
+                                    translatedSubtitle = if (isNewSubtitleTurn) "" else it.translatedSubtitle,
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
@@ -701,9 +729,11 @@ class RemoteTranslationPipeline(
                         val cleaned = clause.trim()
                         if (cleaned.isEmpty() || turnEpoch != configEpoch.get()) return@runAsrStream
                         if (turnSeq >= highestCommittedTurnSeq.get()) {
+                            val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = cleaned,
+                                    translatedSubtitle = if (isNewSubtitleTurn) "" else it.translatedSubtitle,
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
@@ -779,6 +809,7 @@ class RemoteTranslationPipeline(
     private fun invalidateAllTurns() {
         configEpoch.incrementAndGet()
         highestCommittedTurnSeq.set(0L)
+        lastSubtitleSourceTurnSeq.set(0L)
         consecutiveFailureCount.set(0)
         synchronized(turnOrderLock) {
             lastTurnDone?.countDown()

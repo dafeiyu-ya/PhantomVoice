@@ -114,6 +114,12 @@ class VoiceChangerService : Service() {
     private var lastTargetRecording: Boolean = false
 
     @Volatile
+    private var lastTargetRecUid: Int = 0
+
+    @Volatile
+    private var lastTargetRecCount: Int = 0
+
+    @Volatile
     private var foregroundActive: Boolean = false
 
     @Volatile
@@ -307,7 +313,8 @@ class VoiceChangerService : Service() {
                 return START_STICKY
             }
             ACTION_RECORD_CANCEL -> {
-                pipeline?.cancelRecordOrInject()
+                val expectedSeq = intent.getLongExtra(EXTRA_EXPECTED_REQ_SEQ, 0L)
+                pipeline?.cancelRecordOrInject(expectedSeq)
                 return START_STICKY
             }
             ACTION_SYNTHESIZE_TEXT -> {
@@ -987,6 +994,8 @@ class VoiceChangerService : Service() {
             )
             pipeline = pipe
             lastTargetRecording = false
+            lastTargetRecUid = 0
+            lastTargetRecCount = 0
             pipe.start(mic?.frames ?: host.micFrames)
             remotePipe.start(host.remotePlaybackFrames)
 
@@ -1078,11 +1087,20 @@ class VoiceChangerService : Service() {
                         promoteToRunningIfReady()
                     }
                     val prevRec = lastTargetRecording
-                    if (t.targetRecording != prevRec || (t.targetRecording && t.activeTargetRecCount > 1)) {
+                    val prevUid = lastTargetRecUid
+                    val prevCount = lastTargetRecCount
+                    // R01：不仅比对布尔录音态，同时感知目标 UID 切换与录音应用数增减（如 A->B 或 1->2），实时下发防串台
+                    if (t.targetRecording != prevRec ||
+                        t.recordingTargetUid != prevUid ||
+                        t.activeTargetRecCount != prevCount
+                    ) {
                         lastTargetRecording = t.targetRecording
+                        lastTargetRecUid = t.recordingTargetUid
+                        lastTargetRecCount = t.activeTargetRecCount
                         pipe.onTargetRecordingChanged(
                             recording = t.targetRecording,
                             ambiguousMultipleTargets = t.activeTargetRecCount > 1,
+                            targetUid = t.recordingTargetUid,
                         )
                     }
                     // C01 兜底：若当前正在屏蔽对方原声，但运行期音频内录轨失效，立即自动恢复对方原声防持续失声
@@ -1620,6 +1638,7 @@ class VoiceChangerService : Service() {
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_SCENE_MODE = "extra_scene_mode"
         const val EXTRA_TEXT = "extra_text"
+        const val EXTRA_EXPECTED_REQ_SEQ = "extra_expected_req_seq"
 
         fun start(context: Context) {
             val intent = Intent(context, VoiceChangerService::class.java).setAction(ACTION_START)
@@ -1653,8 +1672,13 @@ class VoiceChangerService : Service() {
             runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_FINISH)) }
         }
 
-        fun cancelRecordClip(context: Context) {
-            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_CANCEL)) }
+        fun cancelRecordClip(context: Context, expectedReqSeq: Long = 0L) {
+            val intent = Intent(context, VoiceChangerService::class.java)
+                .setAction(ACTION_RECORD_CANCEL)
+            if (expectedReqSeq > 0L) {
+                intent.putExtra(EXTRA_EXPECTED_REQ_SEQ, expectedReqSeq)
+            }
+            runCatching { context.startService(intent) }
         }
 
         fun synthesizeTextClip(context: Context, text: String) {
