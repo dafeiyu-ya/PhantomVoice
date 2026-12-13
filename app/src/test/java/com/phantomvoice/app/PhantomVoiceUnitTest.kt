@@ -1307,4 +1307,36 @@ class PhantomVoiceUnitTest {
             ),
         )
     }
+
+    @Test
+    fun dualCaptureArbitratorRoutesGameMediaWhenCommIdleAndPrioritizesCommDuringVoip() {
+        val arb = com.phantomvoice.app.bridge.DualCaptureSourceArbitrator(
+            commActiveRmsThreshold = 40,
+            commPriorityHoldMs = 2_500L,
+        )
+
+        // 1. 王者荣耀等游戏场景：通话纯回环轨（comm）持续静音（RMS=0），媒体/游戏只读轨必须 100% 放行，绝不失聪
+        assertFalse(arb.shouldEmitCommFrame(commRms = 0, nowMs = 1_000L))
+        assertTrue(arb.shouldEmitMediaFrame(nowMs = 1_000L))
+        assertFalse(arb.shouldEmitCommFrame(commRms = 12, nowMs = 1_500L))
+        assertTrue(arb.shouldEmitMediaFrame(nowMs = 1_500L))
+
+        // 2. 微信/QQ/Discord 语音通话触发（comm RMS >= 40）：通话轨立即接管，媒体轨让出防叠帧或游戏音效污染
+        assertTrue(arb.shouldEmitCommFrame(commRms = 680, nowMs = 2_000L))
+        assertFalse(arb.shouldEmitMediaFrame(nowMs = 2_020L))
+
+        // 3. 通话句尾停顿 1.0s（仍在 2.5s 保持窗内）：继续由通话轨送出尾段静默帧让 VAD 干脆收句
+        assertTrue(arb.shouldEmitCommFrame(commRms = 0, nowMs = 3_000L))
+        assertFalse(arb.shouldEmitMediaFrame(nowMs = 3_000L))
+
+        // 4. 超过 2.5s 静默后切回游戏：通话轨让出，媒体/游戏只读轨无缝恢复驱动
+        assertFalse(arb.shouldEmitCommFrame(commRms = 0, nowMs = 4_600L))
+        assertTrue(arb.shouldEmitMediaFrame(nowMs = 4_600L))
+
+        // 5. 关闭内录重置后立即恢复默认状态
+        assertTrue(arb.shouldEmitCommFrame(commRms = 500, nowMs = 5_000L))
+        arb.reset()
+        assertFalse(arb.shouldEmitCommFrame(commRms = 0, nowMs = 5_100L))
+        assertTrue(arb.shouldEmitMediaFrame(nowMs = 5_100L))
+    }
 }

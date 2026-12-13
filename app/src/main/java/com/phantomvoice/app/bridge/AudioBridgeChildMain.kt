@@ -330,6 +330,8 @@ object AudioBridgeChildMain {
         val injectorTrackRef = AtomicReference<AudioTrack?>(null)
         val micRecordRef = AtomicReference<AudioRecord?>(null)
         val remoteRecordRef = AtomicReference<AudioRecord?>(null)
+        val remoteMediaRecordRef = AtomicReference<AudioRecord?>(null)
+        val dualCaptureArbitrator = DualCaptureSourceArbitrator()
         val remoteRecLock = Any()
         val remoteCaptureReadyFlag = AtomicBoolean(false)
         val remoteOriginalMutedFlag = AtomicBoolean(false)
@@ -397,6 +399,7 @@ object AudioBridgeChildMain {
             }
             runCatching { micRecordRef.get()?.stop() }
             runCatching { remoteRecordRef.get()?.stop() }
+            runCatching { remoteMediaRecordRef.get()?.stop() }
             closeTransport()
         }
 
@@ -499,18 +502,31 @@ object AudioBridgeChildMain {
                 updateActiveTargetRecording(audioManager.activeRecordingConfigurations, pushOnChange = false)
             }
 
-            // 先初始化第二条白名单播放回环捕获轨：
-            // 若用户开启了「屏蔽对方原声（纯 ROUTE_FLAG_LOOP_BACK）」但内录轨未能初始化，
-            // 必须立即撤销纯回环并降级回 LOOP_BACK_AND_RENDER，绝不让对方通话原声变成静音黑洞。
+            // 先初始化白名单播放回环捕获轨（方案 A：底层解耦播报与消原声）：
+            // - 当需要消通话原声（muteRemoteCommVoice=true）时，优先在单条 AudioPolicy 中并发挂载双路内录：
+            //   Mix 2A（USAGE_VOICE_COMMUNICATION + 纯 ROUTE_FLAG_LOOP_BACK）负责微信/QQ/Discord 消原声；
+            //   Mix 2B（USAGE_GAME/MEDIA/UNKNOWN + ROUTE_FLAG_LOOP_BACK_AND_RENDER）负责王者荣耀等游戏保留原声并照常捕获语音；
+            // - 若个别系统拒绝 3 轨并发或任一内录轨初始化失败，绝不降级成“仅抓通话轨的半盲模式”，而是立刻安全回退为
+            //   单路全 4 轨只读捕获（LOOP_BACK_AND_RENDER，remoteOriginalMuted=false），确保游戏与聊天始终能抓到声音！
             var activePolicy = policyHandleRef.get()
                 ?: throw IllegalStateException("AudioPolicy missing before start")
-            var effectiveMuteRemote = muteRemoteCommVoice
+            var effectiveMuteRemote = muteRemoteCommVoice && activePolicy.hasDualCaptureMixes()
             var remoteRecord = runCatching { activePolicy.createAudioRecordSink(ctx) }.getOrNull()
-            if (remoteRecord == null || remoteRecord.state != AudioRecord.STATE_INITIALIZED) {
+            var remoteMediaRecord = if (effectiveMuteRemote) {
+                runCatching { activePolicy.createSecondaryMediaRecordSink(ctx) }.getOrNull()
+            } else {
+                null
+            }
+            val primaryOk = remoteRecord != null && remoteRecord.state == AudioRecord.STATE_INITIALIZED
+            val secondaryOk = !effectiveMuteRemote ||
+                (remoteMediaRecord != null && remoteMediaRecord.state == AudioRecord.STATE_INITIALIZED)
+            if (!primaryOk || !secondaryOk) {
                 runCatching { remoteRecord?.release() }
+                runCatching { remoteMediaRecord?.release() }
                 remoteRecord = null
+                remoteMediaRecord = null
                 if (muteRemoteCommVoice) {
-                    System.err.println("PV_BRIDGE_WARN: 屏蔽对方原声内录轨初始化失败，已自动降级恢复对方原声路由")
+                    System.err.println("PV_BRIDGE_WARN: 双路通话消原声内录轨初始化未完全就绪，已安全回退全 4 轨只读捕获（保留原声防游戏失声）")
                     effectiveMuteRemote = false
                     runCatching { activePolicy.unregister(audioManager) }
                     activePolicy = registerWhitelistAudioPolicy(ctx, audioManager, targetUids, muteRemoteCommVoice = false)
@@ -524,6 +540,9 @@ object AudioBridgeChildMain {
             }
             if (remoteRecord != null) {
                 remoteRecordRef.set(remoteRecord)
+                if (remoteMediaRecord != null) {
+                    remoteMediaRecordRef.set(remoteMediaRecord)
+                }
                 remoteCaptureReadyFlag.set(true)
                 remoteOriginalMutedFlag.set(effectiveMuteRemote)
             } else {
@@ -634,94 +653,146 @@ object AudioBridgeChildMain {
                 error = if (vipResult || a11yApplied.get()) "" else "concurrency_boost_fallback",
             )
 
-            // 白名单目标应用播放音轨捕获线程（仅在宿主启用听对方字幕时才启动录音并回传 16kHz PCM，平时零 CPU/功耗）
-            val remoteCaptureThread = if (remoteCaptureReadyFlag.get()) {
-                Thread({
-                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-                    val rec = remoteRecordRef.get() ?: return@Thread
-                    val readBuf = ShortArray(INJECT_CHUNK_FRAMES * INJECT_CHANNELS) // 20ms @ 48kHz stereo = 1920 shorts
-                    var recordingNow = false
-                    var consecutiveReadErrs = 0
-                    while (running.get()) {
-                        val want = remoteCaptureActive.get()
-                        if (!want) {
-                            consecutiveReadErrs = 0
-                            if (recordingNow) {
-                                synchronized(remoteRecLock) {
-                                    runCatching { rec.stop() }
+            // 白名单目标应用播放音轨捕获线程（仅在宿主启用听对方时启动录音并回传 16kHz PCM，平时零 CPU/功耗）：
+            // - 单路模式：1 个采集线程直出全部 4 轨（LOOP_BACK_AND_RENDER）；
+            // - 双路分流模式：通话纯回环轨（comm）与游戏/媒体只读轨（media）并行读取，经 DualCaptureSourceArbitrator
+            //   按实时活跃度 1× 节拍仲裁输出，微信自动消原声、王者照样抓语音出字幕播译文！
+            fun spawnRemoteCaptureThread(
+                threadName: String,
+                rec: AudioRecord,
+                localDownsampler: PcmDownsamplerTo16kMono,
+                isPrimaryCommTrack: Boolean,
+                dualMode: Boolean,
+            ): Thread = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+                val readBuf = ShortArray(INJECT_CHUNK_FRAMES * INJECT_CHANNELS) // 20ms @ 48kHz stereo = 1920 shorts
+                var recordingNow = false
+                var consecutiveReadErrs = 0
+                while (running.get()) {
+                    val want = remoteCaptureActive.get()
+                    if (!want) {
+                        consecutiveReadErrs = 0
+                        if (recordingNow) {
+                            synchronized(remoteRecLock) {
+                                runCatching { rec.stop() }
+                            }
+                            recordingNow = false
+                        }
+                        try {
+                            Thread.sleep(40)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    if (!recordingNow) {
+                        val ok = synchronized(remoteRecLock) {
+                            if (!remoteCaptureActive.get() || !running.get()) {
+                                false
+                            } else {
+                                runCatching {
+                                    rec.startRecording()
+                                    true
+                                }.getOrDefault(false)
+                            }
+                        }
+                        if (!ok) {
+                            consecutiveReadErrs++
+                            if (consecutiveReadErrs >= 10) {
+                                if (isPrimaryCommTrack || !dualMode) {
+                                    remoteCaptureReadyFlag.set(false)
                                 }
-                                recordingNow = false
+                                break
                             }
                             try {
-                                Thread.sleep(40)
+                                Thread.sleep(150)
                             } catch (_: InterruptedException) {
                                 break
                             }
                             continue
                         }
-                        if (!recordingNow) {
-                            val ok = synchronized(remoteRecLock) {
-                                if (!remoteCaptureActive.get() || !running.get()) {
-                                    false
-                                } else {
-                                    runCatching {
-                                        rec.startRecording()
-                                        true
-                                    }.getOrDefault(false)
-                                }
-                            }
-                            if (!ok) {
-                                consecutiveReadErrs++
-                                if (consecutiveReadErrs >= 10) {
-                                    remoteCaptureReadyFlag.set(false)
-                                    break
-                                }
-                                try {
-                                    Thread.sleep(150)
-                                } catch (_: InterruptedException) {
-                                    break
-                                }
-                                continue
-                            }
-                            consecutiveReadErrs = 0
-                            recordingNow = true
-                        }
-                        val readShorts = runCatching {
-                            rec.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
-                        }.getOrDefault(-1)
-                        if (readShorts <= 0) {
-                            if (!running.get()) break
-                            if (!remoteCaptureActive.get()) {
-                                recordingNow = false
-                                consecutiveReadErrs = 0
-                            } else {
-                                consecutiveReadErrs++
-                                if (consecutiveReadErrs >= 20) {
-                                    remoteCaptureReadyFlag.set(false)
-                                    break
-                                }
-                                try {
-                                    Thread.sleep(30)
-                                } catch (_: InterruptedException) {
-                                    break
-                                }
-                            }
-                            continue
-                        }
                         consecutiveReadErrs = 0
-                        val pcm16k = downsampler.stereo48kToMono16kLe(readBuf, readShorts)
-                        if (pcm16k.isNotEmpty() && remoteCaptureActive.get()) {
+                        recordingNow = true
+                    }
+                    val readShorts = runCatching {
+                        rec.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
+                    }.getOrDefault(-1)
+                    if (readShorts <= 0) {
+                        if (!running.get()) break
+                        if (!remoteCaptureActive.get()) {
+                            recordingNow = false
+                            consecutiveReadErrs = 0
+                        } else {
+                            consecutiveReadErrs++
+                            if (consecutiveReadErrs >= 20) {
+                                if (isPrimaryCommTrack || !dualMode) {
+                                    remoteCaptureReadyFlag.set(false)
+                                }
+                                break
+                            }
+                            try {
+                                Thread.sleep(30)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                        continue
+                    }
+                    consecutiveReadErrs = 0
+                    val pcm16k = localDownsampler.stereo48kToMono16kLe(readBuf, readShorts)
+                    if (pcm16k.isNotEmpty() && remoteCaptureActive.get()) {
+                        val shouldSend = if (!dualMode) {
+                            true
+                        } else if (isPrimaryCommTrack) {
+                            val rms = PcmMath.computeRmsPcm16Le(pcm16k)
+                            dualCaptureArbitrator.shouldEmitCommFrame(rms, System.currentTimeMillis())
+                        } else {
+                            dualCaptureArbitrator.shouldEmitMediaFrame(System.currentTimeMillis())
+                        }
+                        if (shouldSend) {
                             runCatching {
                                 sendFrame(AudioBridgeProtocol.TYPE_REMOTE_PLAYBACK_PCM_16K, pcm16k)
                             }
                         }
                     }
-                    if (recordingNow) {
-                        runCatching { rec.stop() }
-                    }
-                }, "pv-remote-capture").apply {
-                    isDaemon = true
-                    start()
+                }
+                if (recordingNow) {
+                    runCatching { rec.stop() }
+                }
+            }, threadName).apply {
+                isDaemon = true
+                start()
+            }
+
+            val hasDualRemoteCapture = remoteCaptureReadyFlag.get() && remoteMediaRecordRef.get() != null
+            val remoteCaptureThread = if (remoteCaptureReadyFlag.get()) {
+                val primaryRec = remoteRecordRef.get()
+                if (primaryRec != null) {
+                    spawnRemoteCaptureThread(
+                        threadName = if (hasDualRemoteCapture) "pv-remote-cap-comm" else "pv-remote-capture",
+                        rec = primaryRec,
+                        localDownsampler = downsampler,
+                        isPrimaryCommTrack = true,
+                        dualMode = hasDualRemoteCapture,
+                    )
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            val remoteMediaCaptureThread = if (hasDualRemoteCapture) {
+                val mediaRec = remoteMediaRecordRef.get()
+                if (mediaRec != null) {
+                    spawnRemoteCaptureThread(
+                        threadName = "pv-remote-cap-media",
+                        rec = mediaRec,
+                        localDownsampler = PcmDownsamplerTo16kMono(),
+                        isPrimaryCommTrack = false,
+                        dualMode = true,
+                    )
+                } else {
+                    null
                 }
             } else {
                 null
@@ -768,10 +839,12 @@ object AudioBridgeChildMain {
                     AudioBridgeProtocol.TYPE_SET_REMOTE_CAPTURE -> {
                         val on = frame.payload.isNotEmpty() && frame.payload[0].toInt() != 0
                         val prev = remoteCaptureActive.getAndSet(on)
-                        // 关闭内录时立即 stop() 唤醒阻塞在 READ_BLOCKING 的采集线程，毫秒级释放音频焦点
+                        // 关闭内录时立即 stop() 唤醒阻塞在 READ_BLOCKING 的采集线程，毫秒级释放音频焦点并重置仲裁状态
                         if (prev && !on) {
+                            dualCaptureArbitrator.reset()
                             synchronized(remoteRecLock) {
                                 runCatching { remoteRecordRef.get()?.stop() }
+                                runCatching { remoteMediaRecordRef.get()?.stop() }
                             }
                         }
                     }
@@ -790,9 +863,12 @@ object AudioBridgeChildMain {
             micCaptureThread?.join(400)
             remoteCaptureThread?.interrupt()
             remoteCaptureThread?.join(400)
+            remoteMediaCaptureThread?.interrupt()
+            remoteMediaCaptureThread?.join(400)
         } finally {
             running.set(false)
             remoteCaptureActive.set(false)
+            dualCaptureArbitrator.reset()
             cleanupSystemPolicies()
             recCallback?.let { cb -> runCatching { audioManager.unregisterAudioRecordingCallback(cb) } }
             recCallback = null
@@ -809,6 +885,9 @@ object AudioBridgeChildMain {
             val remoteRecToRelease = remoteRecordRef.getAndSet(null)
             runCatching { remoteRecToRelease?.stop() }
             runCatching { remoteRecToRelease?.release() }
+            val remoteMediaRecToRelease = remoteMediaRecordRef.getAndSet(null)
+            runCatching { remoteMediaRecToRelease?.stop() }
+            runCatching { remoteMediaRecToRelease?.release() }
             closeTransport()
             stdinWatcher?.interrupt()
             callGuard.interrupt()
@@ -898,9 +977,11 @@ object AudioBridgeChildMain {
         private val policyObj: Any,
         private val injectorMixObj: Any,
         private val captureMixObj: Any?,
+        private val secondaryMediaCaptureMixObj: Any?,
         private val policyCls: Class<*>,
         private val mixCls: Class<*>,
     ) {
+        fun hasDualCaptureMixes(): Boolean = captureMixObj != null && secondaryMediaCaptureMixObj != null
         @SuppressLint("MissingPermission", "WrongConstant")
         fun createAudioTrackSource(ctx: Context): AudioTrack {
             val primaryErr = runCatching {
@@ -961,8 +1042,15 @@ object AudioBridgeChildMain {
         }
 
         @SuppressLint("MissingPermission")
-        fun createAudioRecordSink(ctx: Context): AudioRecord? {
-            val cap = captureMixObj ?: return null
+        fun createAudioRecordSink(ctx: Context): AudioRecord? = createAudioRecordSinkForMix(ctx, captureMixObj)
+
+        @SuppressLint("MissingPermission")
+        fun createSecondaryMediaRecordSink(ctx: Context): AudioRecord? =
+            createAudioRecordSinkForMix(ctx, secondaryMediaCaptureMixObj)
+
+        @SuppressLint("MissingPermission")
+        private fun createAudioRecordSinkForMix(ctx: Context, targetMixObj: Any?): AudioRecord? {
+            val cap = targetMixObj ?: return null
             val primary = runCatching {
                 val m = policyCls.getMethod("createAudioRecordSink", mixCls)
                 m.invoke(policyObj, cap) as? AudioRecord
@@ -1086,11 +1174,14 @@ object AudioBridgeChildMain {
         mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(injMixBuilder, routeFlagLoopBack)
         val injectorMix = mixBuilderCls.getMethod("build").invoke(injMixBuilder)!!
 
-        // Mix 2（可选）：白名单目标应用播放音轨回环捕获
-        // - 默认 LOOP_BACK_AND_RENDER：耳机照常听原声，同时供实时翻译字幕/播报使用；
-        // - 用户显式开启「屏蔽对方原声（仅听译文）」时：仅拦截 USAGE_VOICE_COMMUNICATION 通话轨并改用纯 ROUTE_FLAG_LOOP_BACK，
-        //   屏蔽对方原声防叠音，同时绝不静音游戏音效与媒体音轨！
-        val captureMix = runCatching {
+        // 下行白名单播放音轨回环捕获（方案 A 底层解耦：绝不为了消通话原声而放弃游戏/媒体音轨捕获！）：
+        // - 当 muteRemoteCommVoice=true：并发注册两条独立下轨：
+        //   * Mix 2A（USAGE_VOICE_COMMUNICATION + ROUTE_FLAG_LOOP_BACK）：拦截并静音微信/QQ/Discord 对方通话原声；
+        //   * Mix 2B（USAGE_GAME + USAGE_MEDIA + USAGE_UNKNOWN + ROUTE_FLAG_LOOP_BACK_AND_RENDER）：保留游戏音效与原声播放，
+        //     同时捕获王者荣耀/和平精英等走媒体/游戏轨输出的队友语音，彻底解决游戏内字幕与播报双失灵；
+        // - 若个别系统拒绝 3 轨并发，自动安全回退为单条全 4 轨只读捕获（allUsageCaptureMix，LOOP_BACK_AND_RENDER），
+        //   优先保证所有应用 100% 抓得到声音、出得了字幕、播得出译文。
+        fun buildPlayersCaptureMix(usages: IntArray, routeFlags: Int): Any? = runCatching {
             val capRuleBuilder = ruleBuilderCls.getConstructor().newInstance()
             ruleBuilderCls.getMethod("setTargetMixRole", Int::class.javaPrimitiveType)
                 .invoke(capRuleBuilder, mixRolePlayers)
@@ -1098,17 +1189,7 @@ object AudioBridgeChildMain {
                 ruleBuilderCls.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType)
                     .invoke(capRuleBuilder, true)
             }
-            val allowedUsages = if (muteRemoteCommVoice) {
-                intArrayOf(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-            } else {
-                intArrayOf(
-                    AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                    AudioAttributes.USAGE_GAME,
-                    AudioAttributes.USAGE_MEDIA,
-                    AudioAttributes.USAGE_UNKNOWN,
-                )
-            }
-            for (usage in allowedUsages) {
+            for (usage in usages) {
                 val attr = AudioAttributes.Builder().setUsage(usage).build()
                 addRuleMethod.invoke(capRuleBuilder, attr, ruleMatchUsage)
             }
@@ -1123,31 +1204,64 @@ object AudioBridgeChildMain {
                 .build()
             val capMixBuilder = mixBuilderCls.getConstructor(ruleCls).newInstance(capRule)
             mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(capMixBuilder, capFormat)
-            val capRouteFlags = if (muteRemoteCommVoice) routeFlagLoopBack else routeFlagLoopBackAndRender
-            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(capMixBuilder, capRouteFlags)
+            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(capMixBuilder, routeFlags)
             mixBuilderCls.getMethod("build").invoke(capMixBuilder)
         }.getOrNull()
 
-        fun registerWith(includeCapture: Boolean): PolicyHandle? {
+        val allUsages = intArrayOf(
+            AudioAttributes.USAGE_VOICE_COMMUNICATION,
+            AudioAttributes.USAGE_GAME,
+            AudioAttributes.USAGE_MEDIA,
+            AudioAttributes.USAGE_UNKNOWN,
+        )
+        val nonCommUsages = intArrayOf(
+            AudioAttributes.USAGE_GAME,
+            AudioAttributes.USAGE_MEDIA,
+            AudioAttributes.USAGE_UNKNOWN,
+        )
+        val dualCommMix = if (muteRemoteCommVoice) {
+            buildPlayersCaptureMix(intArrayOf(AudioAttributes.USAGE_VOICE_COMMUNICATION), routeFlagLoopBack)
+        } else {
+            null
+        }
+        val dualMediaMix = if (muteRemoteCommVoice) {
+            buildPlayersCaptureMix(nonCommUsages, routeFlagLoopBackAndRender)
+        } else {
+            null
+        }
+        val allUsageCaptureMix = buildPlayersCaptureMix(allUsages, routeFlagLoopBackAndRender)
+
+        fun registerWith(primaryCap: Any?, secondaryCap: Any?): PolicyHandle? {
             val pb = policyBuilderCls.getConstructor(Context::class.java).newInstance(ctx)
             policyBuilderCls.getMethod("setLooper", Looper::class.java).invoke(pb, Looper.getMainLooper())
             policyBuilderCls.getMethod("addMix", mixCls).invoke(pb, injectorMix)
-            val usedCap = if (includeCapture && captureMix != null) {
-                policyBuilderCls.getMethod("addMix", mixCls).invoke(pb, captureMix)
-                captureMix
-            } else {
-                null
+            if (primaryCap != null) {
+                policyBuilderCls.getMethod("addMix", mixCls).invoke(pb, primaryCap)
+            }
+            if (secondaryCap != null) {
+                policyBuilderCls.getMethod("addMix", mixCls).invoke(pb, secondaryCap)
             }
             val policy = policyBuilderCls.getMethod("build").invoke(pb)!!
             val regCode = AudioManager::class.java
                 .getMethod("registerAudioPolicy", policyCls)
                 .invoke(am, policy) as Int
-            return if (regCode == 0) PolicyHandle(policy, injectorMix, usedCap, policyCls, mixCls) else null
+            return if (regCode == 0) {
+                PolicyHandle(policy, injectorMix, primaryCap, secondaryCap, policyCls, mixCls)
+            } else {
+                null
+            }
         }
 
-        // 优先注册双 Mix（注入 + 白名单播放内录）；若个别系统策略拒绝双 Mix，则自动安全回退纯注入 Mix，绝不影响变声主链路
-        return (if (captureMix != null) runCatching { registerWith(includeCapture = true) }.getOrNull() else null)
-            ?: registerWith(includeCapture = false)
+        // 注册优先级：
+        // 1) 若开启通话消原声：优先 3 轨并发（注入 + 通话纯回环 + 游戏媒体只读回环）；
+        // 2) 回退 2 轨全量只读（注入 + 全 4 轨 LOOP_BACK_AND_RENDER），绝不为了消原声而放弃游戏音轨；
+        // 3) 最终兜底纯注入 1 轨，绝不影响上行变声主链路。
+        if (muteRemoteCommVoice && dualCommMix != null && dualMediaMix != null) {
+            runCatching { registerWith(dualCommMix, dualMediaMix) }.getOrNull()?.let { return it }
+            System.err.println("PV_BRIDGE_WARN: 3 轨并发 AudioPolicy 注册未通过，自动回退全 4 轨只读捕获")
+        }
+        return (if (allUsageCaptureMix != null) runCatching { registerWith(allUsageCaptureMix, null) }.getOrNull() else null)
+            ?: registerWith(null, null)
             ?: throw IllegalStateException("registerAudioPolicy failed")
     }
 
