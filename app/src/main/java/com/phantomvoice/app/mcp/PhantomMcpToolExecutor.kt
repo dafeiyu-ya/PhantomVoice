@@ -499,9 +499,11 @@ class PhantomMcpToolExecutor(
                 if (!running) {
                     return McpToolCallResult(text = "变声引擎当前未运行，无需清空缓存语音条。")
                 }
-                val hadClip = PhantomRuntimeHub.snapshot.value.metrics.stagedHasClip
+                val before = PhantomRuntimeHub.snapshot.value.metrics
+                // C02：首次合成尚未落盘（stagedHasClip=false 但 stagedState=SYNTHESIZING/RECORDING）时也必须等待清空生效确认
+                val needsClearConfirm = before.stagedHasClip || before.stagedState != StagedClipState.IDLE
                 VoiceChangerService.clearStagedClip(context)
-                if (hadClip) {
+                if (needsClearConfirm) {
                     val clearDeadline = System.currentTimeMillis() + 600L
                     while (System.currentTimeMillis() < clearDeadline) {
                         val cur = PhantomRuntimeHub.snapshot.value.metrics
@@ -615,20 +617,22 @@ class PhantomMcpToolExecutor(
             val beforeMetrics = syncedSnap.metrics
             val prevReqSeq = beforeMetrics.stagedRequestSeq
             val prevClipId = beforeMetrics.stagedClipId
+            val reqToken = "mcp-${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
 
             val synthStartedAt = System.currentTimeMillis()
-            VoiceChangerService.synthesizeTextClip(context, text)
+            VoiceChangerService.synthesizeTextClip(context, text, requestToken = reqToken)
             val deadline = synthStartedAt + SYNTHESIZE_WAIT_TIMEOUT_MS
             delay(80)
             var assignedReqSeq = 0L
             while (System.currentTimeMillis() < deadline) {
                 val p = PhantomRuntimeHub.snapshot.value.metrics
-                if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq) {
+                // C01：仅按本次专属 requestToken 精准认领服务分配的序号，绝不误认用户并发发起的手动录音序号
+                if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq && p.stagedRequestToken == reqToken) {
                     assignedReqSeq = p.stagedRequestSeq
                 }
-                val targetSeq = if (assignedReqSeq > 0L) assignedReqSeq else (prevReqSeq + 1L)
-                if (p.stagedSettledSeq >= targetSeq && p.stagedRequestSeq >= targetSeq) {
-                    val isFreshReady = p.stagedRequestSeq == targetSeq &&
+                if (assignedReqSeq > 0L && p.stagedSettledSeq >= assignedReqSeq && p.stagedRequestSeq >= assignedReqSeq) {
+                    val isFreshReady = p.stagedRequestSeq == assignedReqSeq &&
+                        p.stagedRequestToken == reqToken &&
                         p.stagedState == StagedClipState.READY &&
                         p.stagedClipId > prevClipId &&
                         p.stagedText.trim() == text &&
@@ -651,7 +655,7 @@ class PhantomMcpToolExecutor(
                             structuredContent = data,
                         )
                     }
-                    val reason = if (p.stagedRequestSeq != targetSeq) {
+                    val reason = if (p.stagedRequestSeq != assignedReqSeq || p.stagedRequestToken != reqToken) {
                         "已被更新的语音条请求替代"
                     } else {
                         p.lastError.ifBlank { "语音条未就绪或已被取消（当前状态：${p.stagedState}）" }
@@ -660,12 +664,20 @@ class PhantomMcpToolExecutor(
                 }
                 delay(100)
             }
-            // R07：仅当本次请求已确认被服务分配序号时才按该序号精准取消，绝不盲发全局取消误杀用户刚发起的新录音！
+            // R07/C01：仅当本次请求已按专属 token 确认被服务受理时，才按 seq + token 精准取消，绝不误杀用户手动录音！
             if (assignedReqSeq > 0L) {
-                VoiceChangerService.cancelRecordClip(context, expectedReqSeq = assignedReqSeq)
+                VoiceChangerService.cancelRecordClip(
+                    context,
+                    expectedReqSeq = assignedReqSeq,
+                    expectedRequestToken = reqToken,
+                )
             }
             return McpToolCallResult(
-                text = "语音条合成等待超时，请稍后调用 get_status 检查状态或重试。",
+                text = if (assignedReqSeq == 0L) {
+                    "合成指令未能被引擎受理（可能已被其他操作抢占或服务正忙），请稍后重试。"
+                } else {
+                    "语音条合成等待超时，请稍后调用 get_status 检查状态或重试。"
+                },
                 isError = true,
             )
         }

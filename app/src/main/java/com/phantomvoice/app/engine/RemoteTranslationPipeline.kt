@@ -34,6 +34,7 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -68,6 +69,7 @@ class RemoteTranslationPipeline(
     private val onDownlinkUnusable: (String) -> Unit = {},
     private val textEngine: TextTranslationEngine = VolcArkTranslationEngine { settingsFlow.value.arkTranslation },
     private val liveInterpret2Engine: RealtimeSpeechTranslationEngine = VolcLiveInterpret2Engine { settingsFlow.value.effectiveLiveInterpret2Config() },
+    private val remoteVoiceWriterOverride: ((ByteArray) -> Boolean)? = null,
 ) {
     private val _metrics = MutableStateFlow(RemoteTranslationMetrics())
     val metrics: StateFlow<RemoteTranslationMetrics> = _metrics.asStateFlow()
@@ -83,9 +85,12 @@ class RemoteTranslationPipeline(
         isCommunicationMode = isCommunicationMode,
         requireHeadsetRoute = { !HeadsetAudioGuard.isTranslateSelfTestActive(settingsFlow.value) },
         onUnsafeRouteDetected = onUnsafeRouteDetected,
+        onPlaybackSuccess = { recordDownlinkSuccess() },
+        onPlaybackError = { reason -> recordDownlinkFailure(reason) },
     )
     private var mainJob: Job? = null
     private var speakWorkerJob: Job? = null
+    private var selfTestFlushObserverJob: Job? = null
     @Volatile
     private var activeSpeakTurnJob: Job? = null
     private val activeTurnJobs = Collections.synchronizedSet(HashSet<Job>())
@@ -127,6 +132,21 @@ class RemoteTranslationPipeline(
         consecutiveFailureCount.set(0)
     }
 
+    /** B03：由实际输出层回执驱动成功/失败计数，绝不在入队前提前记成功，确保本地播放器故障时也能触发自动恢复对方原声。 */
+    private fun emitRemoteVoicePcm(pcm: ByteArray) {
+        if (pcm.isEmpty()) return
+        val override = remoteVoiceWriterOverride
+        if (override != null) {
+            if (override(pcm)) {
+                recordDownlinkSuccess()
+            } else {
+                recordDownlinkFailure("本地音频轨输出失败")
+            }
+            return
+        }
+        remoteVoicePlayer.write24kMono(pcm)
+    }
+
     private fun canSpeakRemoteNow(cfg: PhantomSettings): Boolean {
         val selfTest = HeadsetAudioGuard.isTranslateSelfTestActive(cfg)
         if (selfTest && selfTestUserSpeakingFlow.value) return false
@@ -146,6 +166,16 @@ class RemoteTranslationPipeline(
         stop()
         val sq = Channel<QueuedRemoteSpeak>(capacity = 8)
         speakQueue = sq
+
+        // A05：双机自测用户按下「我发言」瞬间立刻清空下行播报与活跃合成，不等 180ms 帧轮询
+        selfTestFlushObserverJob = scope.launch(Dispatchers.IO) {
+            selfTestUserSpeakingFlow.drop(1).collect { speakingNow ->
+                if (speakingNow && HeadsetAudioGuard.isTranslateSelfTestActive(settingsFlow.value)) {
+                    activeSpeakTurnJob?.cancel()
+                    flushVoicePlayer()
+                }
+            }
+        }
 
         speakWorkerJob = scope.launch(Dispatchers.IO) {
             for (item in sq) {
@@ -185,8 +215,7 @@ class RemoteTranslationPipeline(
                         ) {
                             val fullPcm = sentenceBuf.toByteArray()
                             if (fullPcm.isNotEmpty()) {
-                                recordDownlinkSuccess()
-                                remoteVoicePlayer.write24kMono(fullPcm)
+                                emitRemoteVoicePcm(fullPcm)
                                 Log.i(TAG, "REMOTE_SPEAK_FULL_EMIT bytes=${fullPcm.size} chars=${item.text.length}")
                             } else {
                                 // R02：方舟译文合成返回 0 字节可播音频，记为一次播报失败
@@ -496,6 +525,7 @@ class RemoteTranslationPipeline(
                 }
                 var orderAwaited = false
                 var latestSrcForTurn = ""
+                var sentenceEndedInTurn = false
                 var translatedSubtitleSeen = false
                 var audioDeliveredInTurn = false
                 var turnThrewError = false
@@ -519,8 +549,7 @@ class RemoteTranslationPipeline(
                             pcm.isNotEmpty()
                         ) {
                             audioDeliveredInTurn = true
-                            recordDownlinkSuccess()
-                            remoteVoicePlayer.write24kMono(pcm)
+                            emitRemoteVoicePcm(pcm)
                         }
                     },
                 )
@@ -535,12 +564,16 @@ class RemoteTranslationPipeline(
                             if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
                             latestSrcForTurn = src
                             if (!ensureRemoteOrderReady()) return@runSession
-                            // R05：按实际展示的源文本回合号判断新回合，首次写入新回合原文即清上一句旧译文，同句增量不闪烁
+                            // R05/B02：按回合号及单会话内句末边界清理上一句旧译文，杜绝同会话连说两句短暂拼成「新原文 + 旧译文」
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
+                            val clearOldTranslation = isNewSubtitleTurn || sentenceEndedInTurn
+                            if (sentenceEndedInTurn) {
+                                sentenceEndedInTurn = false
+                            }
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = src,
-                                    translatedSubtitle = if (isNewSubtitleTurn) "" else it.translatedSubtitle,
+                                    translatedSubtitle = if (clearOldTranslation) "" else it.translatedSubtitle,
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
@@ -548,6 +581,7 @@ class RemoteTranslationPipeline(
                         onTranslatedSubtitle = { tr ->
                             if (turnEpoch != configEpoch.get() || tr.isEmpty()) return@runSession
                             if (!ensureRemoteOrderReady()) return@runSession
+                            sentenceEndedInTurn = false
                             translatedSubtitleSeen = true
                             lastSubtitleSourceTurnSeq.set(turnSeq)
                             // R02：仅听译文（屏蔽原声）模式下，纯字幕成功不得清零语音播报连续失败计数
@@ -571,6 +605,7 @@ class RemoteTranslationPipeline(
                             }
                         },
                         onTranslatedAudioSentenceEnd = {
+                            sentenceEndedInTurn = true
                             if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                                 astPrebuffer.finish()
                             } else {
@@ -881,6 +916,8 @@ class RemoteTranslationPipeline(
         lastRemoteSpeechAtMs = 0L
         mainJob?.cancel()
         mainJob = null
+        selfTestFlushObserverJob?.cancel()
+        selfTestFlushObserverJob = null
         abortActiveTurn()
         speakQueue?.close()
         speakQueue = null

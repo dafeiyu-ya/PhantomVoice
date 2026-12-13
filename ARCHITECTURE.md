@@ -81,7 +81,7 @@ com.phantomvoice.app
    - 当目标 App 打开麦克风录音时，系统 AudioFlinger 自动将其输入路由到本虚拟轨，子进程持续将合成的 48kHz 立体声 PCM16（空闲期输出 -78 dBFS 舒适底噪）注入其中。
 2. **下行白名单播放内录轨（`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER` / 可选通话纯回环）**：
    - 仅在「实时翻译」且开启「听对方」时动态激活；
-   - 默认以 `LOOP_BACK_AND_RENDER` 捕获白名单目标应用的下行播放音频并保持原声正常渲染；若用户在佩戴耳机、配置完整译文密钥并开启译文播报时显式打开「屏蔽对方原声（仅听译文）」，则仅针对 `USAGE_VOICE_COMMUNICATION` 通话轨切换为纯 `ROUTE_FLAG_LOOP_BACK`（不静音游戏音效与媒体音轨），抽样为 16kHz 单声道回传宿主送入下行翻译链路；子进程通过 `remoteOriginalMuted` 回报真实策略状态，若内录轨初始化/运行期失效或下行译文连续失败 2 次，自动降级恢复对方原声防持续失声。
+   - 默认以 `LOOP_BACK_AND_RENDER` 捕获白名单目标应用的下行播放音频并保持原声正常渲染；若用户在佩戴耳机且配置完整译文密钥时开启「翻译对方声音」，则自动仅针对 `USAGE_VOICE_COMMUNICATION` 通话轨切换为纯 `ROUTE_FLAG_LOOP_BACK`（替换对方通话原声但不静音游戏音效与媒体音轨），抽样为 16kHz 单声道回传宿主送入下行翻译链路；子进程通过 `remoteOriginalMuted` 回报真实策略状态，若内录轨初始化/运行期失效、本地播放器连续写入异常或下行译文连续失败 2 次，自动降级恢复对方原声防持续失声。
 3. **系统事件感知、真实就绪与自动退让**：
    - 子进程仅在注入轨与必要物理麦就绪后才上报 `state="running"`，宿主同步使用取消安全的资源交接（防启动途中取消泄漏孤儿进程）；
    - 通过 `AudioRecordingCallback` 实时感知白名单目标应用开录/停录及同时开麦数量（驱动「录音发送」自动灌注、提前松手即时中止与多目标同时开麦防串台）；
@@ -183,7 +183,7 @@ flowchart LR
 
 ## 5. 本地回环 MCP 架构（`mcp/`）
 
-- **网络边界**：`LocalMcpHttpServer` 强制绑定 `127.0.0.1`（默认端口 `18765`），限制并发与排队连接上限；`McpProtocolRouter` 遵循 MCP 2025-11-25 规范校验 `Origin` 头（非本机源返回 `403` 防 DNS 重绑定），所有 `/mcp` 业务请求均强制常量时间校验 256-bit 随机 `Bearer Token`（Fail-Closed，`OPTIONS` 与 `/health` 为无敏感信息轻量探活）。
+- **网络边界**：`LocalMcpHttpServer` 强制绑定 `127.0.0.1`（默认端口 `18765`），限制并发与排队连接上限；`McpProtocolRouter` 遵循 MCP 2025-11-25 规范校验 `Origin` 头（非本机源返回 `403` 防 DNS 重绑定），所有 `/mcp` 业务请求均强制常量时间校验 128-bit（32 位十六进制）随机 `Bearer Token`（Fail-Closed，`OPTIONS` 与 `/health` 为无敏感信息轻量探活）。
 - **协议兼容**：`McpProtocolRouter` 同时兼容标准 Streamable HTTP MCP（JSON-RPC 2.0 `initialize` / `tools/list` / `tools/call`）与本地 AI Agent 直连发现。
 - **权限、隔离与隐私**：
   - 开放 7 个受控业务工具：`get_status`、`list_voices`、`list_target_apps`、`start_voice_changer`、`stop_voice_changer`、`update_voice_settings`、`prepare_voice_message`；
@@ -200,4 +200,4 @@ flowchart LR
   - 运行态遥测、耳机状态、字幕与引擎状态由 `PhantomRuntimeHub` 聚合为不可变 `RuntimeSnapshot`，同步驱动 Compose 主界面、悬浮球与双语字幕条。
 - **三页保活与焦点管理**：
   - `MainScreen` 采用三页保活 + `graphicsLayer` 满帧切换，配合 `MainActivity` 的 `adjustResize|stateAlwaysHidden`、`ON_STOP` / 切页 / 滑动 / 关抽屉统一失焦收键盘与 `imePadding()`，确保输入体验连贯利落。
-- **测试覆盖**：`app/src/test` 包含 **71 项**单元测试与集成回归用例（70 项离线确定性运行 + 1 项按环境变量触发的实网云端延迟冒烟测试），覆盖二进制协议负向边界、Shizuku 进程存活 Binder 异常兼容、流式起播防断粮与不完整旧流跳过、语音条事务所有权（本地校验解除旧稿、ASR 缺终包拒绝自动待发、晚提交隔离、灌入途中多目标冲突与 UID 换人即时中止、闭麦解除自动待发、清稿联动清字幕与按序精准取消）、录音发送真麦隔离、上下行跨语种与同代保序及新回合清旧译文、方舟可取消请求与 TTL 回退、12 语种 ASR `audio.language` 载荷校验、同传 2.0 `auto→zh/en`、播放器块级代次 `flush` 边界、下行仅字幕成功不掩盖播报失败及连续失败自动恢复原声、耳机实际路由守卫、悬浮球反向动画连续性、字幕错误优先展示及 MCP `Origin`/鉴权/歧义移除/回执/溢出防护。
+- **测试覆盖**：`app/src/test` 包含 **85 项**单元测试与集成回归用例（84 项离线确定性运行 + 1 项按环境变量触发的实网云端延迟冒烟测试），覆盖二进制协议负向边界、Shizuku 进程存活 Binder 异常兼容、流式起播防断粮与后句晚到 2.5s 轮询止损、双机自测半双工门控（含原声直通门控、松手不依赖新帧即时收尾、热开自测切断旧回合、轻声短句不受回声尾窗阻塞及拔耳机统一停播）、语音条事务所有权与目标应用 UID 绑定（本地校验解除旧稿、ASR 缺终包拒绝自动待发、晚提交隔离、多目标 2→1 与跨应用切换/手动停止解除自动待发、闭麦解除自动待发、清稿联动清字幕与 MCP 专属 `requestToken` 隔离取消）、录音发送真麦隔离、上下行跨语种与同代保序及同会话多句清旧译文、方舟可取消请求与 TTL 回退、12 语种 ASR `audio.language` 载荷校验、同传 2.0 `auto→zh/en`、播放器块级代次 `flush` 与输出故障回执触发自动恢复原声、耳机实际路由守卫、悬浮球反向动画连续性、诊断状态细分与字幕错误优先展示及 MCP `Origin`/鉴权/歧义移除/回执/溢出防护。

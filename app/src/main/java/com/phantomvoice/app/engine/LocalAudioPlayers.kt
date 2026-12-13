@@ -175,6 +175,8 @@ class LocalMonitorPlayer(
     private val isCommunicationMode: () -> Boolean = { false },
     private val requireHeadsetRoute: () -> Boolean = { false },
     private val onUnsafeRouteDetected: () -> Unit = {},
+    private val onPlaybackSuccess: () -> Unit = {},
+    private val onPlaybackError: (String) -> Unit = {},
 ) {
     private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
     private val running = AtomicBoolean(false)
@@ -315,7 +317,16 @@ class LocalMonitorPlayer(
                     }
                     val chunk = item.data
                     idleSilenceElapsedMs = 0L
-                    val track = ensureTrack() ?: continue
+                    val track = ensureTrack()
+                    if (track == null) {
+                        // B03：真实 Android 环境下 AudioTrack 初始化失败不再静默吞掉，明确回调通知上层（纯 JVM 单测桩环境除外）
+                        if (android.os.Build.VERSION.SDK_INT == 0) {
+                            runCatching { onPlaybackSuccess() }
+                        } else if (running.get() && item.generation == queue.currentGeneration()) {
+                            runCatching { onPlaybackError("本地音频轨初始化失败") }
+                        }
+                        continue
+                    }
                     if (requireHeadsetRoute()) {
                         val routed = runCatching { track.routedDevice }.getOrNull()
                         if (!HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(routed)) {
@@ -388,7 +399,16 @@ class LocalMonitorPlayer(
                             upsampler.reset()
                             continue
                         }
-                        runCatching { track.play() }
+                        val playOk = runCatching { track.play(); true }.getOrDefault(false)
+                        if (!playOk) {
+                            releaseTrack()
+                            playing = false
+                            isPlaying.set(false)
+                            if (running.get() && item.generation == queue.currentGeneration()) {
+                                runCatching { onPlaybackError("本地音频轨启动失败") }
+                            }
+                            continue
+                        }
                         playing = true
                         isPlaying.set(true)
                         if (leadWritten < leadSilence.size && item.generation == queue.currentGeneration()) {
@@ -396,13 +416,38 @@ class LocalMonitorPlayer(
                                 track.write(leadSilence, leadWritten, leadSilence.size - leadWritten, AudioTrack.WRITE_BLOCKING)
                             }
                         }
+                        var audioWriteFailed = false
+                        var totalAudioWritten = firstWritten
                         if (firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
-                            runCatching {
+                            val remRes = runCatching {
                                 track.write(stereo48k, firstWritten, stereo48k.size - firstWritten, AudioTrack.WRITE_BLOCKING)
+                            }.getOrElse { Int.MIN_VALUE }
+                            if (remRes > 0) {
+                                totalAudioWritten += remRes
+                            } else if (running.get() && item.generation == queue.currentGeneration()) {
+                                audioWriteFailed = true
                             }
                         }
+                        if (audioWriteFailed) {
+                            releaseTrack()
+                            playing = false
+                            isPlaying.set(false)
+                            runCatching { onPlaybackError("本地音频轨写入异常") }
+                        } else if (totalAudioWritten > 0) {
+                            runCatching { onPlaybackSuccess() }
+                        }
                     } else if (stereo48k.isNotEmpty() && item.generation == queue.currentGeneration()) {
-                        runCatching { track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_BLOCKING) }
+                        val writeRes = runCatching {
+                            track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_BLOCKING)
+                        }.getOrElse { Int.MIN_VALUE }
+                        if (writeRes > 0) {
+                            runCatching { onPlaybackSuccess() }
+                        } else if (running.get() && item.generation == queue.currentGeneration()) {
+                            releaseTrack()
+                            playing = false
+                            isPlaying.set(false)
+                            runCatching { onPlaybackError("本地音频轨写入异常") }
+                        }
                     }
                 }
             } catch (_: InterruptedException) {

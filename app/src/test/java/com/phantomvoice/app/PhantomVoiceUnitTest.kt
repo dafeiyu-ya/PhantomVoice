@@ -1259,4 +1259,52 @@ class PhantomVoiceUnitTest {
         assertTrue(sanitizedAudioOnly.remoteSpeakTranslation)
         assertTrue(sanitizedAudioOnly.remoteMuteOriginalVoice)
     }
+
+    @Test
+    fun audit4_D01_headsetDisconnectAlwaysPausesRemoteSpeakEvenInSelfTest() {
+        val selfTestWithHeadset = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteSpeakTranslation = true,
+            remoteMuteOriginalVoice = true,
+            localMonitorEnabled = true,
+            translateSelfTestEnabled = true,
+        )
+        val afterUnplug = HeadsetAudioGuard.sanitizeOnHeadsetDisconnected(selfTestWithHeadset)
+        assertTrue("拔耳机保留双机自测本身，不打断对讲态", afterUnplug.translateSelfTestEnabled)
+        assertFalse("D01：拔耳机必须暂停翻译对方声音，防止突然外放且保证与 UI 提示一致", afterUnplug.remoteSpeakTranslation)
+        assertFalse("拔耳机必须恢复对方原声通路", afterUnplug.remoteMuteOriginalVoice)
+        assertFalse("拔耳机必须关闭实时耳返防啸叫", afterUnplug.localMonitorEnabled)
+    }
+
+    @Test
+    fun audit4_D02_diagnosticsSummaryDistinguishesNonRunningStates() {
+        assertEquals(
+            "音频桥初始化中…",
+            com.phantomvoice.app.ui.formatDiagnosticsSummary(
+                runState = com.phantomvoice.app.service.EngineRunState.STARTING,
+                silenced = false,
+                targetRecording = false,
+                targetRecDevice = "-",
+            ),
+        )
+        assertEquals(
+            "蜂窝通话优先 · 已自动退让",
+            com.phantomvoice.app.ui.formatDiagnosticsSummary(
+                runState = com.phantomvoice.app.service.EngineRunState.YIELDED_FOR_CELLULAR_CALL,
+                silenced = false,
+                targetRecording = false,
+                targetRecDevice = "-",
+            ),
+        )
+        assertEquals(
+            "引擎启动异常 · 点击展开排查",
+            com.phantomvoice.app.ui.formatDiagnosticsSummary(
+                runState = com.phantomvoice.app.service.EngineRunState.ERROR,
+                silenced = false,
+                targetRecording = false,
+                targetRecDevice = "-",
+            ),
+        )
+    }
 }

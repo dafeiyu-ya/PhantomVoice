@@ -160,7 +160,7 @@ class VoiceChangerService : Service() {
             onSelectRemoteSourceLang = { code -> selectRemoteSourceLang(code) },
             onSelectRemoteTargetLang = { code -> selectRemoteTargetLang(code) },
             onTogglePreserveTimbre = { toggleLiveInterpret2PreserveTimbre() },
-            onToggleRemoteListen = { toggleRemoteListen() },
+            onToggleRemoteListen = { toggleSubtitleOverlayFromOrb() },
             onToggleSubtitleLock = { toggleSubtitleTouchLocked() },
             onSelectVoice = { speakerId -> selectVoice(speakerId) },
             onRecordPrimary = { handleOverlayRecordPrimary() },
@@ -322,16 +322,18 @@ class VoiceChangerService : Service() {
             }
             ACTION_RECORD_CANCEL -> {
                 val expectedSeq = intent.getLongExtra(EXTRA_EXPECTED_REQ_SEQ, 0L)
-                pipeline?.cancelRecordOrInject(expectedSeq)
+                val expectedToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
+                pipeline?.cancelRecordOrInject(expectedSeq, expectedToken)
                 return START_STICKY
             }
             ACTION_SYNTHESIZE_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+                val reqToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
                 if (text.isNotBlank() &&
                     settingsState.value.sceneMode == SceneMode.RECORD_SEND &&
                     settingsState.value.voiceMode == VoiceMode.AI_CHANGE
                 ) {
-                    pipeline?.synthesizeTextClip(text)
+                    pipeline?.synthesizeTextClip(text, reqToken)
                 }
                 return START_STICKY
             }
@@ -439,32 +441,42 @@ class VoiceChangerService : Service() {
         updateNotification()
     }
 
-    private fun toggleRemoteListen() {
-        val next = !settingsState.value.remoteListenEnabled
-        val nextLocked = if (!next) true else settingsState.value.subtitleOverlayTouchLocked
-        if (!next) {
-            selfTestUserSpeakingState.value = false
+    /**
+     * 悬浮球短按「字幕」（修复 A01）：
+     * - 若「听对方」未开启：同时开启「听对方 + 悬浮字幕」；
+     * - 若「听对方」已开启（含双机自测）：仅独立切换「悬浮字幕」显隐，绝不顺手关掉「听对方」或双机自测门控！
+     */
+    private fun toggleSubtitleOverlayFromOrb() {
+        val cur = settingsState.value
+        val nextListen: Boolean
+        val nextSubOverlay: Boolean
+        val nextLocked: Boolean
+        if (!cur.remoteListenEnabled) {
+            nextListen = true
+            nextSubOverlay = true
+            nextLocked = cur.subtitleOverlayTouchLocked
+        } else {
+            nextListen = true
+            nextSubOverlay = !cur.remoteSubtitleOverlayEnabled
+            nextLocked = if (!nextSubOverlay) true else cur.subtitleOverlayTouchLocked
         }
-        val hasHeadset = isHeadsetOutputConnected()
         scope.launch {
             settingsStore.update {
-                val updated = it.copy(
-                    remoteListenEnabled = next,
-                    translateSelfTestEnabled = if (!next) false else it.translateSelfTestEnabled,
+                it.copy(
+                    remoteListenEnabled = nextListen,
+                    remoteSubtitleOverlayEnabled = nextSubOverlay,
                     subtitleOverlayTouchLocked = nextLocked,
                 )
-                HeadsetAudioGuard.sanitizeSettings(updated, hasHeadset)
             }
         }
         PhantomRuntimeHub.update {
             it.copy(
-                remoteListenEnabled = next,
-                translateSelfTestEnabled = if (!next) false else it.translateSelfTestEnabled,
-                selfTestUserSpeaking = if (!next) false else it.selfTestUserSpeaking,
+                remoteListenEnabled = nextListen,
+                remoteSubtitleOverlayEnabled = nextSubOverlay,
                 subtitleOverlayTouchLocked = nextLocked,
             )
         }
-        dispatchRemoteCaptureEnabled(settingsState.value.sceneMode == SceneMode.TRANSLATE && next)
+        dispatchRemoteCaptureEnabled(cur.sceneMode == SceneMode.TRANSLATE && nextListen)
         val snap = PhantomRuntimeHub.snapshot.value
         overlayController?.render(snap)
         subtitleOverlayController?.update(snap)
@@ -640,7 +652,7 @@ class VoiceChangerService : Service() {
             StagedClipState.RECORDING -> pipe.finishRecordClip()
             StagedClipState.SYNTHESIZING -> pipe.cancelRecordOrInject()
             StagedClipState.READY -> pipe.previewStagedClip()
-            StagedClipState.INJECTING -> pipe.stopInjectStagedClip(rearmForRetry = true)
+            StagedClipState.INJECTING -> pipe.stopInjectStagedClip(rearmForRetry = false)
         }
     }
 
@@ -1250,6 +1262,7 @@ class VoiceChangerService : Service() {
         PhantomRuntimeHub.update {
             it.copy(
                 runState = EngineRunState.YIELDED_FOR_CELLULAR_CALL,
+                selfTestUserSpeaking = false,
                 remoteListeningActive = false,
                 remoteSourceSubtitle = "",
                 remoteTranslatedSubtitle = "",
@@ -1365,10 +1378,11 @@ class VoiceChangerService : Service() {
                 if (!curMonitorReset && !curRemoteSpeakOn && !curBridgeMuting) return@launch
                 if (curMonitorReset) pipeline?.flushMonitor()
                 if (curRemoteSpeakOn) remotePipeline?.flushVoicePlayer()
-                val sanitized = HeadsetAudioGuard.sanitizeSettings(curSettings, headsetConnected = false)
+                // D01：耳机真实断开一律先暂停「翻译对方声音」（含双机自测），保证音频行为、持久化配置与界面/提示 100% 一致
+                val sanitized = HeadsetAudioGuard.sanitizeOnHeadsetDisconnected(curSettings)
                 val settingsChanged = sanitized != curSettings
                 if (settingsChanged) {
-                    settingsStore.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+                    settingsStore.update { cur -> HeadsetAudioGuard.sanitizeOnHeadsetDisconnected(cur) }
                 } else if (curBridgeMuting && bridgeHost != null && !yieldedForCall) {
                     // 兜底：若配置本身未产生 diff 但音频桥仍挂着纯回环屏蔽原声，强制重建桥恢复对方原声
                     launchBridgeAndPipeline(curSettings)
@@ -1518,7 +1532,13 @@ class VoiceChangerService : Service() {
         val active = HeadsetAudioGuard.isTranslateSelfTestActive(settingsState.value) &&
             PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
         val next = speaking && active
-        if (selfTestUserSpeakingState.value == next) return
+        // A04：松手请求（speaking=false）绝不因桥重建/状态瞬变而被跳过；A05：按下瞬间立即清下行播放器防 180ms 尾音
+        if (next) {
+            remotePipeline?.flushVoicePlayer()
+        }
+        val stateChanged = selfTestUserSpeakingState.value != next
+        val snapChanged = PhantomRuntimeHub.snapshot.value.selfTestUserSpeaking != next
+        if (!stateChanged && !snapChanged) return
         selfTestUserSpeakingState.value = next
         PhantomRuntimeHub.update { it.copy(selfTestUserSpeaking = next) }
     }
@@ -1688,6 +1708,7 @@ class VoiceChangerService : Service() {
         const val EXTRA_SCENE_MODE = "extra_scene_mode"
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_EXPECTED_REQ_SEQ = "extra_expected_req_seq"
+        const val EXTRA_REQUEST_TOKEN = "extra_request_token"
         const val EXTRA_SELF_TEST_SPEAKING = "extra_self_test_speaking"
 
         fun start(context: Context) {
@@ -1722,19 +1743,25 @@ class VoiceChangerService : Service() {
             runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_RECORD_FINISH)) }
         }
 
-        fun cancelRecordClip(context: Context, expectedReqSeq: Long = 0L) {
+        fun cancelRecordClip(context: Context, expectedReqSeq: Long = 0L, expectedRequestToken: String = "") {
             val intent = Intent(context, VoiceChangerService::class.java)
                 .setAction(ACTION_RECORD_CANCEL)
             if (expectedReqSeq > 0L) {
                 intent.putExtra(EXTRA_EXPECTED_REQ_SEQ, expectedReqSeq)
             }
+            if (expectedRequestToken.isNotBlank()) {
+                intent.putExtra(EXTRA_REQUEST_TOKEN, expectedRequestToken)
+            }
             runCatching { context.startService(intent) }
         }
 
-        fun synthesizeTextClip(context: Context, text: String) {
+        fun synthesizeTextClip(context: Context, text: String, requestToken: String = "") {
             val intent = Intent(context, VoiceChangerService::class.java)
                 .setAction(ACTION_SYNTHESIZE_TEXT)
                 .putExtra(EXTRA_TEXT, text)
+            if (requestToken.isNotBlank()) {
+                intent.putExtra(EXTRA_REQUEST_TOKEN, requestToken)
+            }
             runCatching { context.startService(intent) }
         }
 

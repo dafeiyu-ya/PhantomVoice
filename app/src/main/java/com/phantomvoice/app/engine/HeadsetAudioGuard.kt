@@ -108,4 +108,20 @@ object HeadsetAudioGuard {
             remoteMuteOriginalVoice = nextMuteOriginal,
         )
     }
+
+    /**
+     * 耳机真实断开事件专用清洗（修复 D01）：
+     * - 无论是否处于双机自测，拔掉耳机一律先暂停「翻译对方声音」并恢复对方原声通路，防止声音突然从扬声器外放；
+     * - 若用户在自测下确实希望外放播报，可再手动重新点开一次。
+     */
+    fun sanitizeOnHeadsetDisconnected(settings: PhantomSettings): PhantomSettings {
+        val base = sanitizeSettings(settings, headsetConnected = false)
+        if (!base.remoteSpeakTranslation && !base.remoteMuteOriginalVoice) {
+            return base
+        }
+        return base.copy(
+            remoteSpeakTranslation = false,
+            remoteMuteOriginalVoice = false,
+        )
+    }
 }

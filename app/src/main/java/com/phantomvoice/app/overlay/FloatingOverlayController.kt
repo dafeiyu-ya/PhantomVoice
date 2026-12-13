@@ -2127,7 +2127,7 @@ class FloatingOverlayController(
             )
             langLink?.text = "${TranslationLanguages.shortPairLabel(effectiveOutSrc, effectiveOutTgt)}$langArrow"
             langLink?.setTextColor((if (languageDrawerOpen) TERRACOTTA else SAGE).toColorInt())
-            val subOn = snapshot.remoteListenEnabled
+            val subOn = snapshot.remoteListenEnabled && snapshot.remoteSubtitleOverlayEnabled
             val unlocked = subOn && !snapshot.subtitleOverlayTouchLocked
             subtitleLink?.text = if (unlocked) "移字幕" else "字幕"
             subtitleLink?.setTextColor(

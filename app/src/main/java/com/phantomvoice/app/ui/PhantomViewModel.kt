@@ -119,6 +119,9 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     private var liveInterpret2TestJob: Job? = null
     @Volatile
     private var activePreviewPlayer: SmoothPreviewPlayer? = null
+    // A04：进入双机自测前快照用户原先的静音/听对方状态，退出自测时原样还原
+    private var preSelfTestVoiceMode: VoiceMode? = null
+    private var preSelfTestRemoteListen: Boolean? = null
 
     init {
         registerHeadsetObserver()
@@ -176,13 +179,20 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun syncHeadsetConnection() {
+        val prevConnected = _headsetConnected.value
         val connected = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
         _headsetConnected.value = connected
         PhantomRuntimeHub.update { it.copy(headsetConnected = connected) }
-        // 引擎未运行时拔掉耳机也要立刻把持久化中的对方语音播报复位，保持待命态与运行态规则完全一致
+        // 引擎未运行时拔掉耳机也要立刻把持久化中的对方语音播报复位，保持待命态与运行态规则完全一致（修复 D01）
         if (!connected && PhantomRuntimeHub.snapshot.value.runState == EngineRunState.STOPPED) {
             viewModelScope.launch {
-                store.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+                store.update { cur ->
+                    if (prevConnected) {
+                        HeadsetAudioGuard.sanitizeOnHeadsetDisconnected(cur)
+                    } else {
+                        HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false)
+                    }
+                }
             }
         }
     }
@@ -557,15 +567,26 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** 切换实时翻译「单人双机自测（半双工对讲态）」：默认闭麦听对方、按住我发言防空气串音与循环互译，停机自动关闭。 */
+    /** 切换实时翻译「单人双机自测（半双工对讲态）」：默认闭麦听对方、按住我发言防空气串音与循环互译，退出时恢复开启前的静音/听对方状态。 */
     fun toggleTranslateSelfTest(): String? {
         val cur = settings.value
         val wantOn = !cur.translateSelfTestEnabled
         if (wantOn && cur.sceneMode != SceneMode.TRANSLATE) {
             return "请先切到「实时翻译」场景后开启双机自测"
         }
-        if (!wantOn && runtime.value.runState == EngineRunState.RUNNING) {
+        val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
+        if (wantOn) {
+            preSelfTestVoiceMode = cur.voiceMode
+            preSelfTestRemoteListen = cur.remoteListenEnabled
+        } else {
+            // A04：无论引擎当前处于 RUNNING 还是桥重建 STARTING，退出自测一律发一次松手清零
             VoiceChangerService.setSelfTestSpeaking(getApplication(), false)
+        }
+        val restoreMode = if (!wantOn) preSelfTestVoiceMode else null
+        val restoreListen = if (!wantOn) preSelfTestRemoteListen else null
+        if (!wantOn) {
+            preSelfTestVoiceMode = null
+            preSelfTestRemoteListen = null
         }
         updateSettings { latest ->
             if (wantOn) {
@@ -575,14 +596,20 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                     voiceMode = VoiceMode.AI_CHANGE,
                 )
             } else {
-                latest.copy(translateSelfTestEnabled = false)
+                val restored = latest.copy(
+                    translateSelfTestEnabled = false,
+                    voiceMode = restoreMode ?: latest.voiceMode,
+                    remoteListenEnabled = restoreListen ?: latest.remoteListenEnabled,
+                )
+                HeadsetAudioGuard.sanitizeSettings(restored, hasHeadset)
             }
         }
         return if (wantOn) HeadsetAudioGuard.TIP_SELF_TEST_ENABLED else HeadsetAudioGuard.TIP_SELF_TEST_DISABLED
     }
 
     fun setSelfTestSpeaking(speaking: Boolean) {
-        if (runtime.value.runState != EngineRunState.RUNNING) return
+        // A04：按下仅在 RUNNING 生效；松手必须无条件投递，绝不因桥短暂重启（STARTING）丢失松手导致一直锁死在发言态
+        if (speaking && runtime.value.runState != EngineRunState.RUNNING) return
         VoiceChangerService.setSelfTestSpeaking(getApplication(), speaking)
     }
 
@@ -657,7 +684,8 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             _translationTestStatus.value = "正在测试火山方舟翻译…"
             try {
                 val res = engine.translate(testReq)
-                _translationTestStatus.value = "连通正常 · ${res.latencyMs}ms · 译文：${res.translatedText}"
+                val pairLabel = TranslationLanguages.shortPairLabel(testReq.sourceLang, testReq.targetLang)
+                _translationTestStatus.value = "连通正常（$pairLabel）· ${res.latencyMs}ms · 译文：${res.translatedText}"
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {

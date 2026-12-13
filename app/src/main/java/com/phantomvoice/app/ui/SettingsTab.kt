@@ -1993,12 +1993,17 @@ internal fun formatDiagnosticsSummary(
     silenced: Boolean,
     targetRecording: Boolean,
     targetRecDevice: String,
-): String = when {
-    runState != EngineRunState.RUNNING -> "引擎未启动 · 待命"
-    silenced -> "静音告警 · 点击展开排查"
-    targetRecording && targetRecDevice.contains("r_submix", ignoreCase = true) -> "已接管目标录音（虚拟麦克风）"
-    targetRecording && targetRecDevice.isNotBlank() && targetRecDevice != "-" -> "目标开麦中 · $targetRecDevice"
-    else -> "链路正常 · 等待目标应用开麦"
+): String = when (runState) {
+    EngineRunState.STOPPED -> "引擎未启动 · 待命"
+    EngineRunState.STARTING -> "音频桥初始化中…"
+    EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "蜂窝通话优先 · 已自动退让"
+    EngineRunState.ERROR -> "引擎启动异常 · 点击展开排查"
+    EngineRunState.RUNNING -> when {
+        silenced -> "静音告警 · 点击展开排查"
+        targetRecording && targetRecDevice.contains("r_submix", ignoreCase = true) -> "已接管目标录音（虚拟麦克风）"
+        targetRecording && targetRecDevice.isNotBlank() && targetRecDevice != "-" -> "目标开麦中 · $targetRecDevice"
+        else -> "链路正常 · 等待目标应用开麦"
+    }
 }
 
 internal fun formatVirtualTrackDiagLabel(

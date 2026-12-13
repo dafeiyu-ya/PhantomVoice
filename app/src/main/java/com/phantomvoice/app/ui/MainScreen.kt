@@ -1265,7 +1265,7 @@ private fun ConsoleTab(
         -1f
     }
 
-    val selfTestActive = isTranslate && settings.translateSelfTestEnabled
+    val selfTestActive = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
     val selfTestSpeaking = selfTestActive && runtime.selfTestUserSpeaking
 
     val heroTitle = when {

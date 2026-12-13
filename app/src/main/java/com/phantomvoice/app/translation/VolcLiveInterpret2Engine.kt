@@ -549,6 +549,9 @@ class VolcLiveInterpret2Engine(
                                         currentTrans = finalTrans
                                         onTranslatedSubtitle(finalTrans)
                                     }
+                                    if (mode == "s2t") {
+                                        onTranslatedAudioSentenceEnd()
+                                    }
                                 }
                                 Ast2ProtobufCodec.EVENT_TTS_SENTENCE_START -> {
                                     sentenceRawBuf.reset()
