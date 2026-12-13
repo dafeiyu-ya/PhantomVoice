@@ -79,6 +79,18 @@ class McpServerService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_REFRESH_KEEP_ALIVE) {
+            if (!foregroundActive || stopping) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            scope.launch {
+                val cur = settingsStore.current()
+                updateOverlayKeepAliveAnchor(cur.mcpOverlayKeepAlive)
+            }
+            return START_STICKY
+        }
+
         stopping = false
         val startedFg = runCatching {
             startForeground(
@@ -138,7 +150,10 @@ class McpServerService : Service() {
         mainHandler.post {
             val shouldAttach = enabled && activeServer != null && Settings.canDrawOverlays(applicationContext)
             if (shouldAttach) {
-                if (keepAliveAnchor != null) return@post
+                if (keepAliveAnchor != null) {
+                    McpRuntimeHub.update { it.copy(overlayKeepAliveAttached = true) }
+                    return@post
+                }
                 val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
                 val anchor = View(applicationContext).apply {
                     alpha = 0f
@@ -161,8 +176,10 @@ class McpServerService : Service() {
                 runCatching {
                     wm.addView(anchor, lp)
                     keepAliveAnchor = anchor
+                    McpRuntimeHub.update { it.copy(overlayKeepAliveAttached = true) }
                     Log.i(TAG, "MCP_OVERLAY_KEEP_ALIVE_ATTACHED")
                 }.onFailure { err ->
+                    McpRuntimeHub.update { it.copy(overlayKeepAliveAttached = false) }
                     Log.w(TAG, "MCP_OVERLAY_KEEP_ALIVE_FAILED: ${err.message}")
                 }
             } else {
@@ -172,6 +189,7 @@ class McpServerService : Service() {
     }
 
     private fun removeOverlayKeepAliveAnchorOnMain() {
+        McpRuntimeHub.update { it.copy(overlayKeepAliveAttached = false) }
         val anchor = keepAliveAnchor ?: return
         keepAliveAnchor = null
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
@@ -206,7 +224,7 @@ class McpServerService : Service() {
                     lastError = "",
                 )
             }
-            updateNotification(port, "127.0.0.1:$port/mcp · 供大肥鱼等 AI 联动")
+            updateNotification(port, "127.0.0.1:$port/mcp · 供本地 AI 助手联动")
             Log.i(TAG, "MCP_SERVER_STARTED http://127.0.0.1:$port/mcp")
         } catch (t: Throwable) {
             runCatching { server.close() }
@@ -228,7 +246,7 @@ class McpServerService : Service() {
         activeServer = null
         activePort = -1
         mainHandler.post { removeOverlayKeepAliveAnchorOnMain() }
-        McpRuntimeHub.update { it.copy(running = false, lastError = "") }
+        McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
     }
 
     private fun stopServerAndSelf() {
@@ -253,7 +271,7 @@ class McpServerService : Service() {
             "幻声AI 本地 MCP 服务",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "本机回环 127.0.0.1 MCP 待命通知，保障大肥鱼等 AI 随时唤醒变声"
+            description = "本机回环 127.0.0.1 MCP 待命通知，保障本地 AI 助手随时唤醒变声"
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
@@ -294,7 +312,7 @@ class McpServerService : Service() {
         activePort = -1
         removeOverlayKeepAliveAnchorOnMain()
         mainHandler.removeCallbacksAndMessages(null)
-        McpRuntimeHub.update { it.copy(running = false) }
+        McpRuntimeHub.update { it.copy(running = false, overlayKeepAliveAttached = false) }
         scope.cancel()
         super.onDestroy()
     }
@@ -307,6 +325,7 @@ class McpServerService : Service() {
         private const val NOTIFICATION_ID = 20262
         const val ACTION_START = "com.phantomvoice.app.mcp.START"
         const val ACTION_STOP = "com.phantomvoice.app.mcp.STOP"
+        const val ACTION_REFRESH_KEEP_ALIVE = "com.phantomvoice.app.mcp.REFRESH_KEEP_ALIVE"
 
         fun start(context: Context) {
             val intent = Intent(context, McpServerService::class.java).setAction(ACTION_START)
@@ -315,6 +334,11 @@ class McpServerService : Service() {
 
         fun stop(context: Context) {
             val intent = Intent(context, McpServerService::class.java).setAction(ACTION_STOP)
+            runCatching { context.startService(intent) }
+        }
+
+        fun refreshKeepAlive(context: Context) {
+            val intent = Intent(context, McpServerService::class.java).setAction(ACTION_REFRESH_KEEP_ALIVE)
             runCatching { context.startService(intent) }
         }
     }

@@ -584,11 +584,8 @@ class VoiceChangerPipeline(
                                 return@launch
                             }
                             // R06：若后续已有新句排队，对尚未开播的不完整旧流设 2.5s 无进展上限，超时放弃旧残片立即播新句
+                            // 注意：绝不能仅凭 turnSeq < highestCommittedTurnSeq 就直接丢弃已完整入队的上一句，否则连说两句会吞掉第一句！
                             val hasNextQueued = pendingPlaybackCount.get() > 0
-                            if (hasNextQueued && turn.turnSeq > 0L && turn.turnSeq < highestCommittedTurnSeq.get()) {
-                                turn.chunks.close()
-                                return@launch
-                            }
                             val recv = if (hasNextQueued) {
                                 withTimeoutOrNull(LIVE_STALLED_TURN_TIMEOUT_MS) { turn.chunks.receiveCatching() }
                                     ?: run {

@@ -12,6 +12,7 @@ data class McpRuntimeSnapshot(
     val lastError: String = "",
     val totalRequests: Int = 0,
     val lastToolName: String = "",
+    val overlayKeepAliveAttached: Boolean = false,
 ) {
     val endpointUrl: String
         get() = "http://127.0.0.1:$port/mcp"

@@ -368,7 +368,7 @@ class McpProtocolRouter(
                 toolDef(
                     name = "list_target_apps",
                     title = "查询目标应用白名单",
-                    description = "查看当前已勾选接管的变声目标应用，或按名称/包名搜索手机上可接入的第三方应用（已自动排除系统核心进程与大肥鱼等受保护应用）。",
+                    description = "查看当前已勾选接管的变声目标应用，或按名称/包名搜索手机上可接入的第三方应用（已自动排除系统核心进程与受保护应用）。",
                     properties = JSONObject()
                         .put("query", prop("string", "可选应用名或包名搜索关键词（如 微信、QQ、Telegram、王者荣耀）"))
                         .put("selected_only", prop("boolean", "为 true 时仅返回当前已勾选生效的目标应用，默认 false")),
@@ -419,7 +419,7 @@ class McpProtocolRouter(
                             "add_target_apps",
                             JSONObject()
                                 .put("type", "array")
-                                .put("description", "可选同时添加到白名单的第三方应用包名或应用名称列表（系统应用与大肥鱼会被自动拒绝）")
+                                .put("description", "可选同时添加到白名单的第三方应用包名或应用名称列表（系统应用与受保护应用会被自动拒绝）")
                                 .put("items", JSONObject().put("type", "string")),
                         ),
                     idempotent = true,

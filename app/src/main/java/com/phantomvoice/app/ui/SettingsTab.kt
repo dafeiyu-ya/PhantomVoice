@@ -60,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,6 +72,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -159,6 +162,18 @@ internal fun SettingsTab(
     var copiedHint by remember { mutableStateOf("") }
     var aboutCopiedHint by remember { mutableStateOf("") }
     var showDiagnostics by remember(initialExpandDiagnostics) { mutableStateOf(initialExpandDiagnostics) }
+    var diagnosticsSectionY by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(initialExpandDiagnostics) {
+        if (initialExpandDiagnostics) {
+            showDiagnostics = true
+            delay(180L)
+            val targetY = (diagnosticsSectionY - 24).coerceAtLeast(0)
+            if (targetY > 0) {
+                scrollState.animateScrollTo(targetY)
+            }
+        }
+    }
 
     LaunchedEffect(copiedHint) {
         if (copiedHint.isNotEmpty()) {
@@ -845,7 +860,16 @@ internal fun SettingsTab(
                         }
 
                         if (previewStatus.isNotBlank()) {
-                            Text(previewStatus, color = Terracotta, fontSize = 12.sp)
+                            Text(
+                                text = previewStatus,
+                                color = when {
+                                    previewStatus.startsWith("试听完成") || previewStatus.startsWith("试听播放中") -> Sage
+                                    previewStatus.startsWith("正在") -> InkSub
+                                    else -> Terracotta
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            )
                         }
                     }
                 }
@@ -1054,7 +1078,7 @@ internal fun SettingsTab(
                             }
 
                             Text(
-                                text = "在火山方舟控制台开通 doubao-seed-translation 模型并填入方舟 API Key 即可；支持 28 国语种低成本实时翻译与全部 3.0 变声音色。",
+                                text = "在火山方舟控制台开通 doubao-seed-translation 模型并填入方舟 API Key 即可；支持 14 国语种低成本实时翻译与全部 3.0 变声音色。",
                                 color = InkFaint,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,
@@ -1162,7 +1186,8 @@ internal fun SettingsTab(
             SectionEyebrow("05 · 本地 MCP 服务")
             PaperCard(contentPadding = PaddingValues(0.dp)) {
                 val mcpEndpoint = "http://127.0.0.1:${settings.mcpServerPort}/mcp"
-                val keepAliveAnchorActive = settings.mcpOverlayKeepAlive && hasOverlayPermission
+                val keepAliveSwitchChecked = settings.mcpOverlayKeepAlive && hasOverlayPermission
+                val keepAliveAnchorActive = mcpRuntime.running && mcpRuntime.overlayKeepAliveAttached
                 val needsBatteryExempt = settings.mcpServerEnabled && !hasBatteryWhitelist && !keepAliveAnchorActive
                 Row(
                     modifier = Modifier
@@ -1213,7 +1238,7 @@ internal fun SettingsTab(
                                     needsBatteryExempt -> "需开启后台保活 · 点击展开查看"
                                     mcpRuntime.running && !mcpExpanded -> "运行中 :${mcpRuntime.port} · 点击展开配置"
                                     mcpRuntime.running -> "运行中 · 127.0.0.1:${mcpRuntime.port}"
-                                    else -> "开启后可对大肥鱼说“开启变声 / 换音色”"
+                                    else -> "开启后可供本地 AI 助手语音控制“开启变声 / 换音色”"
                                 },
                                 color = when {
                                     mcpRuntime.lastError.isNotBlank() -> Rust
@@ -1274,7 +1299,7 @@ internal fun SettingsTab(
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "放行后即可在大肥鱼稳定直连（ColorOS 建议同步开启允许完全后台行为）",
+                                        text = "放行后即可供本地 AI 助手稳定直连（ColorOS 建议同步开启允许完全后台行为）",
                                         color = InkSub,
                                         fontSize = 11.sp,
                                         lineHeight = 15.sp,
@@ -1475,7 +1500,7 @@ internal fun SettingsTab(
                                                 parsedPort?.let {
                                                     onUpdateMcpPort(it)
                                                     editingPort = false
-                                                    copiedHint = "端口已切换为 $it"
+                                                    copiedHint = "已提交端口 $it，正在重新绑定…"
                                                 }
                                             }
                                             .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -1523,7 +1548,7 @@ internal fun SettingsTab(
                                 )
                             }
                             Switch(
-                                checked = keepAliveAnchorActive,
+                                checked = keepAliveSwitchChecked,
                                 onCheckedChange = { on ->
                                     if (on && !hasOverlayPermission) {
                                         val intent = Intent(
@@ -1559,7 +1584,7 @@ internal fun SettingsTab(
                         }
 
                         Text(
-                            text = "在大肥鱼「MCP 服务器」填入地址与 Token 即可联动；永不暴露火山引擎 API Key。",
+                            text = "在本地 AI 助手「MCP 服务器」填入地址与 Token 即可联动；永不暴露火山引擎 API Key。",
                             color = InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
@@ -1571,7 +1596,11 @@ internal fun SettingsTab(
         }
 
         // 06 · 文档与链路诊断（手册唯一专属体面入口 + 音频桥诊断归位）
-        Column {
+        Column(
+            modifier = Modifier.onGloballyPositioned { coords ->
+                diagnosticsSectionY = coords.positionInParent().y.toInt()
+            },
+        ) {
             SectionEyebrow("06 · 文档与链路诊断")
             PaperCard(contentPadding = PaddingValues(0.dp)) {
                 Row(
@@ -1668,11 +1697,12 @@ internal fun SettingsTab(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                             )
-                            val diagSummary = when {
-                                runtime.runState != EngineRunState.RUNNING -> "引擎未启动 · 待命"
-                                runtime.telemetry.silenced -> "静音告警 · 点击展开排查"
-                                else -> "目标路由：${runtime.telemetry.targetRecDevice}"
-                            }
+                            val diagSummary = formatDiagnosticsSummary(
+                                runState = runtime.runState,
+                                silenced = runtime.telemetry.silenced,
+                                targetRecording = runtime.telemetry.targetRecording,
+                                targetRecDevice = runtime.telemetry.targetRecDevice,
+                            )
                             Text(
                                 text = diagSummary,
                                 color = if (runtime.telemetry.silenced) Rust else InkFaint,
@@ -1699,30 +1729,49 @@ internal fun SettingsTab(
                     ) {
                         HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
                         Spacer(Modifier.height(2.dp))
+                        val engineRunning = runtime.runState == EngineRunState.RUNNING
                         val backendDiag = when {
-                            runtime.runState == EngineRunState.RUNNING && runtime.bridgeBackendMode == BridgeBackendMode.SHIZUKU ->
+                            engineRunning && runtime.bridgeBackendMode == BridgeBackendMode.SHIZUKU ->
                                 "Shizuku 免 Root (uid=${runtime.telemetry.bridgeUid})"
-                            runtime.runState == EngineRunState.RUNNING ->
+                            engineRunning ->
                                 "Root / KernelSU (uid=${runtime.telemetry.bridgeUid.takeIf { it > 0 } ?: 1000})"
                             settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU ->
                                 "Shizuku 免 Root（待命）"
                             else -> "Root / KernelSU（待命）"
                         }
                         DiagInfoRow("授权后端", backendDiag)
-                        DiagInfoRow("采集麦克风", runtime.telemetry.micDevice)
-                        DiagInfoRow("虚拟注入轨", runtime.telemetry.trackDevice)
-                        DiagInfoRow("目标路由", runtime.telemetry.targetRecDevice)
+                        DiagInfoRow(
+                            "采集麦克风",
+                            if (!engineRunning) {
+                                "待命"
+                            } else {
+                                runtime.telemetry.micDevice.takeIf { it.isNotBlank() && it != "-" } ?: "采集就绪"
+                            },
+                        )
+                        DiagInfoRow(
+                            "虚拟注入轨",
+                            formatVirtualTrackDiagLabel(engineRunning, runtime.telemetry.trackDevice),
+                        )
+                        DiagInfoRow(
+                            "目标接管",
+                            formatTargetTakeoverDiagLabel(
+                                engineRunning = engineRunning,
+                                targetRecording = runtime.telemetry.targetRecording,
+                                targetRecDevice = runtime.telemetry.targetRecDevice,
+                                selectedTargetCount = settings.targetPackages.size,
+                            ),
+                        )
                         DiagInfoRow(
                             "白名单内录",
                             when {
-                                runtime.runState != EngineRunState.RUNNING -> "待机"
-                                runtime.telemetry.remoteCaptureReady -> "就绪（零 Hook 监听对方）"
+                                !engineRunning -> "待命"
+                                runtime.telemetry.remoteCaptureReady -> "就绪（供实时翻译听对方）"
                                 else -> "未激活"
                             },
                         )
                         DiagInfoRow("当前输出", if (runtime.headsetConnected) "耳机已连接" else "外放扬声器")
                         Text(
-                            text = "系统核心 UID (<10000)、大肥鱼及蜂窝电话通道均已硬编码隔离并自动退让。",
+                            text = "系统核心进程及运营商蜂窝通话已硬隔离并自动退让。",
                             color = InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
@@ -1922,7 +1971,7 @@ private fun McpCopyPill(
 private fun DiagInfoRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, color = InkFaint, fontSize = 12.sp)
@@ -1931,9 +1980,47 @@ private fun DiagInfoRow(label: String, value: String) {
             color = InkSub,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
     }
+}
+
+internal fun formatDiagnosticsSummary(
+    runState: EngineRunState,
+    silenced: Boolean,
+    targetRecording: Boolean,
+    targetRecDevice: String,
+): String = when {
+    runState != EngineRunState.RUNNING -> "引擎未启动 · 待命"
+    silenced -> "静音告警 · 点击展开排查"
+    targetRecording && targetRecDevice.contains("r_submix", ignoreCase = true) -> "已接管目标录音（虚拟麦克风）"
+    targetRecording && targetRecDevice.isNotBlank() && targetRecDevice != "-" -> "目标开麦中 · $targetRecDevice"
+    else -> "链路正常 · 等待目标应用开麦"
+}
+
+internal fun formatVirtualTrackDiagLabel(
+    engineRunning: Boolean,
+    trackDevice: String,
+): String = when {
+    !engineRunning -> "待命"
+    trackDevice.contains("r_submix", ignoreCase = true) -> "虚拟麦克风已就绪（r_submix）"
+    trackDevice.isNotBlank() && trackDevice != "-" -> trackDevice
+    else -> "初始化中"
+}
+
+internal fun formatTargetTakeoverDiagLabel(
+    engineRunning: Boolean,
+    targetRecording: Boolean,
+    targetRecDevice: String,
+    selectedTargetCount: Int,
+): String = when {
+    !engineRunning -> "待命"
+    targetRecording && targetRecDevice.contains("r_submix", ignoreCase = true) -> "已接管（虚拟麦克风）"
+    targetRecording && targetRecDevice.isNotBlank() && targetRecDevice != "-" -> "已检测到开麦（$targetRecDevice）"
+    selectedTargetCount <= 0 -> "未勾选白名单应用"
+    else -> "等待白名单应用开麦（已选 ${selectedTargetCount} 个）"
 }
 

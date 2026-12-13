@@ -74,7 +74,7 @@ object AppWhitelistProvider {
                         label = label,
                         uid = uid,
                         isProtected = true,
-                        protectReason = "已强制保护：隔离大肥鱼 AI 外呼与来电代接",
+                        protectReason = "已强制保护：隔离受保护通信应用",
                     ),
                 )
                 continue

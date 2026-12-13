@@ -301,6 +301,20 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
             store.update { cur ->
                 val updated = transform(cur)
+                if (cur.doubaoAsr.apiKey != updated.doubaoAsr.apiKey) {
+                    _previewStatus.value = ""
+                    if (updated.liveInterpret2.apiKey.isBlank()) {
+                        _liveInterpret2TestStatus.value = ""
+                    }
+                }
+                if (cur.arkTranslation.apiKey != updated.arkTranslation.apiKey ||
+                    cur.arkTranslation.model != updated.arkTranslation.model
+                ) {
+                    _translationTestStatus.value = ""
+                }
+                if (cur.liveInterpret2.apiKey != updated.liveInterpret2.apiKey) {
+                    _liveInterpret2TestStatus.value = ""
+                }
                 val normalized = if (updated.translationEngine == TranslationEngineType.LIVE_INTERPRET_2 &&
                     cur.translationEngine != TranslationEngineType.LIVE_INTERPRET_2
                 ) {
@@ -592,18 +606,15 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val engine = VolcArkTranslationEngine { settings.value.arkTranslation }
-        val src = cur.translationSourceLang
-        val tgt = cur.translationTargetLang
-        val sample = if (src == "en") {
-            "Two enemies on B site, need backup now!"
-        } else {
-            "B点有两个敌人，快过来支援一下！"
-        }
+        val testReq = resolveArkConnectivityTestRequest(
+            sourceLang = cur.translationSourceLang,
+            targetLang = cur.translationTargetLang,
+        )
         translationTestJob = viewModelScope.launch(Dispatchers.IO) {
             _translationTestBusy.value = true
             _translationTestStatus.value = "正在测试火山方舟翻译…"
             try {
-                val res = engine.translate(TranslationRequest(sample, src, tgt))
+                val res = engine.translate(testReq)
                 _translationTestStatus.value = "连通正常 · ${res.latencyMs}ms · 译文：${res.translatedText}"
             } catch (ce: CancellationException) {
                 throw ce
@@ -690,6 +701,17 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     fun updateMcpPort(port: Int) {
         val clamped = port.coerceIn(1024, 65535)
         updateSettings { it.copy(mcpServerPort = clamped) }
+    }
+
+    /** 返回前台后同步 MCP 防冻结悬浮锚点状态，避免补授/撤回悬浮窗权限后底层不同步。 */
+    fun syncMcpKeepAliveAnchorIfNeeded(hasOverlayPermission: Boolean) {
+        val cur = settings.value
+        val mcp = mcpRuntime.value
+        if (!cur.mcpServerEnabled || !mcp.running) return
+        val shouldBeAttached = cur.mcpOverlayKeepAlive && hasOverlayPermission
+        if (mcp.overlayKeepAliveAttached != shouldBeAttached) {
+            McpServerService.refreshKeepAlive(getApplication())
+        }
     }
 
     fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(getApplication())
@@ -791,5 +813,34 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val MAX_PREVIEW_PCM_BYTES = 24_000 * 2 * 40 // 最多 40s 试听缓存
+
+        /**
+         * 为方舟连通性测试构造语种与样本一致的请求：
+         * - 避免源语种为日/韩/俄等时把中文句子标成外语发送，导致返回怪异原文。
+         */
+        internal fun resolveArkConnectivityTestRequest(
+            sourceLang: String,
+            targetLang: String,
+        ): TranslationRequest {
+            val src = TranslationLanguages.normalizeSource(sourceLang)
+            val tgt = TranslationLanguages.normalizeTarget(targetLang)
+            return when {
+                src == "en" -> TranslationRequest(
+                    text = "Two enemies on B site, need backup now!",
+                    sourceLang = "en",
+                    targetLang = if (tgt == "en") "zh" else tgt,
+                )
+                src == "zh" || src == TranslationLanguages.AUTO -> TranslationRequest(
+                    text = "B点有两个敌人，快过来支援一下！",
+                    sourceLang = "zh",
+                    targetLang = if (tgt == "zh") "en" else tgt,
+                )
+                else -> TranslationRequest(
+                    text = "B点有两个敌人，快过来支援一下！",
+                    sourceLang = "zh",
+                    targetLang = if (tgt != "zh") tgt else src,
+                )
+            }
+        }
     }
 }

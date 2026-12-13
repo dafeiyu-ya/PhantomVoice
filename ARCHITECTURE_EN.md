@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.2.7** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.2.8** codebase for developers exploring the Zero-Hook `AudioPolicy` dual-backend bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 

@@ -1106,4 +1106,98 @@ class PhantomVoiceUnitTest {
             assertEquals("收起->展开在 t=$t 必须视觉连续", curCloseVisual, reopenedVisual, 0.001f)
         }
     }
+
+    @Test
+    fun settingsDiagnosticsLabelsShowHumanReadableStatusInsteadOfCrypticDash() {
+        // 引擎待命时不显示生硬横杠
+        assertEquals(
+            "引擎未启动 · 待命",
+            com.phantomvoice.app.ui.formatDiagnosticsSummary(
+                runState = com.phantomvoice.app.service.EngineRunState.STOPPED,
+                silenced = false,
+                targetRecording = false,
+                targetRecDevice = "-",
+            ),
+        )
+        assertEquals("待命", com.phantomvoice.app.ui.formatVirtualTrackDiagLabel(false, "-"))
+        assertEquals("待命", com.phantomvoice.app.ui.formatTargetTakeoverDiagLabel(false, false, "-", 3))
+
+        // 运行中且无白名单应用开麦时，明确提示等待开麦与已选数量
+        assertEquals(
+            "链路正常 · 等待目标应用开麦",
+            com.phantomvoice.app.ui.formatDiagnosticsSummary(
+                runState = com.phantomvoice.app.service.EngineRunState.RUNNING,
+                silenced = false,
+                targetRecording = false,
+                targetRecDevice = "-",
+            ),
+        )
+        assertEquals(
+            "等待白名单应用开麦（已选 4 个）",
+            com.phantomvoice.app.ui.formatTargetTakeoverDiagLabel(true, false, "-", 4),
+        )
+        assertEquals(
+            "未勾选白名单应用",
+            com.phantomvoice.app.ui.formatTargetTakeoverDiagLabel(true, false, "-", 0),
+        )
+
+        // 目标应用开麦且路由命中 r_submix 时，直接明确显示已接管
+        assertEquals(
+            "已接管目标录音（虚拟麦克风）",
+            com.phantomvoice.app.ui.formatDiagnosticsSummary(
+                runState = com.phantomvoice.app.service.EngineRunState.RUNNING,
+                silenced = false,
+                targetRecording = true,
+                targetRecDevice = "r_submix 环回",
+            ),
+        )
+        assertEquals(
+            "已接管（虚拟麦克风）",
+            com.phantomvoice.app.ui.formatTargetTakeoverDiagLabel(true, true, "r_submix 环回", 4),
+        )
+        assertEquals(
+            "虚拟麦克风已就绪（r_submix）",
+            com.phantomvoice.app.ui.formatVirtualTrackDiagLabel(true, "r_submix 环回"),
+        )
+
+        // 静音告警优先展示
+        assertEquals(
+            "静音告警 · 点击展开排查",
+            com.phantomvoice.app.ui.formatDiagnosticsSummary(
+                runState = com.phantomvoice.app.service.EngineRunState.RUNNING,
+                silenced = true,
+                targetRecording = true,
+                targetRecDevice = "r_submix 环回",
+            ),
+        )
+    }
+
+    @Test
+    fun arkConnectivityTestMatchesSampleLanguageToSourceLanguage() {
+        val zhEn = com.phantomvoice.app.ui.PhantomViewModel.resolveArkConnectivityTestRequest("zh", "en")
+        assertEquals("zh", zhEn.sourceLang)
+        assertEquals("en", zhEn.targetLang)
+        assertTrue(zhEn.text.contains("敌人"))
+
+        val enZh = com.phantomvoice.app.ui.PhantomViewModel.resolveArkConnectivityTestRequest("en", "zh")
+        assertEquals("en", enZh.sourceLang)
+        assertEquals("zh", enZh.targetLang)
+        assertTrue(enZh.text.contains("enemies"))
+
+        // 源语种为日语、目标为中文时，不再把中文句子伪装成 sourceLang="ja"，而是测试 zh -> ja
+        val jaZh = com.phantomvoice.app.ui.PhantomViewModel.resolveArkConnectivityTestRequest("ja", "zh")
+        assertEquals("zh", jaZh.sourceLang)
+        assertEquals("ja", jaZh.targetLang)
+        assertTrue(jaZh.text.contains("敌人"))
+
+        // 源语种为韩语、目标为英语时，测试 zh -> en
+        val koEn = com.phantomvoice.app.ui.PhantomViewModel.resolveArkConnectivityTestRequest("ko", "en")
+        assertEquals("zh", koEn.sourceLang)
+        assertEquals("en", koEn.targetLang)
+
+        // 源语种为 auto、目标为中文时，自动回落为 zh -> en 避免同语种互译
+        val autoZh = com.phantomvoice.app.ui.PhantomViewModel.resolveArkConnectivityTestRequest("auto", "zh")
+        assertEquals("zh", autoZh.sourceLang)
+        assertEquals("en", autoZh.targetLang)
+    }
 }

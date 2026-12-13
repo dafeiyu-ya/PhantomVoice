@@ -347,7 +347,7 @@ class VoiceChangerService : Service() {
                 stopGeneration++
                 userWantsRunning = true
                 try {
-                    startForegroundCompat("正在初始化零 Hook 音频通道…")
+                    startForegroundCompat("正在启动声控引擎…")
                     foregroundActive = true
                 } catch (se: SecurityException) {
                     foregroundActive = false
@@ -1037,7 +1037,7 @@ class VoiceChangerService : Service() {
                             state = "running",
                             bridgeUid = host.bridgeUid,
                         ),
-                        statusMessage = "$sceneLabel · $modeTag 零 Hook 路由运行中（白名单 ${snap.activeTargetCount} 个应用）",
+                        statusMessage = "$sceneLabel · $modeTag 运行中（白名单 ${snap.activeTargetCount} 个应用）",
                     )
                 }
                 subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
@@ -1139,7 +1139,7 @@ class VoiceChangerService : Service() {
                                 error = t.error,
                             ),
                             statusMessage = if (yieldedForCall) {
-                                "蜂窝通话/大肥鱼优先：已暂停并释放通道"
+                                "蜂窝通话优先：已暂停并释放通道"
                             } else {
                                 val sceneLabel = when (snap.sceneMode) {
                                     SceneMode.RECORD_SEND -> "录音发送"
@@ -1147,7 +1147,7 @@ class VoiceChangerService : Service() {
                                     SceneMode.REALTIME_CHAT -> "实时对话"
                                 }
                                 val modeTag = if (host.backendMode == BridgeBackendMode.SHIZUKU) "Shizuku" else "Root"
-                                "$sceneLabel · $modeTag 零 Hook 路由运行中（白名单 ${snap.activeTargetCount} 个应用）"
+                                "$sceneLabel · $modeTag 运行中（白名单 ${snap.activeTargetCount} 个应用）"
                             },
                         )
                     }
@@ -1235,7 +1235,7 @@ class VoiceChangerService : Service() {
                     translatingActive = false,
                     ttsActive = false,
                 ),
-                statusMessage = "检测到电话/大肥鱼通话，已自动暂停并彻底释放音频通道",
+                statusMessage = "检测到蜂窝通话，已自动暂停并彻底释放音频通道",
             )
         }
         overlayController?.render(PhantomRuntimeHub.snapshot.value)
@@ -1482,7 +1482,7 @@ class VoiceChangerService : Service() {
             "幻声AI 实时变声服务",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "显示零 Hook 变声通道运行状态"
+            description = "显示声控引擎运行状态"
         }
         nm.createNotificationChannel(channel)
     }

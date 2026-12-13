@@ -284,6 +284,7 @@ fun PhantomMainScreen(
         hasOverlayPerm = viewModel.hasOverlayPermission()
         hasBatteryWhitelist = viewModel.isIgnoringBatteryOptimizations()
         viewModel.refreshShizukuStatus()
+        viewModel.syncMcpKeepAliveAnchorIfNeeded(hasOverlayPerm)
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
@@ -1258,7 +1259,7 @@ private fun ConsoleTab(
     }
 
     val heroTitle = when {
-        runtime.runState == EngineRunState.STARTING -> "正在建立零 Hook 通道…"
+        runtime.runState == EngineRunState.STARTING -> "正在启动声控引擎…"
         runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "通话优先 · 已自动退让"
         runtime.runState == EngineRunState.ERROR -> "启动受阻"
         !isRunning -> "轻触启动声控引擎"
@@ -1490,7 +1491,7 @@ private fun ConsoleTab(
                                     color = PaperSheet,
                                 )
                                 Spacer(Modifier.width(9.dp))
-                                Text("正在建立通道…", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Text("正在启动…", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                             }
                         } else if (key == "stopped") {
                             Button(
