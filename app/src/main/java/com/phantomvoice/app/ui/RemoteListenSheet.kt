@@ -15,15 +15,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.VolumeOff
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material3.HorizontalDivider
@@ -65,16 +65,18 @@ internal fun RemoteListenSheetOverlay(
     onToggleRemoteListen: () -> Unit,
     onPickRemoteSourceLang: () -> Unit,
     onPickRemoteTargetLang: () -> Unit,
-    onToggleRemoteSpeak: () -> Unit,
-    onToggleRemoteMuteOriginal: () -> Unit,
+    onToggleRemoteVoice: () -> Unit,
+    onToggleSubtitleOverlay: () -> Unit,
     onToggleSubtitleLock: () -> Unit,
+    onToggleSelfTest: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val remoteOn = settings.remoteListenEnabled
-    val canSpeak = HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected)
-    val speakOn = settings.remoteSpeakTranslation && canSpeak
-    val muteOriginalOn = speakOn && settings.remoteMuteOriginalVoice
+    val subtitleOverlayOn = settings.remoteSubtitleOverlayEnabled
+    val selfTestOn = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
+    val canVoiceTranslate = HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected, selfTestOn)
+    val voiceTranslateOn = settings.remoteSpeakTranslation && canVoiceTranslate
     val unlocked = !settings.subtitleOverlayTouchLocked
 
     val (effRemoteSrc, effRemoteTgt) = remember(
@@ -154,8 +156,14 @@ internal fun RemoteListenSheetOverlay(
         }
 
         HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -251,13 +259,13 @@ internal fun RemoteListenSheetOverlay(
 
         Spacer(Modifier.height(10.dp))
 
-        // 区块 2：收听方式（语音播报 + 未连耳机硬保护）与悬浮字幕定位
+        // 区块 2：极简两项独立开关（翻译对方声音 + 悬浮字幕）
         PaperCard(contentPadding = PaddingValues(horizontal = 15.dp, vertical = 12.dp)) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // 行 1：语音播报对方译文
+                // 行 1：翻译对方声音（开启即直接听译文并自动替换通话原声；关闭即听原声）
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -270,128 +278,38 @@ internal fun RemoteListenSheetOverlay(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = "语音播报对方译文",
-                            color = if (canSpeak) InkMain else InkSub,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            text = if (canSpeak) {
-                                "在耳机里朗读对方译文（默认仅字幕不挡脚步声）"
-                            } else {
-                                "未连耳机可正常看悬浮字幕 · 戴耳机后可开语音播报与屏蔽原声"
-                            },
-                            color = InkFaint,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                        )
-                    }
-
-                    val speakBg by animateColorAsState(
-                        targetValue = when {
-                            !canSpeak -> PaperLinen.copy(alpha = 0.75f)
-                            speakOn -> TerracottaSoft
-                            else -> PaperLinen
-                        },
-                        animationSpec = tween(180),
-                        label = "sheet_speak_bg",
-                    )
-                    val speakBorder by animateColorAsState(
-                        targetValue = when {
-                            !canSpeak -> HairlineSoft
-                            speakOn -> Terracotta.copy(alpha = 0.45f)
-                            else -> Hairline
-                        },
-                        animationSpec = tween(180),
-                        label = "sheet_speak_border",
-                    )
-                    val speakInk by animateColorAsState(
-                        targetValue = when {
-                            !canSpeak -> InkFaint
-                            speakOn -> Terracotta
-                            else -> InkSub
-                        },
-                        animationSpec = tween(180),
-                        label = "sheet_speak_ink",
-                    )
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(speakBg)
-                            .border(0.7.dp, speakBorder, RoundedCornerShape(14.dp))
-                            .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.76f) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onToggleRemoteSpeak()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Icon(
-                            imageVector = when {
-                                !canSpeak -> Icons.Rounded.Headphones
-                                speakOn -> Icons.AutoMirrored.Rounded.VolumeUp
-                                else -> Icons.AutoMirrored.Rounded.VolumeOff
-                            },
-                            contentDescription = "对方译文语音播报",
-                            tint = speakInk,
-                            modifier = Modifier.size(13.5.dp),
-                        )
-                        Text(
-                            text = when {
-                                !canSpeak -> "需连耳机"
-                                speakOn -> "播报开"
-                                else -> "仅字幕"
-                            },
-                            color = speakInk,
-                            fontSize = 11.5.sp,
-                            fontWeight = if (speakOn) FontWeight.SemiBold else FontWeight.Medium,
-                        )
-                    }
-                }
-
-                HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
-
-                // 行 1.5：可选屏蔽对方通话原声（仅听译文，默认关闭，不静音游戏音效）
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = "屏蔽对方原声（仅听译文）",
-                            color = if (speakOn) InkMain else InkSub,
+                            text = "翻译对方声音",
+                            color = if (canVoiceTranslate) InkMain else InkSub,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
                             text = when {
-                                !speakOn -> "先佩戴耳机并开启上方「语音播报对方译文」后可用"
-                                muteOriginalOn && runtime.runState == EngineRunState.RUNNING && runtime.telemetry.remoteOriginalMuted ->
-                                    "已生效 · 拦截通话音轨对方原声（不消游戏音），仅听译文"
-                                muteOriginalOn && !HeadsetAudioGuard.isDownlinkVoiceTranslationConfigured(settings) ->
-                                    "未生效 · 请先配置完整翻译与语音密钥后再拦截原声"
-                                muteOriginalOn ->
-                                    "已开启 · 实时翻译与听对方启动后仅拦截通话原声（不消游戏音）"
-                                else -> "仅拦截通话音轨防叠音（不消游戏音效），关闭或切场景自动恢复"
+                                voiceTranslateOn && !headsetConnected && selfTestOn ->
+                                    "双机自测外放播报中，按住发言时自动静音"
+                                voiceTranslateOn && !HeadsetAudioGuard.isDownlinkVoiceTranslationConfigured(settings) ->
+                                    "请先配置完整翻译与语音密钥后生效"
+                                voiceTranslateOn ->
+                                    "耳机里直接听翻译后的语音（不消游戏音）"
+                                headsetConnected ->
+                                    "开启后直接听翻译后的语音，替换对方原声"
+                                selfTestOn ->
+                                    "双机自测下可外放播报对方译文"
+                                else ->
+                                    "需佩戴耳机开启，直接听翻译后的语音"
                             },
                             color = InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Switch(
-                        checked = muteOriginalOn,
-                        enabled = speakOn,
+                        checked = voiceTranslateOn,
                         onCheckedChange = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onToggleRemoteMuteOriginal()
+                            onToggleRemoteVoice()
                         },
                         colors = warmSwitchColors(),
                     )
@@ -399,8 +317,8 @@ internal fun RemoteListenSheetOverlay(
 
                 HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
 
-                // 行 2：悬浮字幕位置调整（仅引擎运行且听对方开启时允许解锁拖动，防止待命态“解锁空气”）
-                val canAdjustSubtitle = runtime.runState == EngineRunState.RUNNING && remoteOn
+                // 行 2：悬浮双语字幕（支持独立开关 + 开启时可解锁拖动位置）
+                val canAdjustSubtitle = runtime.runState == EngineRunState.RUNNING && remoteOn && subtitleOverlayOn
                 val effectiveUnlocked = unlocked && canAdjustSubtitle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -410,78 +328,96 @@ internal fun RemoteListenSheetOverlay(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .padding(end = 12.dp),
+                            .padding(end = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = "悬浮字幕位置",
-                            color = if (canAdjustSubtitle) InkMain else InkSub,
+                            text = "悬浮字幕",
+                            color = InkMain,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
                             text = when {
-                                !canAdjustSubtitle -> "启动实时翻译并开启听对方后可拖动调整位置"
-                                effectiveUnlocked -> "已解锁拖拽 · 拖动屏幕字幕条至顺手位置后点锁定"
-                                else -> "当前点击穿透不挡操作 · 点右侧可解锁拖动高度"
+                                !subtitleOverlayOn -> "已关闭，屏幕不显示字幕条"
+                                effectiveUnlocked -> "拖动屏幕字幕条，点锁定完成"
+                                else -> "屏幕上显示对方双语字幕"
                             },
                             color = InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
 
-                    val lockBg by animateColorAsState(
-                        targetValue = when {
-                            effectiveUnlocked -> TerracottaSoft
-                            !canAdjustSubtitle -> PaperLinen.copy(alpha = 0.75f)
-                            else -> PaperLinen
-                        },
-                        animationSpec = tween(180),
-                        label = "sheet_lock_bg",
-                    )
-                    val lockBorder by animateColorAsState(
-                        targetValue = when {
-                            effectiveUnlocked -> Terracotta.copy(alpha = 0.45f)
-                            !canAdjustSubtitle -> HairlineSoft
-                            else -> Hairline
-                        },
-                        animationSpec = tween(180),
-                        label = "sheet_lock_border",
-                    )
-                    val lockInk by animateColorAsState(
-                        targetValue = when {
-                            effectiveUnlocked -> Terracotta
-                            !canAdjustSubtitle -> InkFaint
-                            else -> InkSub
-                        },
-                        animationSpec = tween(180),
-                        label = "sheet_lock_ink",
-                    )
                     Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(lockBg)
-                            .border(0.7.dp, lockBorder, RoundedCornerShape(14.dp))
-                            .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.76f) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onToggleSubtitleLock()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(
-                            imageVector = if (effectiveUnlocked) Icons.Rounded.LockOpen else Icons.Rounded.OpenWith,
-                            contentDescription = "调整悬浮字幕位置",
-                            tint = lockInk,
-                            modifier = Modifier.size(13.5.dp),
-                        )
-                        Text(
-                            text = if (effectiveUnlocked) "锁定字幕" else "移动字幕",
-                            color = lockInk,
-                            fontSize = 11.5.sp,
-                            fontWeight = if (effectiveUnlocked) FontWeight.SemiBold else FontWeight.Medium,
+                        if (subtitleOverlayOn) {
+                            val lockBg by animateColorAsState(
+                                targetValue = when {
+                                    effectiveUnlocked -> TerracottaSoft
+                                    !canAdjustSubtitle -> PaperLinen.copy(alpha = 0.75f)
+                                    else -> PaperLinen
+                                },
+                                animationSpec = tween(180),
+                                label = "sheet_lock_bg",
+                            )
+                            val lockBorder by animateColorAsState(
+                                targetValue = when {
+                                    effectiveUnlocked -> Terracotta.copy(alpha = 0.45f)
+                                    !canAdjustSubtitle -> HairlineSoft
+                                    else -> Hairline
+                                },
+                                animationSpec = tween(180),
+                                label = "sheet_lock_border",
+                            )
+                            val lockInk by animateColorAsState(
+                                targetValue = when {
+                                    effectiveUnlocked -> Terracotta
+                                    !canAdjustSubtitle -> InkFaint
+                                    else -> InkSub
+                                },
+                                animationSpec = tween(180),
+                                label = "sheet_lock_ink",
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(lockBg)
+                                    .border(0.7.dp, lockBorder, RoundedCornerShape(14.dp))
+                                    .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.76f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onToggleSubtitleLock()
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (effectiveUnlocked) Icons.Rounded.LockOpen else Icons.Rounded.OpenWith,
+                                    contentDescription = "调整悬浮字幕位置",
+                                    tint = lockInk,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = if (effectiveUnlocked) "锁定" else "移动",
+                                    color = lockInk,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (effectiveUnlocked) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = subtitleOverlayOn,
+                            onCheckedChange = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleSubtitleOverlay()
+                            },
+                            colors = warmSwitchColors(),
                         )
                     }
                 }
@@ -551,6 +487,52 @@ internal fun RemoteListenSheetOverlay(
         }
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // 区块 4（独立不置灰）：单人双机自测模式（半双工防串音，一键开启自动联动听对方，停机自动关闭）
+        PaperCard(contentPadding = PaddingValues(horizontal = 15.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "双机自测模式",
+                        color = if (selfTestOn) Terracotta else InkMain,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = if (selfTestOn) {
+                            "按住主屏「我发言」，松手自动听另一部手机"
+                        } else {
+                            "一个人用两部手机在身边测试时开启"
+                        },
+                        color = InkFaint,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Switch(
+                    checked = selfTestOn,
+                    onCheckedChange = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleSelfTest()
+                    },
+                    colors = warmSwitchColors(),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(22.dp))
+        }
     }
 }

@@ -7,14 +7,21 @@ import com.phantomvoice.app.data.SceneMode
 
 /**
  * 耳机连接检测与外放防回声硬保护策略（单一事实来源）：
- * - 实时对话 / 实时翻译：未连接耳机时硬禁止开启「耳返」与「对方译文语音播报」，杜绝外放串麦啸叫/循环互译；
+ * - 实时对话 / 实时翻译：未连接耳机时硬禁止开启「耳返」与「翻译对方声音」，杜绝外放串麦啸叫/循环互译；
  * - 录音发送：灌注走虚拟声卡且不采物理麦，外放开耳返完全安全无回声，任何状态均允许开启耳返。
  */
 object HeadsetAudioGuard {
 
     const val TIP_MONITOR_NEEDS_HEADSET = "变声发给对方不受影响 · 仅监听耳返需佩戴耳机防啸叫"
-    const val TIP_REMOTE_SPEAK_NEEDS_HEADSET = "双语字幕可正常使用 · 仅语音播报需佩戴耳机防回声"
+    const val TIP_REMOTE_SPEAK_NEEDS_HEADSET = "双语字幕可正常使用 · 翻译对方声音需佩戴耳机（或开启双机自测）"
     const val TIP_MONITOR_OPENED = "耳返已开 · 监听你发出的声音"
+    const val TIP_SELF_TEST_ENABLED = "双机自测已开 · 按住主屏我发言，松手自动听另一部手机"
+    const val TIP_SELF_TEST_DISABLED = "已退出双机自测 · 恢复正常全双工实时翻译"
+
+    fun isTranslateSelfTestActive(settings: PhantomSettings): Boolean =
+        settings.sceneMode == SceneMode.TRANSLATE &&
+            settings.remoteListenEnabled &&
+            settings.translateSelfTestEnabled
 
     fun isHeadsetDeviceType(deviceType: Int): Boolean = when (deviceType) {
         AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -47,8 +54,9 @@ object HeadsetAudioGuard {
     fun canEnableMonitor(sceneMode: SceneMode, headsetConnected: Boolean): Boolean =
         sceneMode == SceneMode.RECORD_SEND || headsetConnected
 
-    /** 当前耳机状态下是否允许开启「对方译文语音播报」。 */
-    fun canEnableRemoteSpeak(headsetConnected: Boolean): Boolean = headsetConnected
+    /** 当前耳机或单人双机自测（半双工闭麦听对方）状态下是否允许开启「对方译文语音播报」。 */
+    fun canEnableRemoteSpeak(headsetConnected: Boolean, selfTestEnabled: Boolean = false): Boolean =
+        headsetConnected || selfTestEnabled
 
     /** 核验当前下行译文播报所需的云端密钥是否配置完整（防止上行闭麦跳过预检后误入无译文纯回环，修复 C01）。 */
     fun isDownlinkVoiceTranslationConfigured(settings: PhantomSettings): Boolean =
@@ -70,22 +78,31 @@ object HeadsetAudioGuard {
             settings.remoteMuteOriginalVoice &&
             isDownlinkVoiceTranslationConfigured(settings)
 
-    /** 代码层硬保护清洗：未连耳机时强制复位实时场景耳返与对方播报；关闭对方播报时同步复位消原声。 */
+    /** 代码层硬保护清洗：未连耳机且未开半双工自测时复位对方播报；切出实时翻译或关闭听对方时自动关闭双机自测；关闭对方播报时同步复位消原声。 */
     fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {
+        val nextSelfTest = settings.translateSelfTestEnabled &&
+            settings.sceneMode == SceneMode.TRANSLATE &&
+            settings.remoteListenEnabled
         val nextMonitor = if (headsetConnected || settings.sceneMode == SceneMode.RECORD_SEND) {
             settings.localMonitorEnabled
         } else {
             false
         }
-        val nextRemoteSpeak = if (headsetConnected) settings.remoteSpeakTranslation else false
-        val nextMuteOriginal = if (nextRemoteSpeak) settings.remoteMuteOriginalVoice else false
-        if (nextMonitor == settings.localMonitorEnabled &&
+        val nextRemoteSpeak = if (canEnableRemoteSpeak(headsetConnected, nextSelfTest)) {
+            settings.remoteSpeakTranslation
+        } else {
+            false
+        }
+        val nextMuteOriginal = if (nextRemoteSpeak && headsetConnected) settings.remoteMuteOriginalVoice else false
+        if (nextSelfTest == settings.translateSelfTestEnabled &&
+            nextMonitor == settings.localMonitorEnabled &&
             nextRemoteSpeak == settings.remoteSpeakTranslation &&
             nextMuteOriginal == settings.remoteMuteOriginalVoice
         ) {
             return settings
         }
         return settings.copy(
+            translateSelfTestEnabled = nextSelfTest,
             localMonitorEnabled = nextMonitor,
             remoteSpeakTranslation = nextRemoteSpeak,
             remoteMuteOriginalVoice = nextMuteOriginal,

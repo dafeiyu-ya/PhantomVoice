@@ -155,6 +155,8 @@ data class PhantomSettings(
     val translationTargetLang: String = "en",
     /** 实时翻译二期：开启白名单 App 播放回环内录，将对方外语实时译为悬浮双语字幕（默认关闭）。 */
     val remoteListenEnabled: Boolean = false,
+    /** 是否在屏幕上显示听对方悬浮双语字幕条（默认开启；关闭后不弹悬浮字幕，可纯靠耳机播报或抽屉查看）。 */
+    val remoteSubtitleOverlayEnabled: Boolean = true,
     /** 听对方字幕的源语种（方舟支持 "auto" 多语自动识别，同传 2.0 自动回落具体语种如 "en"）。 */
     val remoteSourceLang: String = "auto",
     /** 听对方字幕的译出目标语种（默认译为中文 "zh" 供自己阅读）。 */
@@ -167,6 +169,8 @@ data class PhantomSettings(
     val bridgeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
     /** 悬浮双语字幕条默认点击穿透不挡游戏操作，设为 false 可临时拖动调整字幕位置。 */
     val subtitleOverlayTouchLocked: Boolean = true,
+    /** 实时翻译单人双机自测（半双工对讲态：默认闭麦听对方、按住我发言防空气串音与循环互译，停机或切场景自动关闭）。 */
+    val translateSelfTestEnabled: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_MCP_PORT = 18765

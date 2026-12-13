@@ -130,6 +130,7 @@ class VoiceChangerPipeline(
     private val settingsFlow: StateFlow<PhantomSettings>,
     private val modeFlow: StateFlow<VoiceMode>,
     private val headsetConnectedFlow: StateFlow<Boolean> = MutableStateFlow(false),
+    private val selfTestUserSpeakingFlow: StateFlow<Boolean> = MutableStateFlow(false),
     private val isCommunicationMode: () -> Boolean = { false },
     private val isRemoteSpeaking: () -> Boolean = { false },
     private val onInject24k: (ByteArray) -> Unit,
@@ -730,6 +731,7 @@ class VoiceChangerPipeline(
             var consecutiveSilenceFrames = 0
             var turnStartedAtMs = 0L
             var stagedTimerTick = 0
+            var wasSelfTestSpeaking = false
 
             try {
                 for (frame in micFrames) {
@@ -740,6 +742,7 @@ class VoiceChangerPipeline(
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
                         stagedTimerTick = 0
+                        wasSelfTestSpeaking = false
                     }
 
                     val mode = modeFlow.value
@@ -796,15 +799,38 @@ class VoiceChangerPipeline(
 
                     when (mode) {
                         VoiceMode.MUTE -> {
+                            wasSelfTestSpeaking = false
                             updateVad(false)
                             continue
                         }
                         VoiceMode.PASSTHROUGH -> {
+                            wasSelfTestSpeaking = false
                             updateVad(false)
                             onInject16k(frame)
                             continue
                         }
                         VoiceMode.AI_CHANGE -> Unit
+                    }
+
+                    // ---- 半双工单人双机自测门控：仅按住「我发言」时采物理麦；松手瞬间优雅收尾并立刻闭麦防空气串音 ----
+                    val selfTestActive = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
+                    val selfTestSpeakingNow = selfTestActive && selfTestUserSpeakingFlow.value
+                    if (wasSelfTestSpeaking && !selfTestSpeakingNow) {
+                        if (activeAsrAudioCh != null) {
+                            Log.i(TAG, "SELF_TEST_PTT_RELEASE_CLOSE")
+                            activeAsrAudioCh?.close()
+                            activeAsrAudioCh = null
+                            consecutiveSilenceFrames = 0
+                            preRoll.clear()
+                        }
+                        updateVad(false)
+                    }
+                    wasSelfTestSpeaking = selfTestSpeakingNow
+                    if (selfTestActive && !selfTestSpeakingNow) {
+                        updateVad(false)
+                        consecutiveSpeechFrames = 0
+                        preRoll.clear()
+                        continue
                     }
 
                     // ---- 场景 B：实时语音对话 / 实时翻译模式 ----

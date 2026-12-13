@@ -62,6 +62,7 @@ class RemoteTranslationPipeline(
     private val scope: CoroutineScope,
     private val settingsFlow: StateFlow<PhantomSettings>,
     private val headsetConnectedFlow: StateFlow<Boolean> = MutableStateFlow(true),
+    private val selfTestUserSpeakingFlow: StateFlow<Boolean> = MutableStateFlow(false),
     private val isCommunicationMode: () -> Boolean = { false },
     private val onUnsafeRouteDetected: () -> Unit = {},
     private val onDownlinkUnusable: (String) -> Unit = {},
@@ -80,7 +81,7 @@ class RemoteTranslationPipeline(
         prebufferMaxWaitMs = 60L,
         idlePauseTimeoutMs = 850L,
         isCommunicationMode = isCommunicationMode,
-        requireHeadsetRoute = { true },
+        requireHeadsetRoute = { !HeadsetAudioGuard.isTranslateSelfTestActive(settingsFlow.value) },
         onUnsafeRouteDetected = onUnsafeRouteDetected,
     )
     private var mainJob: Job? = null
@@ -126,6 +127,15 @@ class RemoteTranslationPipeline(
         consecutiveFailureCount.set(0)
     }
 
+    private fun canSpeakRemoteNow(cfg: PhantomSettings): Boolean {
+        val selfTest = HeadsetAudioGuard.isTranslateSelfTestActive(cfg)
+        if (selfTest && selfTestUserSpeakingFlow.value) return false
+        return cfg.sceneMode == SceneMode.TRANSLATE &&
+            cfg.remoteListenEnabled &&
+            cfg.remoteSpeakTranslation &&
+            HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnectedFlow.value, selfTest)
+    }
+
     /** 供外放防串麦门控查询：当前下行是否正在（或刚结束 350ms 内）播放对方人声。 */
     fun isRecentlySpeaking(tailGuardMs: Long = REMOTE_ECHO_TAIL_GUARD_MS): Boolean {
         val ts = lastRemoteSpeechAtMs
@@ -141,11 +151,7 @@ class RemoteTranslationPipeline(
             for (item in sq) {
                 if (item.epoch != configEpoch.get()) continue
                 val cfg = settingsFlow.value
-                if (cfg.sceneMode != SceneMode.TRANSLATE ||
-                    !cfg.remoteListenEnabled ||
-                    !cfg.remoteSpeakTranslation ||
-                    !headsetConnectedFlow.value
-                ) {
+                if (!canSpeakRemoteNow(cfg)) {
                     continue
                 }
                 val ttsConfig = cfg.effectiveTtsConfig()
@@ -163,10 +169,7 @@ class RemoteTranslationPipeline(
                                 val live = settingsFlow.value
                                 if (item.epoch == configEpoch.get() &&
                                     chunk.isNotEmpty() &&
-                                    live.sceneMode == SceneMode.TRANSLATE &&
-                                    live.remoteListenEnabled &&
-                                    live.remoteSpeakTranslation &&
-                                    headsetConnectedFlow.value
+                                    canSpeakRemoteNow(live)
                                 ) {
                                     val remain = (MAX_REMOTE_SPEAK_BYTES - sentenceBuf.size()).coerceAtLeast(0)
                                     if (remain > 0) {
@@ -178,10 +181,7 @@ class RemoteTranslationPipeline(
                         )
                         val live = settingsFlow.value
                         if (item.epoch == configEpoch.get() &&
-                            live.sceneMode == SceneMode.TRANSLATE &&
-                            live.remoteListenEnabled &&
-                            live.remoteSpeakTranslation &&
-                            headsetConnectedFlow.value
+                            canSpeakRemoteNow(live)
                         ) {
                             val fullPcm = sentenceBuf.toByteArray()
                             if (fullPcm.isNotEmpty()) {
@@ -236,7 +236,9 @@ class RemoteTranslationPipeline(
             var lastSpeechAtMs = 0L
             var lastFrameAtMs = 0L
             var wasEnabled = false
-            var wasSpeakEnabled = settingsFlow.value.remoteSpeakTranslation && headsetConnectedFlow.value
+            var wasSpeakEnabled = canSpeakRemoteNow(settingsFlow.value)
+            var wasSelfTestMutedDownlink = false
+            var selfTestListenResumeAtMs = 0L
             var lastEngine = settingsFlow.value.translationEngine
             var lastRemoteSrc = settingsFlow.value.remoteSourceLang
             var lastRemoteTgt = settingsFlow.value.remoteTargetLang
@@ -248,10 +250,7 @@ class RemoteTranslationPipeline(
             }
 
             fun prewarmDownlinkTtsIfNeeded(cfg: PhantomSettings) {
-                if (cfg.sceneMode == SceneMode.TRANSLATE &&
-                    cfg.remoteListenEnabled &&
-                    cfg.remoteSpeakTranslation &&
-                    headsetConnectedFlow.value &&
+                if (canSpeakRemoteNow(cfg) &&
                     cfg.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
                 ) {
                     scope.launch(Dispatchers.IO) {
@@ -271,8 +270,10 @@ class RemoteTranslationPipeline(
                     val frame = recv?.getOrNull()
                     val now = System.currentTimeMillis()
                     val settings = settingsFlow.value
-                    val speakNow = settings.remoteSpeakTranslation && headsetConnectedFlow.value
+                    val speakNow = canSpeakRemoteNow(settings)
                     val enabled = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
+                    val selfTestMutedDownlink = HeadsetAudioGuard.isTranslateSelfTestActive(settings) &&
+                        selfTestUserSpeakingFlow.value
 
                     if (wasSpeakEnabled && !speakNow) {
                         // 关闭对方译文语音播报时立刻失效旧代次播报并清音，同传 2.0 活跃会话也及时切回纯字幕 s2t
@@ -298,6 +299,8 @@ class RemoteTranslationPipeline(
                     wasSpeakEnabled = speakNow
 
                     if (!enabled) {
+                        wasSelfTestMutedDownlink = false
+                        selfTestListenResumeAtMs = 0L
                         if (wasEnabled) {
                             wasEnabled = false
                             invalidateAllTurns()
@@ -308,6 +311,28 @@ class RemoteTranslationPipeline(
                             remoteVoicePlayer.flush()
                             _metrics.value = RemoteTranslationMetrics()
                         }
+                        continue
+                    }
+
+                    // 半双工单人双机自测：用户按住「我发言」期间立刻暂停下行内录与外放播报，防空气串音与循环互译
+                    if (selfTestMutedDownlink) {
+                        if (!wasSelfTestMutedDownlink) {
+                            wasSelfTestMutedDownlink = true
+                            invalidateAllTurns()
+                            drainSpeakQueue()
+                            activeSpeakTurnJob?.cancel()
+                            remoteVoicePlayer.flush()
+                            preRoll.clear()
+                            consecutiveSpeech = 0
+                            consecutiveSilence = 0
+                            _metrics.update { it.copy(listeningActive = false) }
+                        }
+                        continue
+                    } else if (wasSelfTestMutedDownlink) {
+                        wasSelfTestMutedDownlink = false
+                        selfTestListenResumeAtMs = now + SELF_TEST_LISTEN_COOLDOWN_MS
+                    }
+                    if (selfTestListenResumeAtMs > 0L && now < selfTestListenResumeAtMs) {
                         continue
                     }
 
@@ -462,7 +487,7 @@ class RemoteTranslationPipeline(
                 activeTurnCh = null
                 return audioCh
             }
-            val mode = if (settings.remoteSpeakTranslation && headsetConnectedFlow.value) "s2s" else "s2t"
+            val mode = if (canSpeakRemoteNow(settings)) "s2s" else "s2t"
             var jobRef: Job? = null
             val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 if (turnEpoch != configEpoch.get()) {
@@ -490,8 +515,7 @@ class RemoteTranslationPipeline(
                     onEmit = { pcm ->
                         if (turnEpoch == configEpoch.get() &&
                             turnSeq >= highestCommittedTurnSeq.get() &&
-                            settingsFlow.value.remoteSpeakTranslation &&
-                            headsetConnectedFlow.value &&
+                            canSpeakRemoteNow(settingsFlow.value) &&
                             pcm.isNotEmpty()
                         ) {
                             audioDeliveredInTurn = true
@@ -542,9 +566,7 @@ class RemoteTranslationPipeline(
                         onTranslatedAudio24k = { pcm24k ->
                             if (turnEpoch != configEpoch.get() || pcm24k.isEmpty()) return@runSession
                             if (!ensureRemoteOrderReady()) return@runSession
-                            if (settingsFlow.value.remoteSpeakTranslation &&
-                                headsetConnectedFlow.value
-                            ) {
+                            if (canSpeakRemoteNow(settingsFlow.value)) {
                                 astPrebuffer.push(pcm24k)
                             }
                         },
@@ -563,6 +585,8 @@ class RemoteTranslationPipeline(
                         Log.w(TAG, "REMOTE_AST2_TIMEOUT: ${te.message}")
                         _metrics.update {
                             it.copy(
+                                sourceSubtitle = "",
+                                translatedSubtitle = "",
                                 lastError = "对方语音同传超时，请稍后重试",
                                 subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                             )
@@ -580,6 +604,8 @@ class RemoteTranslationPipeline(
                         Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
                         _metrics.update {
                             it.copy(
+                                sourceSubtitle = "",
+                                translatedSubtitle = "",
                                 lastError = t.message ?: "对方语音同传失败",
                                 subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                             )
@@ -682,7 +708,7 @@ class RemoteTranslationPipeline(
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
-                            if (settingsFlow.value.remoteSpeakTranslation && headsetConnectedFlow.value) {
+                            if (canSpeakRemoteNow(settingsFlow.value)) {
                                 val queued = QueuedRemoteSpeak(trText, turnEpoch)
                                 if (!speakQueue.trySend(queued).isSuccess) {
                                     speakQueue.tryReceive()
@@ -760,6 +786,8 @@ class RemoteTranslationPipeline(
                     Log.w(TAG, "REMOTE_ASR_TIMEOUT: ${te.message}")
                     _metrics.update {
                         it.copy(
+                            sourceSubtitle = "",
+                            translatedSubtitle = "",
                             lastError = "对方语音识别超时",
                             subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                         )
@@ -774,6 +802,8 @@ class RemoteTranslationPipeline(
                     Log.w(TAG, "REMOTE_ASR_ERR: ${t.message}")
                     _metrics.update {
                         it.copy(
+                            sourceSubtitle = "",
+                            translatedSubtitle = "",
                             lastError = t.message ?: "对方语音识别失败",
                             subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                         )
@@ -880,5 +910,7 @@ class RemoteTranslationPipeline(
         internal const val REMOTE_ORDER_WAIT_MS = 1_800L
         /** 开启「屏蔽对方原声」时，连续下行异常达到此次数即自动恢复对方原声防持续失声。 */
         private const val AUTO_RESTORE_FAILURE_THRESHOLD = 2
+        /** 单人双机自测松手切回「听对方」后的短尾音静默冷却（ms），防止刚发出的句尾残响触发下行。 */
+        private const val SELF_TEST_LISTEN_COOLDOWN_MS = 350L
     }
 }

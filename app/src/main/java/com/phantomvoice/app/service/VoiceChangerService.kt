@@ -73,6 +73,7 @@ class VoiceChangerService : Service() {
     private val settingsState = MutableStateFlow(PhantomSettings())
     private val modeState = MutableStateFlow(VoiceMode.AI_CHANGE)
     private val headsetConnectedState = MutableStateFlow(false)
+    private val selfTestUserSpeakingState = MutableStateFlow(false)
 
     private var bridgeHost: AudioBridgeHost? = null
     private var micCapture: HostMicCapture? = null
@@ -199,6 +200,10 @@ class VoiceChangerService : Service() {
                 }
                 settingsState.value = settings
                 modeState.value = settings.voiceMode
+                val selfTestActiveNow = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
+                if (!selfTestActiveNow && selfTestUserSpeakingState.value) {
+                    selfTestUserSpeakingState.value = false
+                }
                 PhantomRuntimeHub.update {
                     it.copy(
                         sceneMode = settings.sceneMode,
@@ -211,7 +216,10 @@ class VoiceChangerService : Service() {
                         remoteSourceLang = settings.remoteSourceLang,
                         remoteTargetLang = settings.remoteTargetLang,
                         remoteListenEnabled = settings.remoteListenEnabled,
+                        remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
                         remoteSpeakTranslation = settings.remoteSpeakTranslation,
+                        translateSelfTestEnabled = selfTestActiveNow,
+                        selfTestUserSpeaking = selfTestActiveNow && selfTestUserSpeakingState.value,
                         subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
                         overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
                         mode = settings.voiceMode,
@@ -343,6 +351,11 @@ class VoiceChangerService : Service() {
                 pipeline?.clearStagedClip()
                 return START_STICKY
             }
+            ACTION_SET_SELF_TEST_SPEAKING -> {
+                val speaking = intent.getBooleanExtra(EXTRA_SELF_TEST_SPEAKING, false)
+                setSelfTestUserSpeaking(speaking)
+                return START_STICKY
+            }
             else -> {
                 stopGeneration++
                 userWantsRunning = true
@@ -429,17 +442,25 @@ class VoiceChangerService : Service() {
     private fun toggleRemoteListen() {
         val next = !settingsState.value.remoteListenEnabled
         val nextLocked = if (!next) true else settingsState.value.subtitleOverlayTouchLocked
+        if (!next) {
+            selfTestUserSpeakingState.value = false
+        }
+        val hasHeadset = isHeadsetOutputConnected()
         scope.launch {
             settingsStore.update {
-                it.copy(
+                val updated = it.copy(
                     remoteListenEnabled = next,
+                    translateSelfTestEnabled = if (!next) false else it.translateSelfTestEnabled,
                     subtitleOverlayTouchLocked = nextLocked,
                 )
+                HeadsetAudioGuard.sanitizeSettings(updated, hasHeadset)
             }
         }
         PhantomRuntimeHub.update {
             it.copy(
                 remoteListenEnabled = next,
+                translateSelfTestEnabled = if (!next) false else it.translateSelfTestEnabled,
+                selfTestUserSpeaking = if (!next) false else it.selfTestUserSpeaking,
                 subtitleOverlayTouchLocked = nextLocked,
             )
         }
@@ -451,12 +472,13 @@ class VoiceChangerService : Service() {
 
     private fun toggleSubtitleTouchLocked() {
         val cur = settingsState.value
-        if (!cur.remoteListenEnabled) {
-            // 未开启字幕时长按「字幕」：自动开启并直接进入拖动解锁态，绝不静默篡改隐藏态锁状态
+        if (!cur.remoteListenEnabled || !cur.remoteSubtitleOverlayEnabled) {
+            // 未开启听对方或未开启悬浮字幕时长按「字幕」：自动开启并直接进入拖动解锁态，绝不静默篡改隐藏态锁状态
             scope.launch {
                 settingsStore.update {
                     it.copy(
                         remoteListenEnabled = true,
+                        remoteSubtitleOverlayEnabled = true,
                         subtitleOverlayTouchLocked = false,
                     )
                 }
@@ -464,6 +486,7 @@ class VoiceChangerService : Service() {
             PhantomRuntimeHub.update {
                 it.copy(
                     remoteListenEnabled = true,
+                    remoteSubtitleOverlayEnabled = true,
                     subtitleOverlayTouchLocked = false,
                 )
             }
@@ -973,6 +996,7 @@ class VoiceChangerService : Service() {
                 scope = scope,
                 settingsFlow = settingsState,
                 headsetConnectedFlow = headsetConnectedState,
+                selfTestUserSpeakingFlow = selfTestUserSpeakingState,
                 isCommunicationMode = inVoipMode,
                 onUnsafeRouteDetected = { handleUnsafeActualRoute(true) },
                 onDownlinkUnusable = handleDownlinkUnusableRestore,
@@ -984,6 +1008,7 @@ class VoiceChangerService : Service() {
                 settingsFlow = settingsState,
                 modeFlow = modeState,
                 headsetConnectedFlow = headsetConnectedState,
+                selfTestUserSpeakingFlow = selfTestUserSpeakingState,
                 isCommunicationMode = inVoipMode,
                 isRemoteSpeaking = { remotePipe.isRecentlySpeaking() },
                 onInject24k = { host.sendInjectPcm24k(it) },
@@ -1217,6 +1242,7 @@ class VoiceChangerService : Service() {
     private fun enterCallYieldState() {
         if (yieldedForCall && bridgeHost == null && bridgeLaunchJob?.isActive != true) return
         yieldedForCall = true
+        selfTestUserSpeakingState.value = false
         ++launchGeneration
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
@@ -1414,28 +1440,38 @@ class VoiceChangerService : Service() {
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
         teardownBridgeAndPipeline(keepYieldState = false)
-        // 停止引擎时自动复位耳返为关闭、字幕条为点击穿透锁定，防止下次启动外放啸叫或字幕拦截游戏触控
+        val currentHeadset = isHeadsetOutputConnected()
+        selfTestUserSpeakingState.value = false
+        // 停止引擎时自动复位耳返、字幕锁定与单人双机自测态，防止下次启动外放啸叫或残留自测闭麦
         val needResetMonitor = settingsState.value.localMonitorEnabled
         val needResetLock = !settingsState.value.subtitleOverlayTouchLocked
-        if (needResetMonitor || needResetLock) {
-            settingsState.value = settingsState.value.copy(
-                localMonitorEnabled = false,
-                subtitleOverlayTouchLocked = true,
+        val needResetSelfTest = settingsState.value.translateSelfTestEnabled
+        if (needResetMonitor || needResetLock || needResetSelfTest) {
+            val cleaned = HeadsetAudioGuard.sanitizeSettings(
+                settingsState.value.copy(
+                    localMonitorEnabled = false,
+                    subtitleOverlayTouchLocked = true,
+                    translateSelfTestEnabled = false,
+                ),
+                headsetConnected = currentHeadset,
             )
+            settingsState.value = cleaned
             val store = settingsStore
             teardownScope.launch {
                 runCatching {
                     store.update { cur ->
-                        if (cur.localMonitorEnabled || !cur.subtitleOverlayTouchLocked) {
-                            cur.copy(localMonitorEnabled = false, subtitleOverlayTouchLocked = true)
-                        } else {
-                            cur
-                        }
+                        HeadsetAudioGuard.sanitizeSettings(
+                            cur.copy(
+                                localMonitorEnabled = false,
+                                subtitleOverlayTouchLocked = true,
+                                translateSelfTestEnabled = false,
+                            ),
+                            headsetConnected = currentHeadset,
+                        )
                     }
                 }
             }
         }
-        val currentHeadset = isHeadsetOutputConnected()
         if (!keepErrorState) {
             PhantomRuntimeHub.update {
                 RuntimeSnapshot(
@@ -1451,7 +1487,10 @@ class VoiceChangerService : Service() {
                     remoteSourceLang = settingsState.value.remoteSourceLang,
                     remoteTargetLang = settingsState.value.remoteTargetLang,
                     remoteListenEnabled = settingsState.value.remoteListenEnabled,
+                    remoteSubtitleOverlayEnabled = settingsState.value.remoteSubtitleOverlayEnabled,
                     remoteSpeakTranslation = settingsState.value.remoteSpeakTranslation,
+                    translateSelfTestEnabled = false,
+                    selfTestUserSpeaking = false,
                     subtitleOverlayTouchLocked = settingsState.value.subtitleOverlayTouchLocked,
                     overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
                     headsetConnected = currentHeadset,
@@ -1473,6 +1512,15 @@ class VoiceChangerService : Service() {
         } else {
             stopSelf()
         }
+    }
+
+    private fun setSelfTestUserSpeaking(speaking: Boolean) {
+        val active = HeadsetAudioGuard.isTranslateSelfTestActive(settingsState.value) &&
+            PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
+        val next = speaking && active
+        if (selfTestUserSpeakingState.value == next) return
+        selfTestUserSpeakingState.value = next
+        PhantomRuntimeHub.update { it.copy(selfTestUserSpeaking = next) }
     }
 
     private fun ensureNotificationChannel() {
@@ -1635,10 +1683,12 @@ class VoiceChangerService : Service() {
         const val ACTION_INJECT_STAGED = "com.phantomvoice.app.action.INJECT_STAGED"
         const val ACTION_REARM_STAGED = "com.phantomvoice.app.action.REARM_STAGED"
         const val ACTION_CLEAR_STAGED = "com.phantomvoice.app.action.CLEAR_STAGED"
+        const val ACTION_SET_SELF_TEST_SPEAKING = "com.phantomvoice.app.action.SET_SELF_TEST_SPEAKING"
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_SCENE_MODE = "extra_scene_mode"
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_EXPECTED_REQ_SEQ = "extra_expected_req_seq"
+        const val EXTRA_SELF_TEST_SPEAKING = "extra_self_test_speaking"
 
         fun start(context: Context) {
             val intent = Intent(context, VoiceChangerService::class.java).setAction(ACTION_START)
@@ -1702,6 +1752,13 @@ class VoiceChangerService : Service() {
 
         fun clearStagedClip(context: Context) {
             runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_CLEAR_STAGED)) }
+        }
+
+        fun setSelfTestSpeaking(context: Context, speaking: Boolean) {
+            val intent = Intent(context, VoiceChangerService::class.java)
+                .setAction(ACTION_SET_SELF_TEST_SPEAKING)
+                .putExtra(EXTRA_SELF_TEST_SPEAKING, speaking)
+            runCatching { context.startService(intent) }
         }
     }
 }

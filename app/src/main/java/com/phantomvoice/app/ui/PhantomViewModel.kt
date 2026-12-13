@@ -144,6 +144,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                         sceneMode = SceneMode.REALTIME_CHAT,
                         localMonitorEnabled = false,
                         subtitleOverlayTouchLocked = true,
+                        translateSelfTestEnabled = false,
                     )
                 } else if (validSpeaker != cur.speakerId) {
                     cur.copy(speakerId = validSpeaker)
@@ -492,10 +493,15 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleRemoteListen() {
+        val turningOff = settings.value.remoteListenEnabled
+        if (turningOff && runtime.value.runState == EngineRunState.RUNNING) {
+            VoiceChangerService.setSelfTestSpeaking(getApplication(), false)
+        }
         updateSettings { cur ->
             val next = !cur.remoteListenEnabled
             cur.copy(
                 remoteListenEnabled = next,
+                translateSelfTestEnabled = if (!next) false else cur.translateSelfTestEnabled,
                 subtitleOverlayTouchLocked = if (!next) true else cur.subtitleOverlayTouchLocked,
             )
         }
@@ -522,51 +528,87 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * 切换对方译文语音播报（3B 代码层硬保护）：未连接耳机时硬禁止开启并返回轻提示。
+     * 切换「翻译对方声音」：
+     * - 佩戴耳机开启时：直接听翻译后的语音并自动替换对方通话原声（不消游戏音效）；
+     * - 双机自测模式无耳机时：允许半双工外放播报译文；
+     * - 关闭时：听对方原声，不播报译文。
      */
-    fun toggleRemoteSpeakTranslation(): String? {
+    fun toggleRemoteVoiceTranslation(): String? {
         val cur = settings.value
-        val wantOn = !cur.remoteSpeakTranslation
         val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
+        val selfTest = HeadsetAudioGuard.isTranslateSelfTestActive(cur)
+        val currentlyOn = cur.remoteSpeakTranslation && HeadsetAudioGuard.canEnableRemoteSpeak(hasHeadset, selfTest)
+        val wantOn = !currentlyOn
         _headsetConnected.value = hasHeadset
         PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
-        if (wantOn && !HeadsetAudioGuard.canEnableRemoteSpeak(hasHeadset)) {
+        if (wantOn && !HeadsetAudioGuard.canEnableRemoteSpeak(hasHeadset, selfTest)) {
             return HeadsetAudioGuard.TIP_REMOTE_SPEAK_NEEDS_HEADSET
         }
         updateSettings {
             it.copy(
                 remoteSpeakTranslation = wantOn,
-                remoteMuteOriginalVoice = if (!wantOn) false else it.remoteMuteOriginalVoice,
+                remoteMuteOriginalVoice = wantOn && hasHeadset,
             )
         }
-        return null
+        return if (!wantOn && !cur.remoteSubtitleOverlayEnabled) {
+            "已关闭翻译对方声音 · 悬浮字幕当前也已关闭"
+        } else {
+            null
+        }
     }
 
-    /** 切换「屏蔽对方原声（仅听译文）」：仅在连耳机且开启对方语音播报时允许开启。 */
-    fun toggleRemoteMuteOriginalVoice(): String? {
+    /** 切换实时翻译「单人双机自测（半双工对讲态）」：默认闭麦听对方、按住我发言防空气串音与循环互译，停机自动关闭。 */
+    fun toggleTranslateSelfTest(): String? {
         val cur = settings.value
-        val wantOn = !cur.remoteMuteOriginalVoice
-        val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
-        _headsetConnected.value = hasHeadset
-        PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
-        if (wantOn) {
-            if (!HeadsetAudioGuard.canEnableRemoteSpeak(hasHeadset)) {
-                return HeadsetAudioGuard.TIP_REMOTE_SPEAK_NEEDS_HEADSET
-            }
-            if (!cur.remoteSpeakTranslation) {
-                return "请先开启「语音播报对方译文」后再屏蔽对方原声"
+        val wantOn = !cur.translateSelfTestEnabled
+        if (wantOn && cur.sceneMode != SceneMode.TRANSLATE) {
+            return "请先切到「实时翻译」场景后开启双机自测"
+        }
+        if (!wantOn && runtime.value.runState == EngineRunState.RUNNING) {
+            VoiceChangerService.setSelfTestSpeaking(getApplication(), false)
+        }
+        updateSettings { latest ->
+            if (wantOn) {
+                latest.copy(
+                    translateSelfTestEnabled = true,
+                    remoteListenEnabled = true,
+                    voiceMode = VoiceMode.AI_CHANGE,
+                )
+            } else {
+                latest.copy(translateSelfTestEnabled = false)
             }
         }
-        updateSettings { it.copy(remoteMuteOriginalVoice = wantOn) }
-        return if (wantOn) "已开启屏蔽对方通话原声（仅耳机听译文）" else "已恢复正常听对方原声"
+        return if (wantOn) HeadsetAudioGuard.TIP_SELF_TEST_ENABLED else HeadsetAudioGuard.TIP_SELF_TEST_DISABLED
     }
 
-    /** 切换悬浮字幕拖动解锁（仅引擎运行且听对方开启时允许解锁拖动，防止待命态“解锁空气”）。 */
+    fun setSelfTestSpeaking(speaking: Boolean) {
+        if (runtime.value.runState != EngineRunState.RUNNING) return
+        VoiceChangerService.setSelfTestSpeaking(getApplication(), speaking)
+    }
+
+    /** 切换屏幕上是否显示听对方悬浮双语字幕条（关闭后仅靠耳机语音播报或抽屉内查看）。 */
+    fun toggleRemoteSubtitleOverlay(): String? {
+        val cur = settings.value
+        val wantOn = !cur.remoteSubtitleOverlayEnabled
+        updateSettings {
+            it.copy(
+                remoteSubtitleOverlayEnabled = wantOn,
+                subtitleOverlayTouchLocked = if (!wantOn) true else it.subtitleOverlayTouchLocked,
+            )
+        }
+        return if (!wantOn && !cur.remoteSpeakTranslation) {
+            "当前未开启语音播报，关闭悬浮字幕后仅在本页查看译文"
+        } else {
+            null
+        }
+    }
+
+    /** 切换悬浮字幕拖动解锁（仅引擎运行、听对方与悬浮字幕均开启时允许解锁拖动，防止待命态“解锁空气”）。 */
     fun toggleSubtitleTouchLock(): String? {
         val cur = settings.value
         val wantUnlock = cur.subtitleOverlayTouchLocked
-        if (wantUnlock && (runtime.value.runState != EngineRunState.RUNNING || !cur.remoteListenEnabled)) {
-            return "启动实时翻译并开启听对方后可调整字幕位置"
+        if (wantUnlock && (runtime.value.runState != EngineRunState.RUNNING || !cur.remoteListenEnabled || !cur.remoteSubtitleOverlayEnabled)) {
+            return "启动实时翻译并开启悬浮字幕后可调整字幕位置"
         }
         updateSettings { it.copy(subtitleOverlayTouchLocked = !it.subtitleOverlayTouchLocked) }
         return null

@@ -1839,4 +1839,142 @@ class CoreIntegrationAndSecurityTest {
             scope.cancel()
         }
     }
+
+    /**
+     * 实时翻译「单人双机自测（半双工对讲态）」全链路回归：
+     * - 未按住「我发言」时，上行物理麦严格闭麦不触发识别，防止对着另一部手机说话或对方外放回录导致串音循环；
+     * - 按住「我发言」期间，上行正常采音且松手瞬间立刻收尾译出；同时下行监听自动暂停静音不串音；
+     * - 松手切回听对方后，无耳机状态下行同传可按 s2s 模式放行播报。
+     */
+    @Test
+    fun translateSelfTestEnforcesHalfDuplexMutualExclusionAndSpeakerDownlink() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                translationSourceLang = "zh",
+                translationTargetLang = "en",
+                remoteListenEnabled = true,
+                remoteSpeakTranslation = true,
+                translateSelfTestEnabled = true,
+                endpointSilenceMs = 400,
+                vadRmsThreshold = 300,
+            ),
+        )
+        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
+        val headsetFlow = MutableStateFlow(false) // 刻意模拟不戴耳机双机放桌自测
+        val selfTestSpeakingFlow = MutableStateFlow(false)
+
+        val uplinkSessions = AtomicInteger(0)
+        val uplinkInjected = CompletableDeferred<Unit>()
+        val uplinkAst = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                uplinkSessions.incrementAndGet()
+                for (ignored in audioFrames16k) {
+                    // 等待松手自动关闭 audioFrames16k
+                }
+                onSourceSubtitle("你好")
+                onTranslatedSubtitle("Hello")
+                onTranslatedAudio24k(ByteArray(4800) { 7 })
+                onTranslatedAudioSentenceEnd()
+            }
+        }
+
+        val downlinkModes = java.util.Collections.synchronizedList(ArrayList<String>())
+        val downlinkDone = CompletableDeferred<Unit>()
+        val downlinkAst = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                downlinkModes.add(mode)
+                for (ignored in audioFrames16k) {
+                    // consume
+                }
+                onSourceSubtitle("Hello there")
+                onTranslatedSubtitle("你好呀")
+                onTranslatedAudioSentenceEnd()
+                downlinkDone.complete(Unit)
+            }
+        }
+
+        val pipe = VoiceChangerPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            headsetConnectedFlow = headsetFlow,
+            selfTestUserSpeakingFlow = selfTestSpeakingFlow,
+            onInject24k = { if (it.isNotEmpty()) uplinkInjected.complete(Unit) },
+            onInject16k = {},
+            onClearQueue = {},
+            liveInterpret2Engine = uplinkAst,
+        )
+        val remotePipe = RemoteTranslationPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            headsetConnectedFlow = headsetFlow,
+            selfTestUserSpeakingFlow = selfTestSpeakingFlow,
+            liveInterpret2Engine = downlinkAst,
+        )
+
+        val micCh = Channel<ByteArray>(capacity = 256)
+        val remoteCh = Channel<ByteArray>(capacity = 256)
+        pipe.start(micCh)
+        remotePipe.start(remoteCh)
+        try {
+            val speech = ByteArray(640) { i -> if (i % 2 == 0) 0 else 10 }
+            val silence = ByteArray(640)
+
+            // 1. 默认「听对方」状态（未按住发言）：对着物理麦说话绝不触发上行
+            repeat(8) { micCh.send(speech) }
+            delay(120L)
+            assertEquals("半双工自测未按住发言时，物理麦必须严格闭麦", 0, uplinkSessions.get())
+
+            // 2. 按住「我发言」：上行正常触发，同时下行严格暂停不触发
+            selfTestSpeakingFlow.value = true
+            repeat(6) { micCh.send(speech) }
+            repeat(8) { remoteCh.send(speech) }
+            delay(120L)
+            assertEquals("按住发言期间，下行必须静音暂停零触发", 0, downlinkModes.size)
+
+            // 3. 松手结束发言：无需等静音窗口，送入 1 帧即优雅收尾并产出译文音频
+            selfTestSpeakingFlow.value = false
+            micCh.send(speech)
+            withTimeout(2500L) { uplinkInjected.await() }
+            assertEquals("松手后本轮发言应正常完成一次翻译注入", 1, uplinkSessions.get())
+
+            // 4. 冷却结束切回「听对方」：即使未连耳机，半双工自测下也放行 s2s 语音播报模式
+            delay(420L)
+            repeat(6) { remoteCh.send(speech) }
+            repeat(38) { remoteCh.send(silence) }
+            withTimeout(3000L) { downlinkDone.await() }
+            assertEquals("半双工自测听对方时即使无耳机也应以 s2s 模式放行播报", listOf("s2s"), downlinkModes.toList())
+        } finally {
+            micCh.close()
+            remoteCh.close()
+            pipe.stop()
+            remotePipe.stop()
+            scope.cancel()
+        }
+    }
 }

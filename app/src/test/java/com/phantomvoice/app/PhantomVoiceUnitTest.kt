@@ -1200,4 +1200,63 @@ class PhantomVoiceUnitTest {
         assertEquals("zh", autoZh.sourceLang)
         assertEquals("en", autoZh.targetLang)
     }
+
+    @Test
+    fun headsetGuardSupportsHalfDuplexSelfTestSpeakerPlaybackAndCleansUpOnExit() {
+        // 正常实时翻译无耳机时：不允许外放播报对方译文
+        assertFalse(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = false, selfTestEnabled = false))
+        // 半双工单人双机自测无耳机时：允许外放播报对方译文（因采麦与播报互斥），但仍禁止耳返与屏蔽原声
+        assertTrue(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = false, selfTestEnabled = true))
+
+        val selfTestSettings = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteSpeakTranslation = true,
+            remoteMuteOriginalVoice = true,
+            localMonitorEnabled = true,
+            translateSelfTestEnabled = true,
+        )
+        val sanitizedInSelfTest = HeadsetAudioGuard.sanitizeSettings(selfTestSettings, headsetConnected = false)
+        assertTrue("自测模式保留开启", sanitizedInSelfTest.translateSelfTestEnabled)
+        assertTrue("自测模式无耳机时允许保留对方译文播报", sanitizedInSelfTest.remoteSpeakTranslation)
+        assertFalse("自测模式无耳机时仍禁止实时耳返防按住说话啸叫", sanitizedInSelfTest.localMonitorEnabled)
+        assertFalse("无耳机时不激活屏蔽对方原声", sanitizedInSelfTest.remoteMuteOriginalVoice)
+
+        // 切出实时翻译场景时：自动关闭双机自测并复位无耳机对方播报
+        val leftScene = HeadsetAudioGuard.sanitizeSettings(
+            sanitizedInSelfTest.copy(sceneMode = SceneMode.REALTIME_CHAT),
+            headsetConnected = false,
+        )
+        assertFalse("切出实时翻译必须自动关闭双机自测", leftScene.translateSelfTestEnabled)
+        assertFalse("退出自测且无耳机时必须自动关闭对方播报", leftScene.remoteSpeakTranslation)
+
+        // 手动退出双机自测且无耳机时：同步复位对方播报
+        val exitedSelfTest = HeadsetAudioGuard.sanitizeSettings(
+            sanitizedInSelfTest.copy(translateSelfTestEnabled = false),
+            headsetConnected = false,
+        )
+        assertFalse(exitedSelfTest.translateSelfTestEnabled)
+        assertFalse(exitedSelfTest.remoteSpeakTranslation)
+
+        // 关闭「听对方」总开关时：必须同步退出双机自测并复位无耳机外放播报，绝不残留闭麦态
+        val disabledRemoteListen = HeadsetAudioGuard.sanitizeSettings(
+            sanitizedInSelfTest.copy(remoteListenEnabled = false),
+            headsetConnected = false,
+        )
+        assertFalse("关闭听对方总开关必须自动退出双机自测", disabledRemoteListen.translateSelfTestEnabled)
+        assertFalse("关闭听对方后无耳机必须同步复位对方播报", disabledRemoteListen.remoteSpeakTranslation)
+
+        // 悬浮字幕独立开关默认开启，关闭后不影响耳机翻译对方声音
+        val audioOnlySettings = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteSubtitleOverlayEnabled = false,
+            remoteSpeakTranslation = true,
+            remoteMuteOriginalVoice = true,
+        )
+        val sanitizedAudioOnly = HeadsetAudioGuard.sanitizeSettings(audioOnlySettings, headsetConnected = true)
+        assertFalse(sanitizedAudioOnly.remoteSubtitleOverlayEnabled)
+        assertTrue(sanitizedAudioOnly.remoteSpeakTranslation)
+        assertTrue(sanitizedAudioOnly.remoteMuteOriginalVoice)
+    }
 }

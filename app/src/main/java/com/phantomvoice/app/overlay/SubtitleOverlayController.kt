@@ -83,6 +83,7 @@ class SubtitleOverlayController(
         val shouldExist = snapshot.runState == EngineRunState.RUNNING &&
             snapshot.sceneMode == SceneMode.TRANSLATE &&
             snapshot.remoteListenEnabled &&
+            snapshot.remoteSubtitleOverlayEnabled &&
             Settings.canDrawOverlays(context)
 
         if (!shouldExist) {
@@ -134,8 +135,8 @@ class SubtitleOverlayController(
             err = err,
             locked = locked,
         )
-        sourceText?.visibility = if (src.isNotEmpty()) View.VISIBLE else View.GONE
-        sourceText?.text = src
+        sourceText?.visibility = if (!display.isError && src.isNotEmpty()) View.VISIBLE else View.GONE
+        sourceText?.text = if (display.isError) "" else src
 
         translatedText?.text = display.primaryText
         translatedText?.setTextColor(if (display.isError) DANGER else INK_MAIN)
