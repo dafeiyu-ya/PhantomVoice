@@ -40,6 +40,7 @@ data class RuntimeSnapshot(
     val remoteSubtitleOverlayEnabled: Boolean = true,
     val subtitleOverlayTouchLocked: Boolean = true,
     val overlayEdgeGravityEnabled: Boolean = true,
+    val overlayTapSoundEnabled: Boolean = false,
     val remoteListeningActive: Boolean = false,
     val remoteSourceSubtitle: String = "",
     val remoteTranslatedSubtitle: String = "",

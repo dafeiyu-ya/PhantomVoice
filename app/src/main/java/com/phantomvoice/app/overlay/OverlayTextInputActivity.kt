@@ -72,7 +72,7 @@ class OverlayTextInputActivity : ComponentActivity() {
     private var entranceDone = false
     private val resetPasteLabelRunnable = Runnable {
         if (::pasteBtn.isInitialized) {
-            pasteBtn.text = "粘贴剪贴板"
+            pasteBtn.text = "粘贴"
         }
     }
 
@@ -176,7 +176,7 @@ class OverlayTextInputActivity : ComponentActivity() {
 
         // 2. 多行原生可自由选区/拖动水滴/弹出复制剪切粘贴的暖纸输入框（横屏强制禁止输入法全屏白框模式）
         val input = EditText(this).apply {
-            hint = "输入或粘贴要变声的文字（支持 3.0 情感标签如 [轻笑]）…"
+            hint = "输入要变声的文字…"
             setHintTextColor(INK_FAINT.toColorInt())
             setTextColor(INK_MAIN.toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
@@ -263,7 +263,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         }
 
         val paste = TextView(this).apply {
-            text = "粘贴剪贴板"
+            text = "粘贴"
             setTextColor(TERRACOTTA.toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -304,7 +304,7 @@ class OverlayTextInputActivity : ComponentActivity() {
                 engineRunning = PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
                 syncEngineStateUi()
                 if (!engineRunning) {
-                    editText.hint = "请先在主页点击「启动变声引擎」后再合成…"
+                    editText.hint = "请先在主页启动变声…"
                     return@setOnClickListener
                 }
                 submitSynthesis()
@@ -495,13 +495,13 @@ class OverlayTextInputActivity : ComponentActivity() {
         if (submitting || dismissing) return
         val rawText = editText.text?.toString()?.trim().orEmpty()
         if (rawText.isBlank()) {
-            editText.hint = "请先输入或粘贴需要变声的文字…"
+            editText.hint = "请先输入要变声的文字…"
             return
         }
         // R08：超出 1500 字上限直接提示并保留完整原稿，绝不静默截断（防止劈裂末尾 emoji 或丢字）
         if (rawText.length > MAX_TEXT_LENGTH) {
             savedDraft = rawText
-            titleView.text = "字数超限（${rawText.length}/$MAX_TEXT_LENGTH），请精简后再合成"
+            titleView.text = "字数超限（${rawText.length}/$MAX_TEXT_LENGTH）"
             return
         }
         // 提交时实时核对最新运行时状态（避免输入期间引擎已停止、来电退让、切离录发或非 AI 模式时丢稿，修复 D04/R08）
@@ -546,7 +546,7 @@ class OverlayTextInputActivity : ComponentActivity() {
             PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             submitting = false
             synthBtn.isEnabled = true
-            titleView.text = "提交未受理 · 草稿已保留，请重试"
+            titleView.text = "提交失败 · 草稿已保留"
             return
         }
         lifecycleScope.launch {
@@ -566,11 +566,11 @@ class OverlayTextInputActivity : ComponentActivity() {
                     }
                     false -> {
                         synthBtn.isEnabled = true
-                        titleView.text = "引擎已拒绝 · 草稿已保留，请检查设置或重试"
+                        titleView.text = "提交被拒 · 草稿已保留"
                     }
                     null -> {
                         synthBtn.isEnabled = true
-                        titleView.text = "提交尚未确认 · 草稿已保留，请先查看状态再决定是否重试"
+                        titleView.text = "暂未确认 · 草稿已保留"
                     }
                 }
             }

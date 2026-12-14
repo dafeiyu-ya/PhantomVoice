@@ -1,5 +1,6 @@
 package com.phantomvoice.app.overlay
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -13,6 +14,9 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.SoundPool
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -93,7 +97,6 @@ class FloatingOverlayController(
     private var badgeRoot: FrameLayout? = null
     private var badgeParams: WindowManager.LayoutParams? = null
     private var statusBadgeContainer: LinearLayout? = null
-    private var statusBadgeDot: View? = null
     private var statusBadge: TextView? = null
     private var lastBadgeAccentColor: Int = 0
     private var badgeVisible = false
@@ -162,6 +165,12 @@ class FloatingOverlayController(
     private var panelSurfaceActive = false
     private var currentDrawerHeightPx = 0
     private var edgeGravityEnabled = true
+    private var tapSoundEnabled = false
+    private var tapSoundPool: SoundPool? = null
+    private var tapSoundId: Int = 0
+    private var tapSoundLoaded: Boolean = false
+    private var pendingPlayTapSound: Boolean = false
+    private var lastTapStreamId: Int = 0
     private var activeDrawer: OrbDrawerMode = OrbDrawerMode.NONE
     private val voiceDrawerOpen: Boolean get() = activeDrawer == OrbDrawerMode.VOICE
     private val languageDrawerOpen: Boolean get() = activeDrawer == OrbDrawerMode.LANGUAGE
@@ -175,13 +184,13 @@ class FloatingOverlayController(
     private var orbDragging = false
     private var lastOrbDownAtMs = 0L
 
-    // 面板纯 GPU VSync 形变状态（0..1，全程不触碰 orbWindow！）
+    // 面板纯 GPU VSync 弹簧形变状态（0..1，全程不触碰 orbWindow！）
     private var morphXTarget = 0f
     private var morphX = 0f
-    private var morphXOpening = true
+    private var morphXVel = 0f
     private var morphYTarget = 0f
     private var morphY = 0f
-    private var morphYOpening = true
+    private var morphYVel = 0f
     private var animLoopRunning = false
     private var lastMorphNs = 0L
 
@@ -244,39 +253,44 @@ class FloatingOverlayController(
             }
 
             val now = System.nanoTime()
-            val dtMs = ((now - lastMorphNs) / 1_000_000f).coerceIn(1f, 48f)
+            val dtSec = ((now - lastMorphNs) / 1_000_000_000f).coerceIn(0.001f, 0.032f)
             lastMorphNs = now
 
-            // 1. 水平展开/收起（关闭时若抽屉仍开着，先快速收纵向再收水平；中途反向按当前视觉进度无缝换算曲线起点，消除跳变）
+            // 1. 水平展开/收起：二阶弹簧积分（展开微弹性柔稳，收起干脆无回弹，中途反向天然速度连续零跳变）
             val effectiveXTarget = if (morphXTarget == 0f && morphY > 0.25f) 1f else morphXTarget
-            val nextXOpening = effectiveXTarget >= morphX
-            if (nextXOpening != morphXOpening && morphX > 0.001f && morphX < 0.999f) {
-                morphX = remapMorphForDirectionChange(morphX, wasOpening = morphXOpening, nowOpening = nextXOpening)
-            }
-            morphXOpening = nextXOpening
-            morphX = stepTowards(morphX, effectiveXTarget, dtMs, openMs = 230f, closeMs = 175f)
+            val (nextX, nextXVel) = stepMorphSpring(
+                pos = morphX,
+                vel = morphXVel,
+                target = effectiveXTarget,
+                dtSec = dtSec,
+                opening = effectiveXTarget >= morphX,
+            )
+            morphX = nextX
+            morphXVel = nextXVel
 
-            // 2. 纵向抽屉展开/收起
+            // 2. 纵向抽屉展开/收起：二阶弹簧积分
             val effectiveYTarget = if (morphYTarget > 0f && morphX < 0.55f) 0f else morphYTarget
-            val nextYOpening = effectiveYTarget >= morphY
-            if (nextYOpening != morphYOpening && morphY > 0.001f && morphY < 0.999f) {
-                morphY = remapMorphForDirectionChange(morphY, wasOpening = morphYOpening, nowOpening = nextYOpening)
-            }
-            morphYOpening = nextYOpening
-            morphY = stepTowards(morphY, effectiveYTarget, dtMs, openMs = 210f, closeMs = 155f)
+            val (nextY, nextYVel) = stepMorphSpring(
+                pos = morphY,
+                vel = morphYVel,
+                target = effectiveYTarget,
+                dtSec = dtSec,
+                opening = effectiveYTarget >= morphY,
+            )
+            morphY = nextY
+            morphYVel = nextYVel
 
-            val easedX = easeMorph(morphX, opening = morphXOpening)
-            val easedY = easeMorph(morphY, opening = morphYOpening)
+            applyPanelMorphFrame(body, morphX, morphY)
 
-            applyPanelMorphFrame(body, easedX, easedY)
-
-            val doneX = abs(morphX - morphXTarget) < 0.002f
-            val doneY = abs(morphY - morphYTarget) < 0.002f
+            val doneX = abs(morphX - morphXTarget) < 0.002f && abs(morphXVel) < 0.02f
+            val doneY = abs(morphY - morphYTarget) < 0.002f && abs(morphYVel) < 0.02f
             if (!doneX || !doneY) {
                 body.postOnAnimation(this)
             } else {
                 morphX = morphXTarget
+                morphXVel = 0f
                 morphY = morphYTarget
+                morphYVel = 0f
                 applyPanelMorphFrame(body, morphX, morphY)
                 animLoopRunning = false
                 if (morphYTarget == 0f) {
@@ -374,6 +388,8 @@ class FloatingOverlayController(
         if (!Settings.canDrawOverlays(context)) return
 
         edgeGravityEnabled = latestSnapshot.overlayEdgeGravityEnabled
+        tapSoundEnabled = latestSnapshot.overlayTapSoundEnabled
+        syncTapSoundPool(tapSoundEnabled)
         val initBounds = screenBounds()
         val initMargin = dockMarginPx
         val initMaxX = (initBounds.width() - orbSizePx - initMargin).coerceAtLeast(initMargin)
@@ -399,7 +415,7 @@ class FloatingOverlayController(
             alpha = 0f
             elevation = dp(2.5f)
             background = roundedBg("#F7FFFDF9".toColorInt(), dp(9f), HAIRLINE.toColorInt())
-            setPadding(dp(6.5f).toInt(), dp(2.5f).toInt(), dp(7f).toInt(), dp(2.5f).toInt())
+            setPadding(dp(7f).toInt(), dp(2.5f).toInt(), dp(7f).toInt(), dp(2.5f).toInt())
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -407,13 +423,6 @@ class FloatingOverlayController(
             ).apply {
                 topMargin = dp(1f).toInt()
             }
-        }
-        val badgeDot = View(context).apply {
-            val sz = dp(5f).toInt()
-            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
-                rightMargin = dp(4f).toInt()
-            }
-            background = roundedBg(TERRACOTTA.toColorInt(), dp(2.5f))
         }
         val badge = TextView(context).apply {
             setTextColor(INK_MAIN.toColorInt())
@@ -423,7 +432,6 @@ class FloatingOverlayController(
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
         }
-        badgePill.addView(badgeDot)
         badgePill.addView(badge)
         bRoot.addView(badgePill)
         val bParams = WindowManager.LayoutParams(
@@ -444,7 +452,6 @@ class FloatingOverlayController(
         badgeRoot = bRoot
         badgeParams = bParams
         statusBadgeContainer = badgePill
-        statusBadgeDot = badgeDot
         statusBadge = badge
         lastBadgeAccentColor = 0
 
@@ -943,11 +950,15 @@ class FloatingOverlayController(
         val controls = controlsContainer ?: return
         val drawer = voiceDrawerContainer ?: return
         if (dockedHidden) return
+        val wasExpanded = expanded
 
         expanded = true
         activeDrawer = OrbDrawerMode.NONE
         snapRunning = false
         fadeOutStatusBadge(immediate = false)
+        if (!wasExpanded) {
+            playExpandTapSound()
+        }
 
         if (!panelSurfaceActive) {
             val bounds = screenBounds()
@@ -1087,8 +1098,10 @@ class FloatingOverlayController(
         animLoopRunning = false
         pBody.removeCallbacks(morphFrameTick)
         morphX = 0f
+        morphXVel = 0f
         morphXTarget = 0f
         morphY = 0f
+        morphYVel = 0f
         morphYTarget = 0f
         setPanelTouchable(false)
         orbView?.animateExpandMorphTo(0f)
@@ -1113,8 +1126,10 @@ class FloatingOverlayController(
         pBody.removeCallbacks(morphFrameTick)
         pRoot.animate().cancel()
         morphX = 0f
+        morphXVel = 0f
         morphXTarget = 0f
         morphY = 0f
+        morphYVel = 0f
         morphYTarget = 0f
         orbView?.setExpandMorph(0f)
         deactivatePanelSurface()
@@ -1198,14 +1213,17 @@ class FloatingOverlayController(
         val drawer = voiceDrawerContainer ?: return
 
         body.setMorphFractions(easedX, easedY)
-        orbView?.setExpandMorph(easedX)
+        orbView?.setExpandMorph(easedX.coerceIn(0f, 1f))
 
-        controls.alpha = ((easedX - 0.24f) / 0.76f).coerceIn(0f, 1f)
+        controls.alpha = ((easedX - 0.22f) / 0.78f).coerceIn(0f, 1f)
         val slideX = dp(16f) * (1f - easedX) * (if (expandToLeft) 1f else -1f)
         controls.translationX = slideX
+        val ctrlScale = (0.94f + 0.06f * easedX).coerceIn(0.92f, 1.015f)
+        controls.scaleX = ctrlScale
+        controls.scaleY = ctrlScale
 
         if (drawer.visibility == View.VISIBLE) {
-            drawer.alpha = ((easedY - 0.20f) / 0.80f).coerceIn(0f, 1f)
+            drawer.alpha = ((easedY - 0.18f) / 0.82f).coerceIn(0f, 1f)
             val slideY = dp(12f) * (1f - easedY) * (if (expandUpward) 1f else -1f)
             drawer.translationY = slideY
         }
@@ -1243,13 +1261,11 @@ class FloatingOverlayController(
 
     private fun fadeInStatusBadge(text: String, accentColor: Int) {
         val pill = statusBadgeContainer ?: return
-        val dot = statusBadgeDot ?: return
         val badge = statusBadge ?: return
         syncBadgeWindowPosition()
         badge.text = text
         if (lastBadgeAccentColor != accentColor) {
             lastBadgeAccentColor = accentColor
-            dot.background = roundedBg(accentColor, dp(2.5f))
             val tintedStroke = blendColorInt(accentColor, "#E2D9C9".toColorInt(), 0.62f)
             pill.background = roundedBg("#F7FFFDF9".toColorInt(), dp(9f), tintedStroke)
         }
@@ -1335,6 +1351,7 @@ class FloatingOverlayController(
                 hapticTick(14L)
                 onRecordPrimary()
             }
+            attachWarmTapFeedback(this, pressedScale = 0.94f)
         }
         recPrimaryBtn = primaryBtn
         recRow.addView(primaryBtn)
@@ -1354,6 +1371,7 @@ class FloatingOverlayController(
                 hapticTick(12L)
                 onRecordSecondary()
             }
+            attachWarmTapFeedback(this, pressedScale = 0.93f)
         }
         recSecondaryBtn = secondaryBtn
         recRow.addView(secondaryBtn)
@@ -1375,6 +1393,7 @@ class FloatingOverlayController(
                 startCollapseAll()
                 onOpenTextInput()
             }
+            attachWarmTapFeedback(this, pressedScale = 0.93f)
         }
         recTextBtn = textBtn
         recRow.addView(textBtn)
@@ -1516,18 +1535,6 @@ class FloatingOverlayController(
         }
         voiceDrawerSection = voiceSec
 
-        val drawerHeader = TextView(context).apply {
-            text = "豆包 3.0 音色（${DoubaoVoicePresets.all.size} 款）"
-            setTextColor(INK_FAINT.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            letterSpacing = 0.06f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(5f).toInt() }
-        }
-        voiceSec.addView(drawerHeader)
-
         val filterRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1609,7 +1616,7 @@ class FloatingOverlayController(
             ).apply { bottomMargin = dp(6f).toInt() }
         }
         val outTab = TextView(context).apply {
-            text = "我说给对方"
+            text = "我说"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             gravity = Gravity.CENTER
             setPadding(dp(2f).toInt(), dp(3.5f).toInt(), dp(2f).toInt(), dp(3.5f).toInt())
@@ -1849,7 +1856,7 @@ class FloatingOverlayController(
         val items = DoubaoVoicePresets.filter(activeVoiceFilter, customVoices = customs)
         if (items.isEmpty()) {
             val emptyTv = TextView(context).apply {
-                text = "暂无自定义音色，可在主页「选择声线」添加"
+                text = "暂无自定义音色，去主页添加"
                 setTextColor(INK_FAINT.toColorInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 gravity = Gravity.CENTER
@@ -1914,6 +1921,11 @@ class FloatingOverlayController(
         latestSnapshot = snapshot
         val gravityChanged = edgeGravityEnabled != snapshot.overlayEdgeGravityEnabled
         edgeGravityEnabled = snapshot.overlayEdgeGravityEnabled
+        val nextTapSound = snapshot.overlayTapSoundEnabled
+        if (tapSoundEnabled != nextTapSound) {
+            tapSoundEnabled = nextTapSound
+            syncTapSoundPool(nextTapSound)
+        }
         val oView = orbView ?: return
         if (gravityChanged) {
             val oRoot = orbRoot
@@ -1946,7 +1958,7 @@ class FloatingOverlayController(
                 breathPeriodMs = 0L
                 breathStrength = 0f
                 dimAlpha = 0.62f
-                badgeText = "通话退让"
+                badgeText = "通话暂停"
             }
             snapshot.mode == VoiceMode.MUTE -> {
                 rimColor = INK_FAINT.toColorInt()
@@ -2017,7 +2029,7 @@ class FloatingOverlayController(
                 breathPeriodMs = 1_250L
                 breathStrength = 1.4f
                 dimAlpha = 1f
-                badgeText = if (isTranslate) "同传播报" else "播报中"
+                badgeText = "播报中"
             }
             isTranslate && m.translatingActive -> {
                 rimColor = SAGE.toColorInt()
@@ -2068,7 +2080,7 @@ class FloatingOverlayController(
 
         if (showRecordRow) {
             if (snapshot.mode != VoiceMode.AI_CHANGE) {
-                recPrimaryBtn?.text = "恢复 AI 变声"
+                recPrimaryBtn?.text = "解除闭麦"
                 recPrimaryBtn?.background = roundedBg(TERRACOTTA.toColorInt(), dp(13f))
                 recSecondaryBtn?.visibility = View.GONE
                 recTextBtn?.visibility = View.GONE
@@ -2198,6 +2210,7 @@ class FloatingOverlayController(
         orbRoot?.removeCallbacks(snapFrameTick)
         orbRoot?.let(::cancelPendingDragFlush)
         orbView?.stopAnimating()
+        releaseTapSoundPool()
 
         // 立刻移除底层微标窗与中层面板窗
         val bRoot = badgeRoot
@@ -2205,7 +2218,6 @@ class FloatingOverlayController(
         badgeRoot = null
         badgeParams = null
         statusBadgeContainer = null
-        statusBadgeDot = null
         statusBadge = null
         panelRoot = null
         panelParams = null
@@ -2250,8 +2262,10 @@ class FloatingOverlayController(
         expanded = false
         dockedHidden = false
         morphX = 0f
+        morphXVel = 0f
         morphXTarget = 0f
         morphY = 0f
+        morphYVel = 0f
         morphYTarget = 0f
 
         if (oRoot == null) {
@@ -2313,6 +2327,7 @@ class FloatingOverlayController(
                     toggleDrawer(OrbDrawerMode.VOICE)
                 }
             }
+            attachWarmTapFeedback(this, pressedScale = 0.97f)
         }
 
         val dot = View(context).apply {
@@ -2400,12 +2415,43 @@ class FloatingOverlayController(
         }
     }
 
-    private fun stepTowards(cur: Float, target: Float, dtMs: Float, openMs: Float, closeMs: Float): Float {
-        if (abs(cur - target) < 0.001f) return target
-        return if (target > cur) {
-            (cur + dtMs / openMs).coerceAtMost(target)
-        } else {
-            (cur - dtMs / closeMs).coerceAtLeast(target)
+    private fun stepMorphSpring(
+        pos: Float,
+        vel: Float,
+        target: Float,
+        dtSec: Float,
+        opening: Boolean,
+    ): Pair<Float, Float> {
+        val stiffness = if (opening) 380f else 460f
+        val dampingRatio = if (opening) 0.84f else 0.96f
+        val damping = 2f * dampingRatio * sqrt(stiffness)
+        var p = pos
+        var v = vel
+        var remaining = dtSec
+        while (remaining > 0f) {
+            val step = remaining.coerceAtMost(0.012f)
+            val accel = stiffness * (target - p) - damping * v
+            v += accel * step
+            p += v * step
+            remaining -= step
+        }
+        return p.coerceIn(0f, 1.04f) to v
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachWarmTapFeedback(view: View, pressedScale: Float = 0.93f) {
+        view.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(pressedScale).scaleY(pressedScale).alpha(0.76f).setDuration(75L).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(130L).start()
+                }
+            }
+            false
         }
     }
 
@@ -2417,6 +2463,7 @@ class FloatingOverlayController(
             setPadding(dp(4f).toInt(), dp(5f).toInt(), dp(4f).toInt(), dp(5f).toInt())
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { onClick() }
+            attachWarmTapFeedback(this, pressedScale = 0.94f)
         }
 
     private fun styleSegItem(view: TextView?, active: Boolean, activeColorHex: String) {
@@ -2445,6 +2492,7 @@ class FloatingOverlayController(
                 )
             }
             setOnClickListener { onClick() }
+            attachWarmTapFeedback(this, pressedScale = 0.92f)
         }
 
     private fun makeDotDivider(): TextView =
@@ -2462,6 +2510,74 @@ class FloatingOverlayController(
             setColor(fillColor)
             if (strokeColor != null) setStroke(dp(0.85f).toInt().coerceAtLeast(1), strokeColor)
         }
+
+    private fun syncTapSoundPool(enabled: Boolean) {
+        if (!enabled) {
+            releaseTapSoundPool()
+            return
+        }
+        if (tapSoundPool != null) return
+        runCatching {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val pool = SoundPool.Builder()
+                .setMaxStreams(1)
+                .setAudioAttributes(attrs)
+                .build()
+            tapSoundPool = pool
+            tapSoundLoaded = false
+            pendingPlayTapSound = false
+            lastTapStreamId = 0
+            pool.setOnLoadCompleteListener { sp, sampleId, status ->
+                if (sp === tapSoundPool && sampleId == tapSoundId && status == 0) {
+                    tapSoundLoaded = true
+                    if (pendingPlayTapSound && tapSoundEnabled) {
+                        pendingPlayTapSound = false
+                        playLoadedTapSound(sp, sampleId)
+                    }
+                }
+            }
+            tapSoundId = pool.load(context, R.raw.orb_tap_sfx, 1)
+        }.onFailure {
+            releaseTapSoundPool()
+        }
+    }
+
+    private fun playExpandTapSound() {
+        if (!tapSoundEnabled) return
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null && am.ringerMode != AudioManager.RINGER_MODE_NORMAL) return
+        syncTapSoundPool(true)
+        val pool = tapSoundPool ?: return
+        if (tapSoundLoaded && tapSoundId != 0) {
+            playLoadedTapSound(pool, tapSoundId)
+        } else {
+            pendingPlayTapSound = true
+        }
+    }
+
+    private fun playLoadedTapSound(pool: SoundPool, soundId: Int) {
+        runCatching {
+            if (lastTapStreamId != 0) {
+                pool.stop(lastTapStreamId)
+            }
+            lastTapStreamId = pool.play(soundId, 0.85f, 0.85f, 1, 0, 1.0f)
+        }
+    }
+
+    private fun releaseTapSoundPool() {
+        pendingPlayTapSound = false
+        tapSoundLoaded = false
+        tapSoundId = 0
+        lastTapStreamId = 0
+        val pool = tapSoundPool
+        tapSoundPool = null
+        if (pool != null) {
+            runCatching { pool.release() }
+        }
+    }
 
     private fun hapticTick(durationMs: Long) {
         runCatching {

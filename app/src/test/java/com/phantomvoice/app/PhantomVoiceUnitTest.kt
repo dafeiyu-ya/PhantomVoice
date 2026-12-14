@@ -1815,4 +1815,95 @@ class PhantomVoiceUnitTest {
         assertTrue(waiterA.await())
         assertFalse(waiterB.await())
     }
+
+    @Test
+    fun liveUpdateNotificationSpecCoversAllScenesActionsAndThrottling() {
+        // 1. 实时对话：AI 变声 / 原声 / 静音
+        val chatSnap = com.phantomvoice.app.service.RuntimeSnapshot(
+            runState = com.phantomvoice.app.service.EngineRunState.RUNNING,
+            sceneMode = SceneMode.REALTIME_CHAT,
+            mode = VoiceMode.AI_CHANGE,
+        )
+        val chatSpec = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(chatSnap)
+        assertEquals("变声中", chatSpec.shortChipText)
+        assertEquals(3, chatSpec.actions.size)
+        assertEquals(3, chatSpec.actions.map { it.requestCode }.toSet().size)
+        assertEquals(listOf("静音", "原声", "停止"), chatSpec.actions.map { it.label })
+        assertNull(chatSpec.progressPercent)
+
+        val muteSpec = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            chatSnap.copy(mode = VoiceMode.MUTE),
+        )
+        assertEquals("已静音", muteSpec.shortChipText)
+        assertEquals("恢复", muteSpec.actions.first().label)
+
+        // 2. 实时翻译：胶囊展示简短语种对
+        val trSnap = chatSnap.copy(
+            sceneMode = SceneMode.TRANSLATE,
+            translationSourceLang = "zh",
+            translationTargetLang = "en",
+            translationEngine = com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2,
+        )
+        val trSpec = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(trSnap)
+        assertEquals("中→英", trSpec.shortChipText)
+        assertTrue(trSpec.contentText.contains("同传 2.0"))
+        // 实时对话/翻译中普通说话字幕或 ASR 抖动不得改变 dedupKey（避免通知限流）
+        val trSpokenSpec = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            trSnap.copy(
+                metrics = com.phantomvoice.app.engine.PipelineMetrics(
+                    asrActive = true,
+                    liveSubtitle = "你好世界",
+                    lastTranslatedText = "Hello world",
+                ),
+            ),
+        )
+        assertEquals(trSpec.dedupKey, trSpokenSpec.dedupKey)
+
+        // 3. 录音发送：合成不确定进度 + 灌入百分比步进节流
+        val synthSpec = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            chatSnap.copy(
+                sceneMode = SceneMode.RECORD_SEND,
+                metrics = com.phantomvoice.app.engine.PipelineMetrics(
+                    stagedState = com.phantomvoice.app.engine.StagedClipState.SYNTHESIZING,
+                ),
+            ),
+        )
+        assertEquals("合成中", synthSpec.shortChipText)
+        assertEquals(
+            com.phantomvoice.app.service.LiveUpdateNotificationHelper.PROGRESS_INDETERMINATE,
+            synthSpec.progressPercent,
+        )
+
+        val injSpecA = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            chatSnap.copy(
+                sceneMode = SceneMode.RECORD_SEND,
+                metrics = com.phantomvoice.app.engine.PipelineMetrics(
+                    stagedState = com.phantomvoice.app.engine.StagedClipState.INJECTING,
+                    stagedDurationMs = 10_000,
+                    stagedRemainingMs = 5_100,
+                ),
+            ),
+        )
+        val injSpecB = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            chatSnap.copy(
+                sceneMode = SceneMode.RECORD_SEND,
+                metrics = com.phantomvoice.app.engine.PipelineMetrics(
+                    stagedState = com.phantomvoice.app.engine.StagedClipState.INJECTING,
+                    stagedDurationMs = 10_000,
+                    stagedRemainingMs = 5_000,
+                ),
+            ),
+        )
+        assertEquals("灌入 5s", injSpecA.shortChipText)
+        assertEquals(50, injSpecA.progressPercent)
+        assertEquals("细微 100ms 抖动应命中同一 dedupKey 防高频刷新", injSpecA.dedupKey, injSpecB.dedupKey)
+
+        // 4. 来电退让
+        val yieldSpec = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            chatSnap.copy(runState = com.phantomvoice.app.service.EngineRunState.YIELDED_FOR_CELLULAR_CALL),
+        )
+        assertEquals("通话暂停", yieldSpec.shortChipText)
+        assertEquals(1, yieldSpec.actions.size)
+        assertTrue(yieldSpec.shortChipText.length <= 7)
+    }
 }

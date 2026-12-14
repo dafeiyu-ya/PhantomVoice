@@ -53,6 +53,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -91,6 +92,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -98,6 +100,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
@@ -105,7 +108,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -151,6 +153,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -1438,6 +1441,9 @@ private fun ConsoleTab(
                 WavyVoiceEmblem(
                     rimColor = emblemRimColor,
                     spinDurationMs = emblemSpinMs,
+                    isStarting = runtime.runState == EngineRunState.STARTING,
+                    isRunning = isRunning,
+                    isTabVisible = isTabVisible,
                     injectProgress = injectProgress,
                     dimmed = !isActive || settings.voiceMode == VoiceMode.MUTE,
                     onClick = {
@@ -1466,7 +1472,13 @@ private fun ConsoleTab(
                 AnimatedContent(
                     targetState = heroTitle,
                     transitionSpec = {
-                        (fadeIn(tween(180)) togetherWith fadeOut(tween(130))).using(SizeTransform(clip = false))
+                        (
+                            fadeIn(tween(210, easing = EditorialEaseOut)) +
+                                slideInVertically(tween(210, easing = EditorialEaseOut)) { it / 5 }
+                            ) togetherWith (
+                            fadeOut(tween(130)) +
+                                slideOutVertically(tween(130)) { -it / 5 }
+                            ) using SizeTransform(clip = false)
                     },
                     label = "hero_title_fade",
                 ) { titleText ->
@@ -1483,7 +1495,13 @@ private fun ConsoleTab(
                 AnimatedContent(
                     targetState = heroSub,
                     transitionSpec = {
-                        (fadeIn(tween(180)) togetherWith fadeOut(tween(130))).using(SizeTransform(clip = false))
+                        (
+                            fadeIn(tween(210, easing = EditorialEaseOut)) +
+                                slideInVertically(tween(210, easing = EditorialEaseOut)) { it / 5 }
+                            ) togetherWith (
+                            fadeOut(tween(130)) +
+                                slideOutVertically(tween(130)) { -it / 5 }
+                            ) using SizeTransform(clip = false)
                     },
                     label = "hero_sub_fade",
                 ) { subText ->
@@ -1512,7 +1530,13 @@ private fun ConsoleTab(
                 AnimatedContent(
                     targetState = actionKey,
                     transitionSpec = {
-                        (fadeIn(tween(200)) togetherWith fadeOut(tween(150))).using(SizeTransform(clip = false))
+                        (
+                            fadeIn(tween(210, easing = EditorialEaseOut)) +
+                                scaleIn(initialScale = 0.96f, animationSpec = tween(210, easing = EditorialEaseOut))
+                            ) togetherWith (
+                            fadeOut(tween(140)) +
+                                scaleOut(targetScale = 0.96f, animationSpec = tween(140))
+                            ) using SizeTransform(clip = false)
                     },
                     label = "hero_action_fade",
                 ) { key ->
@@ -1521,24 +1545,7 @@ private fun ConsoleTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (key == "starting") {
-                            Button(
-                                onClick = {},
-                                enabled = false,
-                                shape = RoundedCornerShape(24.dp),
-                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 11.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    disabledContainerColor = Terracotta.copy(alpha = 0.82f),
-                                    disabledContentColor = PaperSheet,
-                                ),
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 1.8.dp,
-                                    color = PaperSheet,
-                                )
-                                Spacer(Modifier.width(9.dp))
-                                Text("正在启动…", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                            }
+                            StartingShimmerPill()
                         } else if (key == "stopped") {
                             Button(
                                 onClick = onStart,
@@ -2015,36 +2022,31 @@ private fun ConsoleTab(
                         Spacer(Modifier.height(10.dp))
                         HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
                         Spacer(Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(PaperLinen)
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            EditorialChannelChip(
-                                label = if (isTranslate) "实时同传" else "AI 变声",
-                                selected = settings.voiceMode == VoiceMode.AI_CHANGE,
-                                activeColor = Terracotta,
-                                modifier = Modifier.weight(1f),
-                                onClick = { onSelectMode(VoiceMode.AI_CHANGE) },
-                            )
-                            EditorialChannelChip(
-                                label = "原声透传",
-                                selected = settings.voiceMode == VoiceMode.PASSTHROUGH,
-                                activeColor = Ochre,
-                                modifier = Modifier.weight(1f),
-                                onClick = { onSelectMode(VoiceMode.PASSTHROUGH) },
-                            )
-                            EditorialChannelChip(
-                                label = "闭麦静音",
-                                selected = settings.voiceMode == VoiceMode.MUTE,
-                                activeColor = Rust,
-                                modifier = Modifier.weight(1f),
-                                onClick = { onSelectMode(VoiceMode.MUTE) },
-                            )
-                        }
+                        EditorialSegmentedBar(
+                            labels = listOf(
+                                if (isTranslate) "实时同传" else "AI 变声",
+                                "原声透传",
+                                "闭麦静音",
+                            ),
+                            selectedIndex = when (settings.voiceMode) {
+                                VoiceMode.AI_CHANGE -> 0
+                                VoiceMode.PASSTHROUGH -> 1
+                                VoiceMode.MUTE -> 2
+                            },
+                            activeColors = listOf(Terracotta, Ochre, Rust),
+                            height = 38.dp,
+                            cornerRadius = 12.dp,
+                            fontSize = 12.sp,
+                            onSelect = { idx ->
+                                onSelectMode(
+                                    when (idx) {
+                                        0 -> VoiceMode.AI_CHANGE
+                                        1 -> VoiceMode.PASSTHROUGH
+                                        else -> VoiceMode.MUTE
+                                    },
+                                )
+                            },
+                        )
                     }
                 }
             }
@@ -2211,12 +2213,77 @@ private fun ConsoleTab(
 }
 
 /**
- * 与悬浮球完全同源的 5 瓣有机呼吸自转波浪圆徽章（内嵌 `R.drawable.voice_logo`）。
+ * 暖纸扫光启动胶囊（替代传统转圈加载器）：
+ * 柔和的奶油斜向光泽在陶土胶囊表面缓缓流过，与整机暖纸编辑美学高度统一。
+ */
+@Composable
+private fun StartingShimmerPill() {
+    val infinite = rememberInfiniteTransition(label = "start_shimmer")
+    val sweep by infinite.animateFloat(
+        initialValue = -0.6f,
+        targetValue = 1.6f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = EditorialEaseOut),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "start_shimmer_sweep",
+    )
+    val textAlpha by infinite.animateFloat(
+        initialValue = 0.78f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 820, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "start_shimmer_alpha",
+    )
+
+    Box(
+        modifier = Modifier
+            .widthIn(min = 128.dp)
+            .height(42.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(Terracotta.copy(alpha = 0.88f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val bandW = size.width * 0.55f
+            val startX = sweep * (size.width + bandW) - bandW
+            drawRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        PaperSheet.copy(alpha = 0.24f),
+                        Color.Transparent,
+                    ),
+                    start = Offset(startX, 0f),
+                    end = Offset(startX + bandW, size.height),
+                ),
+            )
+        }
+        Text(
+            text = "正在启动",
+            color = PaperSheet.copy(alpha = textAlpha),
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.6.sp,
+            modifier = Modifier.padding(horizontal = 28.dp),
+        )
+    }
+}
+
+/**
+ * 主屏 5 瓣有机声波呼吸徽章（内嵌 `R.drawable.voice_logo`）：
+ * - 内部头像端庄正向不转圈，外圈 5 瓣波浪以阻尼物理流体平滑启停（停止时缓缓停稳，零生硬弹回）；
+ * - 启动就绪瞬间从波浪边缘向外荡出一圈极克制的陶土涟漪。
  */
 @Composable
 private fun WavyVoiceEmblem(
     rimColor: Color,
     spinDurationMs: Int,
+    isStarting: Boolean,
+    isRunning: Boolean,
+    isTabVisible: Boolean,
     injectProgress: Float,
     dimmed: Boolean,
     onClick: () -> Unit,
@@ -2224,47 +2291,83 @@ private fun WavyVoiceEmblem(
     val context = LocalContext.current
     val logoImg: ImageBitmap? = remember { VoiceLogoCache.getOrLoad(context) }
     val wavePath = remember { Path() }
+    val ripplePath = remember { Path() }
 
-    val angle: Float
-    val breathSin: Float
-    if (spinDurationMs > 0) {
-        val infinite = rememberInfiniteTransition(label = "wavy_spin")
-        val spinAnim by infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = spinDurationMs, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "wavy_deg",
-        )
-        val breathAnim by infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * Math.PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(
-                    durationMillis = if (spinDurationMs <= 6000) 1500 else 3400,
-                    easing = LinearEasing,
-                ),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "wavy_breath",
-        )
-        angle = spinAnim
-        breathSin = sin(breathAnim.toDouble()).toFloat()
-    } else {
-        angle = 0f
-        breathSin = 0f
+    val targetSpeedDegPerSec = when {
+        !isTabVisible -> 0f
+        isStarting -> 48f
+        spinDurationMs > 0 -> 360f / (spinDurationMs / 1000f)
+        else -> 0f
     }
+    val targetBreathFactor = when {
+        !isTabVisible -> 0f
+        isStarting -> 0.72f
+        spinDurationMs > 0 -> 1f
+        else -> 0f
+    }
+
+    var waveAngleDeg by remember { mutableFloatStateOf(0f) }
+    var currentSpeedDegPerSec by remember { mutableFloatStateOf(0f) }
+    var breathPhaseRad by remember { mutableFloatStateOf(0f) }
+    var breathFactor by remember { mutableFloatStateOf(0f) }
+
+    val latestTargetSpeed by rememberUpdatedState(targetSpeedDegPerSec)
+    val latestTargetBreath by rememberUpdatedState(targetBreathFactor)
+
+    LaunchedEffect(isTabVisible, targetSpeedDegPerSec > 0f, targetBreathFactor > 0f) {
+        if (!isTabVisible) {
+            currentSpeedDegPerSec = 0f
+            breathFactor = 0f
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        while (true) {
+            val keepGoing = withFrameNanos { frameNs ->
+                val dt = if (lastNs == 0L) 0.016f else ((frameNs - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNs = frameNs
+                val k = 1f - exp(-dt * 5.2f)
+                val tSpeed = latestTargetSpeed
+                val tBreath = latestTargetBreath
+                currentSpeedDegPerSec += (tSpeed - currentSpeedDegPerSec) * k
+                breathFactor += (tBreath - breathFactor) * k
+                if (tSpeed == 0f && currentSpeedDegPerSec < 0.25f) currentSpeedDegPerSec = 0f
+                if (tBreath == 0f && breathFactor < 0.005f) breathFactor = 0f
+
+                waveAngleDeg = (waveAngleDeg + currentSpeedDegPerSec * dt) % 360f
+                val breathOmega = if (currentSpeedDegPerSec > 55f) 4.2f else 2.1f
+                if (breathFactor > 0f) {
+                    breathPhaseRad = (breathPhaseRad + breathOmega * dt) % (2f * Math.PI.toFloat())
+                }
+                currentSpeedDegPerSec > 0f || breathFactor > 0f || tSpeed > 0f || tBreath > 0f
+            }
+            if (!keepGoing) break
+        }
+    }
+
+    // 启动就绪瞬间荡出一圈克制的陶土涟漪
+    val rippleProgress = remember { Animatable(1f) }
+    var prevRunning by remember { mutableStateOf(isRunning) }
+    LaunchedEffect(isRunning) {
+        if (isRunning && !prevRunning) {
+            rippleProgress.snapTo(0f)
+            rippleProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 720, easing = EditorialEaseOut),
+            )
+        }
+        prevRunning = isRunning
+    }
+
+    val logoAlpha by animateFloatAsState(
+        targetValue = if (dimmed) 0.62f else 1f,
+        animationSpec = tween(durationMillis = 240, easing = EditorialEaseOut),
+        label = "emblem_logo_alpha",
+    )
 
     Box(
         modifier = Modifier
-            .size(98.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
+            .size(104.dp)
+            .warmTapClickable(pressedScale = 0.94f, pressedAlpha = 0.90f, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -2272,13 +2375,13 @@ private fun WavyVoiceEmblem(
             val h = size.height
             val cx = w / 2f
             val cy = h / 2f
-            val outerLimit = min(w, h) / 2f - 6.dp.toPx()
-            val breath01 = (breathSin + 1f) * 0.5f
-            val waveAmp = outerLimit * (0.058f + 0.064f * breath01)
+            val outerLimit = min(w, h) / 2f - 9.dp.toPx()
+            val breath01 = ((sin(breathPhaseRad.toDouble()).toFloat() + 1f) * 0.5f) * breathFactor
+            val waveAmp = outerLimit * (0.048f + 0.058f * breath01)
             val baseR = outerLimit - waveAmp
             val steps = 144
             val petals = 5
-            val rotRad = Math.toRadians(angle.toDouble())
+            val rotRad = Math.toRadians(waveAngleDeg.toDouble())
             wavePath.reset()
             for (i in 0..steps) {
                 val theta = (2.0 * Math.PI * i) / steps
@@ -2289,20 +2392,41 @@ private fun WavyVoiceEmblem(
             }
             wavePath.close()
 
+            // 启动就绪涟漪：严格贴合主屏徽章的同相位 5 瓣有机波浪轮廓向外柔顺荡开渐隐
+            val rp = rippleProgress.value
+            if (rp < 0.995f) {
+                val expandPx = 11.dp.toPx() * rp
+                val rippleBaseR = baseR + expandPx
+                val rippleWaveAmp = waveAmp * (1f + 0.14f * rp)
+                ripplePath.reset()
+                for (i in 0..steps) {
+                    val theta = (2.0 * Math.PI * i) / steps
+                    val r = rippleBaseR + rippleWaveAmp * sin(petals * (theta - rotRad)).toFloat()
+                    val x = cx + r * cos(theta).toFloat()
+                    val y = cy + r * sin(theta).toFloat()
+                    if (i == 0) ripplePath.moveTo(x, y) else ripplePath.lineTo(x, y)
+                }
+                ripplePath.close()
+                drawPath(
+                    path = ripplePath,
+                    color = rimColor.copy(alpha = (1f - rp) * 0.44f),
+                    style = Stroke(width = (2.2f * (1f - rp * 0.55f)).dp.toPx()),
+                )
+            }
+
             drawPath(path = wavePath, color = PaperSheet)
             if (logoImg != null) {
                 clipPath(wavePath) {
-                    rotate(degrees = angle, pivot = Offset(cx, cy)) {
-                        val side = (outerLimit * 2.02f).roundToInt().coerceAtLeast(1)
-                        val left = (cx - side / 2f).roundToInt()
-                        val top = (cy - side / 2f).roundToInt()
-                        drawImage(
-                            image = logoImg,
-                            dstOffset = IntOffset(left, top),
-                            dstSize = IntSize(side, side),
-                            alpha = if (dimmed) 0.58f else 1f,
-                        )
-                    }
+                    val breathScale = 1f + 0.016f * breath01
+                    val side = (outerLimit * 2.02f * breathScale).roundToInt().coerceAtLeast(1)
+                    val left = (cx - side / 2f).roundToInt()
+                    val top = (cy - side / 2f).roundToInt()
+                    drawImage(
+                        image = logoImg,
+                        dstOffset = IntOffset(left, top),
+                        dstSize = IntSize(side, side),
+                        alpha = logoAlpha,
+                    )
                 }
             }
             drawPath(
@@ -2312,7 +2436,7 @@ private fun WavyVoiceEmblem(
             )
 
             if (injectProgress in 0f..1f) {
-                val pad = 2.5.dp.toPx()
+                val pad = 4.5.dp.toPx()
                 drawArc(
                     color = Terracotta,
                     startAngle = -90f,
@@ -2494,36 +2618,6 @@ private fun RemoteListenSummaryRow(
                 modifier = Modifier.size(18.dp),
             )
         }
-    }
-}
-
-@Composable
-private fun EditorialChannelChip(
-    label: String,
-    selected: Boolean,
-    activeColor: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (selected) PaperSheet else Color.Transparent)
-            .border(
-                0.7.dp,
-                if (selected) Hairline else Color.Transparent,
-                RoundedCornerShape(9.dp),
-            )
-            .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.72f, onClick = onClick)
-            .padding(vertical = 8.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) activeColor else InkSub,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-        )
     }
 }
 

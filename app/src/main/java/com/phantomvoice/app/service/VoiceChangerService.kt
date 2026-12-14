@@ -2,9 +2,7 @@ package com.phantomvoice.app.service
 
 import android.Manifest
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -22,10 +20,8 @@ import android.os.VibrationEffect
 import android.os.VibratorManager
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.phantomvoice.app.MainActivity
-import com.phantomvoice.app.R
 import com.phantomvoice.app.bridge.AudioBridgeHost
 import com.phantomvoice.app.bridge.BridgeTelemetry
 import com.phantomvoice.app.data.AppWhitelistProvider
@@ -231,6 +227,7 @@ class VoiceChangerService : Service() {
                         remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
                         subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
                         overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
+                        overlayTapSoundEnabled = settings.overlayTapSoundEnabled,
                         mode = settings.voiceMode,
                     )
                 }
@@ -862,6 +859,7 @@ class VoiceChangerService : Service() {
                     remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
                     subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
                     overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
+                        overlayTapSoundEnabled = settings.overlayTapSoundEnabled,
                     bridgeBackendMode = settings.bridgeBackendMode,
                     mode = settings.voiceMode,
                     statusMessage = "正在拉起 $backendLabel 音频桥（白名单 ${uids.size} 个应用）…",
@@ -1390,6 +1388,7 @@ class VoiceChangerService : Service() {
                 pipe.metrics.collectLatest { m ->
                     PhantomRuntimeHub.update { it.copy(metrics = m) }
                     overlayController?.render(PhantomRuntimeHub.snapshot.value)
+                    updateNotification()
                 }
             }
 
@@ -1698,6 +1697,7 @@ class VoiceChangerService : Service() {
                         remoteSubtitleOverlayEnabled = settingsState.value.remoteSubtitleOverlayEnabled,
                         subtitleOverlayTouchLocked = settingsState.value.subtitleOverlayTouchLocked,
                         overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
+                        overlayTapSoundEnabled = settingsState.value.overlayTapSoundEnabled,
                         headsetConnected = currentHeadset,
                         bridgeBackendMode = settingsState.value.bridgeBackendMode,
                         statusMessage = if (tearingDown) "正在注销通道并停止…" else "已停止（AudioPolicy 已注销）",
@@ -1721,62 +1721,29 @@ class VoiceChangerService : Service() {
     }
 
     private fun ensureNotificationChannel() {
-        val nm = getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "幻声AI 实时变声服务",
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = "显示声控引擎运行状态"
-        }
-        nm.createNotificationChannel(channel)
+        LiveUpdateNotificationHelper.ensureChannels(this)
     }
 
-    private fun buildNotification(text: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val snap = PhantomRuntimeHub.snapshot.value
-        val (outSrc, outTgt) = TranslationLanguages.resolveOutgoingPair(
-            snap.translationSourceLang,
-            snap.translationTargetLang,
-            snap.translationEngine,
-        )
-        val sceneTag = when (snap.sceneMode) {
-            SceneMode.RECORD_SEND -> "录音发送"
-            SceneMode.TRANSLATE -> "实时翻译 (${TranslationLanguages.shortPairLabel(outSrc, outTgt)})"
-            SceneMode.REALTIME_CHAT -> "实时对话"
+    private fun buildNotification(text: String, forceStarting: Boolean = false): Notification {
+        val rawSnap = PhantomRuntimeHub.snapshot.value
+        val snap = if (forceStarting && rawSnap.runState == EngineRunState.STOPPED) {
+            rawSnap.copy(runState = EngineRunState.STARTING)
+        } else {
+            rawSnap
         }
-        val modeLabel = when (snap.mode) {
-            VoiceMode.AI_CHANGE -> if (snap.sceneMode == SceneMode.TRANSLATE &&
-                snap.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
-            ) {
-                val cloneLabel = if (snap.liveInterpret2PreserveTimbre) "原声细节" else "环境降噪"
-                "$sceneTag · 同传 2.0 ($cloneLabel)"
-            } else {
-                "$sceneTag · ${if (snap.sceneMode == SceneMode.TRANSLATE) "同传" else "AI 变声"} (${DoubaoVoicePresets.displayName(snap.speakerId, snap.customVoices)})"
-            }
-            VoiceMode.PASSTHROUGH -> "$sceneTag · 原声透传"
-            VoiceMode.MUTE -> "$sceneTag · 闭麦静音"
-        }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("幻声AI · $modeLabel")
-            .setContentText(text)
-            .setOngoing(true)
-            .setContentIntent(openIntent)
-            .build()
+        val spec = LiveUpdateNotificationHelper.resolveSpec(snap, fallbackText = text)
+        return LiveUpdateNotificationHelper.buildNotification(
+            context = this,
+            spec = spec,
+            liveUpdateEnabled = settingsState.value.liveUpdateNotificationEnabled,
+        )
     }
 
     private fun startForegroundCompat(text: String) {
+        lastNotificationKey = ""
         startForeground(
             NOTIFICATION_ID,
-            buildNotification(text),
+            buildNotification(text, forceStarting = true),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
         )
     }
@@ -1784,11 +1751,20 @@ class VoiceChangerService : Service() {
     private fun updateNotification() {
         if (!foregroundActive) return
         val snap = PhantomRuntimeHub.snapshot.value
-        val key = "${snap.sceneMode}|${snap.mode}|${snap.speakerId}|${snap.translationEngine}|${snap.liveInterpret2PreserveTimbre}|${snap.translationSourceLang}|${snap.translationTargetLang}|${snap.statusMessage}"
+        val liveEnabled = settingsState.value.liveUpdateNotificationEnabled
+        val spec = LiveUpdateNotificationHelper.resolveSpec(snap, fallbackText = snap.statusMessage)
+        val key = "$liveEnabled|${spec.dedupKey}"
         if (key == lastNotificationKey) return
         lastNotificationKey = key
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(snap.statusMessage))
+        nm.notify(
+            NOTIFICATION_ID,
+            LiveUpdateNotificationHelper.buildNotification(
+                context = this,
+                spec = spec,
+                liveUpdateEnabled = liveEnabled,
+            ),
+        )
     }
 
     private fun cancelNotification() {
@@ -1890,7 +1866,6 @@ class VoiceChangerService : Service() {
             }
         }
 
-        private const val CHANNEL_ID = "phantom_voice_service"
         private const val NOTIFICATION_ID = 7001
         const val ACTION_START = "com.phantomvoice.app.action.START"
         const val ACTION_STOP = "com.phantomvoice.app.action.STOP"

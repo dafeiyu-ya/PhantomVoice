@@ -176,6 +176,10 @@ data class PhantomSettings(
     val floatingOverlayEnabled: Boolean = true,
     /** 悬浮球停靠与拽离屏幕边缘时启用液态引力磁吸形变（默认开启，关闭后恢复经典对称圆球）。 */
     val overlayEdgeGravityEnabled: Boolean = true,
+    /** 点击展开悬浮球时播放内置趣味音效（默认关闭，手机静音模式不响）。 */
+    val overlayTapSoundEnabled: Boolean = false,
+    /** Android 16+ 标准实况通知（状态栏胶囊 / 系统灵动岛），低版本自动忽略。 */
+    val liveUpdateNotificationEnabled: Boolean = true,
     /** 启动时默认模式。 */
     val voiceMode: VoiceMode = VoiceMode.AI_CHANGE,
     /** 处理场景模式：实时对话 / 实时翻译 / 录音发送。 */

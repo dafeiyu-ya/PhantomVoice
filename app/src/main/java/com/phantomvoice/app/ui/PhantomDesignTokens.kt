@@ -1,24 +1,39 @@
 package com.phantomvoice.app.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
@@ -33,7 +48,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
@@ -229,4 +248,122 @@ internal fun warmTextFieldColors() = OutlinedTextFieldDefaults.colors(
 
 internal fun formatSeconds(ms: Int): String =
     String.format(Locale.US, "%.1fs", ms.coerceAtLeast(0) / 1000f)
+
+/** 暖纸统一折叠展开/收起过渡（220ms 柔和缓出 + 170ms 干脆收拢）。 */
+internal val EditorialExpandEnter =
+    expandVertically(animationSpec = tween(220, easing = EditorialEaseOut)) +
+        fadeIn(animationSpec = tween(190, easing = EditorialEaseOut))
+internal val EditorialExpandExit =
+    shrinkVertically(animationSpec = tween(170, easing = EditorialEaseOut)) +
+        fadeOut(animationSpec = tween(130))
+
+/** 暖纸统一 180° 平滑旋转折叠箭头（纯 GPU rotationZ，零硬切换）。 */
+@Composable
+internal fun EditorialExpandChevron(
+    expanded: Boolean,
+    size: Dp = 19.dp,
+    tint: Color = InkFaint,
+) {
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = EditorialEaseOut),
+        label = "chevron_rot",
+    )
+    Icon(
+        imageVector = Icons.Rounded.ExpandMore,
+        contentDescription = null,
+        tint = tint,
+        modifier = Modifier
+            .size(size)
+            .graphicsLayer { rotationZ = rotation },
+    )
+}
+
+/**
+ * 暖纸弹簧滑块分段选择器（纯 GPU translationX 驱动，消除生硬跳变）：
+ * 适用于主屏三段声道条与设置页多档预设切换。
+ */
+@Composable
+internal fun EditorialSegmentedBar(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    activeColors: List<Color> = emptyList(),
+    defaultActiveColor: Color = Terracotta,
+    height: Dp = 36.dp,
+    cornerRadius: Dp = 11.dp,
+    fontSize: TextUnit = 12.sp,
+) {
+    if (labels.isEmpty()) return
+    val clampedIndex = selectedIndex.coerceIn(0, labels.lastIndex)
+    val animatedIndex by animateFloatAsState(
+        targetValue = clampedIndex.toFloat(),
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
+        label = "seg_slider_index",
+    )
+    val innerRadius = (cornerRadius - 3.dp).coerceAtLeast(6.dp)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(PaperLinen)
+            .padding(3.dp),
+    ) {
+        val density = LocalDensity.current
+        val count = labels.size
+        val slotW = maxWidth / count
+        val slotWPx = with(density) { slotW.toPx() }
+
+        // L1 柔白棉纸弹簧滑块
+        Box(
+            modifier = Modifier
+                .width(slotW)
+                .fillMaxHeight()
+                .graphicsLayer { translationX = animatedIndex * slotWPx }
+                .clip(RoundedCornerShape(innerRadius))
+                .background(PaperSheet)
+                .border(0.65.dp, Hairline, RoundedCornerShape(innerRadius)),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            labels.forEachIndexed { idx, label ->
+                val selected = idx == clampedIndex
+                val targetColor = if (selected) {
+                    activeColors.getOrElse(idx) { defaultActiveColor }
+                } else {
+                    InkSub
+                }
+                val textColor by animateColorAsState(
+                    targetValue = targetColor,
+                    animationSpec = tween(durationMillis = 160, easing = EditorialEaseOut),
+                    label = "seg_color_$idx",
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.78f) {
+                            onSelect(idx)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        color = textColor,
+                        fontSize = fontSize,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
 

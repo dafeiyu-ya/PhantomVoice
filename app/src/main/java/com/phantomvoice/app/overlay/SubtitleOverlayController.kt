@@ -20,7 +20,6 @@ import android.widget.TextView
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.service.EngineRunState
 import com.phantomvoice.app.service.RuntimeSnapshot
-import com.phantomvoice.app.translation.TranslationLanguages
 import kotlin.math.hypot
 
 /**
@@ -48,6 +47,7 @@ class SubtitleOverlayController(
     private var shown = false
     private var isTouchLocked = true
     private var lastSubtitleFingerprint = ""
+    private var lastPrimaryText = ""
 
     private val autoFadeRunnable = Runnable {
         if (isTouchLocked && shown) {
@@ -63,7 +63,7 @@ class SubtitleOverlayController(
         mainHandler.post { hideOnMain() }
     }
 
-    /** 响应横竖屏切换 / 折叠屏尺寸变化：自动更新字幕宽度并钳位纵坐标防止掉出屏幕。 */
+    /** 响应横竖屏切换 / 折叠屏尺寸变化：自动更新字幕最大宽度并钳位纵坐标防止掉出屏幕。 */
     fun onConfigurationChanged() {
         mainHandler.post {
             val root = rootView ?: return@post
@@ -71,7 +71,11 @@ class SubtitleOverlayController(
             if (!shown) return@post
             val bounds = screenBounds()
             if (bounds.width() <= 0 || bounds.height() <= 0) return@post
-            params.width = minOf((bounds.width() * 0.88f).toInt(), dpInt(380f))
+            val maxTextW = computeMaxTextWidthPx(bounds)
+            headerText?.maxWidth = maxTextW
+            sourceText?.maxWidth = maxTextW
+            translatedText?.maxWidth = maxTextW
+            params.width = WindowManager.LayoutParams.WRAP_CONTENT
             val minY = dpInt(36f)
             val maxY = (bounds.height() * 0.78f).toInt().coerceAtLeast(minY)
             params.y = loadSavedSubtitleY(bounds).coerceIn(minY, maxY)
@@ -105,25 +109,12 @@ class SubtitleOverlayController(
             runCatching { wm.updateViewLayout(root, params) }
         }
 
-        val (remoteSrc, remoteTgt) = TranslationLanguages.resolveRemotePair(
-            remoteSourceCode = snapshot.remoteSourceLang,
-            remoteTargetCode = snapshot.remoteTargetLang,
-            engineType = snapshot.translationEngine,
-        )
-        val pairLabel = if (remoteSrc == TranslationLanguages.AUTO) {
-            "自动→${TranslationLanguages.shortName(remoteTgt)}"
-        } else {
-            TranslationLanguages.shortPairLabel(remoteSrc, remoteTgt)
+        // 锁定态隐藏顶栏眉标节省近 1/3 高度，仅解锁拖动时显示轻提示
+        headerText?.visibility = if (locked) View.GONE else View.VISIBLE
+        if (!locked) {
+            headerText?.text = "拖动调整 · 轻点锁定"
+            headerText?.setTextColor(TERRACOTTA)
         }
-        val dubTag = if (snapshot.remoteVoiceDubbingEnabled) " · 译文语音" else ""
-        headerText?.text = if (!locked) {
-            "拖动调整位置 · 轻点锁定 · 对方 $pairLabel"
-        } else if (snapshot.remoteListeningActive) {
-            "正在听对方 · $pairLabel$dubTag"
-        } else {
-            "对方字幕 · $pairLabel$dubTag"
-        }
-        headerText?.setTextColor(if (!locked) TERRACOTTA else INK_MUTED)
 
         val src = snapshot.remoteSourceSubtitle.trim()
         val tr = snapshot.remoteTranslatedSubtitle.trim()
@@ -138,8 +129,18 @@ class SubtitleOverlayController(
         sourceText?.visibility = if (!display.isError && src.isNotEmpty()) View.VISIBLE else View.GONE
         sourceText?.text = if (display.isError) "" else src
 
-        translatedText?.text = display.primaryText
-        translatedText?.setTextColor(if (display.isError) DANGER else INK_MAIN)
+        val trView = translatedText
+        if (trView != null) {
+            val changed = display.primaryText != lastPrimaryText
+            lastPrimaryText = display.primaryText
+            trView.text = display.primaryText
+            trView.setTextColor(if (display.isError) DANGER else INK_MAIN)
+            if (changed && shown) {
+                trView.animate().cancel()
+                trView.alpha = 0.45f
+                trView.animate().alpha(1f).setDuration(120L).start()
+            }
+        }
 
         val hasContent = src.isNotEmpty() || tr.isNotEmpty() || err.isNotEmpty()
         val fingerprint = "$src|$tr|$err|${snapshot.remoteListeningActive}|${snapshot.remoteSubtitleEventSeq}"
@@ -176,53 +177,61 @@ class SubtitleOverlayController(
 
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(16f)
+            cornerRadius = dp(12f)
             setColor(SURFACE_BG)
-            setStroke(dpInt(1f), BORDER_NORMAL)
+            setStroke(dpInt(0.9f), BORDER_NORMAL)
         }
         bgDrawable = bg
 
+        val maxTextW = computeMaxTextWidthPx(bounds)
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
             background = bg
-            setPadding(dpInt(14f), dpInt(9f), dpInt(14f), dpInt(10f))
-            elevation = dp(4f)
+            setPadding(dpInt(11f), dpInt(6f), dpInt(11f), dpInt(7f))
+            elevation = dp(2.5f)
         }
 
         val header = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setTextColor(INK_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextColor(TERRACOTTA)
+            gravity = Gravity.CENTER_HORIZONTAL
             maxLines = 1
+            maxWidth = maxTextW
             ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(0, 0, 0, dpInt(2f))
+            visibility = View.GONE
         }
         val srcTv = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextColor(INK_SUB)
+            gravity = Gravity.CENTER_HORIZONTAL
             maxLines = 1
+            maxWidth = maxTextW
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dpInt(2f), 0, 0)
+            setPadding(0, 0, 0, dpInt(1f))
             visibility = View.GONE
         }
         val trTv = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTextColor(INK_MAIN)
+            gravity = Gravity.CENTER_HORIZONTAL
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 2
+            maxWidth = maxTextW
             ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(dp(2f), 1f)
-            setPadding(0, dpInt(2f), 0, 0)
+            setLineSpacing(dp(1.5f), 1f)
         }
 
         container.addView(header)
         container.addView(srcTv)
         container.addView(trTv)
 
-        val maxWidthPx = minOf((bounds.width() * 0.88f).toInt(), dpInt(380f))
         val minY = dpInt(36f)
         val maxInitY = (bounds.height() * 0.78f).toInt().coerceAtLeast(minY)
         val params = WindowManager.LayoutParams(
-            maxWidthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             LOCKED_FLAGS,
@@ -308,6 +317,7 @@ class SubtitleOverlayController(
         bgDrawable = null
         shown = false
         lastSubtitleFingerprint = ""
+        lastPrimaryText = ""
         if (view != null) {
             runCatching { wm.removeViewImmediate(view) }
         }
@@ -333,6 +343,11 @@ class SubtitleOverlayController(
 
     private fun saveSubtitleY(bounds: Rect, yPx: Int) {
         prefs.edit().putInt(subtitleYKey(bounds), yPx).apply()
+    }
+
+    private fun computeMaxTextWidthPx(bounds: Rect): Int {
+        val outerMax = minOf((bounds.width() * 0.76f).toInt(), dpInt(320f))
+        return (outerMax - dpInt(22f)).coerceAtLeast(dpInt(140f))
     }
 
     private fun dp(v: Float): Float = v * density
@@ -375,12 +390,11 @@ class SubtitleOverlayController(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
-        private val SURFACE_BG = Color.parseColor("#EBFDF9F3")
-        private val BORDER_NORMAL = Color.parseColor("#D9CCBA")
+        private val SURFACE_BG = Color.parseColor("#DDFDF9F3")
+        private val BORDER_NORMAL = Color.parseColor("#BFD9CCBA")
         private val TERRACOTTA = Color.parseColor("#C86438")
         private val INK_MAIN = Color.parseColor("#241F1A")
         private val INK_SUB = Color.parseColor("#6E655C")
-        private val INK_MUTED = Color.parseColor("#8C8277")
         private val DANGER = Color.parseColor("#B94A39")
     }
 }

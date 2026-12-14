@@ -30,8 +30,6 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.CircularProgressIndicator
@@ -295,12 +293,7 @@ internal fun TargetAppsTab(
                                     fontWeight = FontWeight.Medium,
                                 )
                             }
-                            Icon(
-                                imageVector = if (showProtected) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = InkFaint,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            EditorialExpandChevron(expanded = showProtected, size = 18.dp)
                         }
                     }
 

@@ -44,8 +44,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Email
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Visibility
@@ -103,6 +101,7 @@ import com.phantomvoice.app.data.DownlinkAudioTrack
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.mcp.McpRuntimeSnapshot
 import com.phantomvoice.app.service.EngineRunState
+import com.phantomvoice.app.service.LiveUpdateNotificationHelper
 import com.phantomvoice.app.service.RuntimeSnapshot
 import com.phantomvoice.app.translation.TranslationEngineType
 import kotlinx.coroutines.delay
@@ -225,6 +224,12 @@ internal fun SettingsTab(
     var mcpExpanded by remember(settings.mcpServerEnabled) { mutableStateOf(settings.mcpServerEnabled) }
     var showMcpToken by remember { mutableStateOf(false) }
     var editingPort by remember { mutableStateOf(false) }
+    val liveUpdateSupported = remember { LiveUpdateNotificationHelper.isPlatformSupported() }
+    var canPostLiveUpdates by remember {
+        mutableStateOf(
+            if (liveUpdateSupported) LiveUpdateNotificationHelper.canPostPromotedNotifications(context) else false,
+        )
+    }
 
     // U02：切离设置页、App 退后台或折叠卡片时自动恢复遮挡所有已展开的密钥与 MCP Token
     LaunchedEffect(isTabVisible) {
@@ -254,6 +259,8 @@ internal fun SettingsTab(
                 showArkKey = false
                 showAst2Key = false
                 showMcpToken = false
+            } else if (event == Lifecycle.Event.ON_RESUME && liveUpdateSupported) {
+                canPostLiveUpdates = LiveUpdateNotificationHelper.canPostPromotedNotifications(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -425,64 +432,16 @@ internal fun SettingsTab(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text("音频桥授权模式", color = InkMain, fontSize = 14.sp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(PaperLinen)
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        val isShizuku = settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (!isShizuku) PaperSheet else Color.Transparent)
-                                .border(
-                                    0.6.dp,
-                                    if (!isShizuku) Hairline else Color.Transparent,
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
-                                    onSwitchBackendMode(BridgeBackendMode.ROOT_KSU)
-                                }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Root（KernelSU）",
-                                color = if (!isShizuku) Terracotta else InkSub,
-                                fontSize = 12.sp,
-                                fontWeight = if (!isShizuku) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
+                    val isShizuku = settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU
+                    EditorialSegmentedBar(
+                        labels = listOf("Root（KernelSU）", "Shizuku（免 Root）"),
+                        selectedIndex = if (isShizuku) 1 else 0,
+                        onSelect = { idx ->
+                            onSwitchBackendMode(
+                                if (idx == 1) BridgeBackendMode.SHIZUKU else BridgeBackendMode.ROOT_KSU,
                             )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isShizuku) PaperSheet else Color.Transparent)
-                                .border(
-                                    0.6.dp,
-                                    if (isShizuku) Hairline else Color.Transparent,
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
-                                    onSwitchBackendMode(BridgeBackendMode.SHIZUKU)
-                                }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Shizuku（免 Root）",
-                                color = if (isShizuku) Terracotta else InkSub,
-                                fontSize = 12.sp,
-                                fontWeight = if (isShizuku) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                            )
-                        }
-                    }
+                        },
+                    )
 
                     if (settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU) {
                         val statusDot = when (shizukuStatus.availability) {
@@ -613,7 +572,11 @@ internal fun SettingsTab(
                         Text("开启悬浮窗权限", color = Terracotta, fontSize = 12.sp)
                     }
                 }
-                AnimatedVisibility(visible = settings.floatingOverlayEnabled) {
+                AnimatedVisibility(
+                    visible = settings.floatingOverlayEnabled,
+                    enter = EditorialExpandEnter,
+                    exit = EditorialExpandExit,
+                ) {
                     Column {
                         CardInsetDivider()
                         WarmSwitchRow(
@@ -621,6 +584,13 @@ internal fun SettingsTab(
                             subtitle = "贴边停靠与拽离时的磁吸动效",
                             checked = settings.overlayEdgeGravityEnabled,
                             onCheckedChange = { on -> onUpdate { it.copy(overlayEdgeGravityEnabled = on) } },
+                        )
+                        CardInsetDivider()
+                        WarmSwitchRow(
+                            title = "点击展开音效",
+                            subtitle = "展开悬浮球时播放趣味音效（静音模式不响）",
+                            checked = settings.overlayTapSoundEnabled,
+                            onCheckedChange = { on -> onUpdate { it.copy(overlayTapSoundEnabled = on) } },
                         )
                     }
                 }
@@ -631,6 +601,37 @@ internal fun SettingsTab(
                     checked = settings.vibrateOnInjectDone,
                     onCheckedChange = { on -> onUpdate { it.copy(vibrateOnInjectDone = on) } },
                 )
+                if (liveUpdateSupported) {
+                    CardInsetDivider()
+                    WarmSwitchRow(
+                        title = "实况通知（状态栏胶囊）",
+                        subtitle = when {
+                            !settings.liveUpdateNotificationEnabled -> "关闭后仅显示普通后台通知"
+                            canPostLiveUpdates -> "状态栏胶囊显示声道与快捷控制"
+                            else -> "需在系统通知设置中允许实况通知"
+                        },
+                        checked = settings.liveUpdateNotificationEnabled,
+                        onCheckedChange = { on -> onUpdate { it.copy(liveUpdateNotificationEnabled = on) } },
+                    )
+                    if (settings.liveUpdateNotificationEnabled && !canPostLiveUpdates) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        LiveUpdateNotificationHelper.createPromotionSettingsIntent(context),
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.75.dp, Terracotta.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                        ) {
+                            Text("开启系统实况通知", color = Terracotta, fontSize = 12.sp)
+                        }
+                    }
+                }
             }
         }
 
@@ -713,15 +714,14 @@ internal fun SettingsTab(
                             )
                         }
                     }
-                    Icon(
-                        imageVector = if (acousticsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = InkFaint,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    EditorialExpandChevron(expanded = acousticsExpanded)
                 }
 
-                AnimatedVisibility(visible = acousticsExpanded) {
+                AnimatedVisibility(
+                    visible = acousticsExpanded,
+                    enter = EditorialExpandEnter,
+                    exit = EditorialExpandExit,
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -755,45 +755,15 @@ internal fun SettingsTab(
                                     )
                                 }
                             }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(PaperLinen)
-                                    .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                listOf(
-                                    Triple(0, "灵敏", 220),
-                                    Triple(1, "均衡", 320),
-                                    Triple(2, "抗噪", 480),
-                                ).forEach { (idx, label, rmsValue) ->
-                                    val sel = micPresetIdx == idx
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(if (sel) PaperSheet else Color.Transparent)
-                                            .border(
-                                                0.6.dp,
-                                                if (sel) Hairline else Color.Transparent,
-                                                RoundedCornerShape(8.dp),
-                                            )
-                                            .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
-                                                onUpdate { it.copy(vadRmsThreshold = rmsValue) }
-                                            }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            color = if (sel) Terracotta else InkSub,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                        )
-                                    }
-                                }
-                            }
+                            val micPresetRms = listOf(220, 320, 480)
+                            EditorialSegmentedBar(
+                                labels = listOf("灵敏", "均衡", "抗噪"),
+                                selectedIndex = micPresetIdx,
+                                fontSize = 12.5.sp,
+                                onSelect = { idx ->
+                                    onUpdate { it.copy(vadRmsThreshold = micPresetRms[idx]) }
+                                },
+                            )
                             if (engineRunning) {
                                 val meterScale = 900f
                                 val rawFraction = (runtime.telemetry.micRms / meterScale).coerceIn(0f, 1f)
@@ -842,45 +812,15 @@ internal fun SettingsTab(
                         // 2. 说话断句节奏（三档人话预设）
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("说话断句节奏", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(PaperLinen)
-                                    .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                listOf(
-                                    Triple(0, "极速", 300),
-                                    Triple(1, "标准", 400),
-                                    Triple(2, "从容", 700),
-                                ).forEach { (idx, label, msValue) ->
-                                    val sel = pacePresetIdx == idx
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(if (sel) PaperSheet else Color.Transparent)
-                                            .border(
-                                                0.6.dp,
-                                                if (sel) Hairline else Color.Transparent,
-                                                RoundedCornerShape(8.dp),
-                                            )
-                                            .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
-                                                onUpdate { it.copy(endpointSilenceMs = msValue) }
-                                            }
-                                            .padding(vertical = 8.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            color = if (sel) Terracotta else InkSub,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                        )
-                                    }
-                                }
-                            }
+                            val pacePresetMs = listOf(300, 400, 700)
+                            EditorialSegmentedBar(
+                                labels = listOf("极速", "标准", "从容"),
+                                selectedIndex = pacePresetIdx,
+                                fontSize = 12.5.sp,
+                                onSelect = { idx ->
+                                    onUpdate { it.copy(endpointSilenceMs = pacePresetMs[idx]) }
+                                },
+                            )
                             Text(
                                 text = "语速快选极速，慢语速选从容（同传 2.0 自动断句）",
                                 color = InkFaint,
@@ -1097,15 +1037,14 @@ internal fun SettingsTab(
                             )
                         }
                     }
-                    Icon(
-                        imageVector = if (apiExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = InkFaint,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    EditorialExpandChevron(expanded = apiExpanded)
                 }
 
-                AnimatedVisibility(visible = apiExpanded) {
+                AnimatedVisibility(
+                    visible = apiExpanded,
+                    enter = EditorialExpandEnter,
+                    exit = EditorialExpandExit,
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1231,15 +1170,14 @@ internal fun SettingsTab(
                             )
                         }
                     }
-                    Icon(
-                        imageVector = if (arkExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = InkFaint,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    EditorialExpandChevron(expanded = arkExpanded)
                 }
 
-                AnimatedVisibility(visible = arkExpanded) {
+                AnimatedVisibility(
+                    visible = arkExpanded,
+                    enter = EditorialExpandEnter,
+                    exit = EditorialExpandExit,
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1251,64 +1189,22 @@ internal fun SettingsTab(
                         // 双引擎切换栏（方舟翻译 + 3.0 声线 ↔ 同声传译 2.0 端到端）
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("翻译引擎方案", color = InkSub, fontSize = 12.sp)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(PaperLinen)
-                                    .padding(3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                val arkSelected = !isAst2Selected
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (arkSelected) PaperSheet else Color.Transparent)
-                                        .border(
-                                            0.6.dp,
-                                            if (arkSelected) Hairline else Color.Transparent,
-                                            RoundedCornerShape(8.dp),
+                            EditorialSegmentedBar(
+                                labels = listOf("方舟翻译 + 3.0 声线", "同声传译 2.0"),
+                                selectedIndex = if (isAst2Selected) 1 else 0,
+                                fontSize = 11.5.sp,
+                                onSelect = { idx ->
+                                    onUpdate {
+                                        it.copy(
+                                            translationEngine = if (idx == 1) {
+                                                TranslationEngineType.LIVE_INTERPRET_2
+                                            } else {
+                                                TranslationEngineType.ARK_SEED_TRANSLATION
+                                            },
                                         )
-                                        .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
-                                            onUpdate { it.copy(translationEngine = TranslationEngineType.ARK_SEED_TRANSLATION) }
-                                        }
-                                        .padding(vertical = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "方舟翻译 + 3.0 声线",
-                                        color = if (arkSelected) Terracotta else InkSub,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = if (arkSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                    )
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (isAst2Selected) PaperSheet else Color.Transparent)
-                                        .border(
-                                            0.6.dp,
-                                            if (isAst2Selected) Hairline else Color.Transparent,
-                                            RoundedCornerShape(8.dp),
-                                        )
-                                        .warmTapClickable(pressedScale = 0.97f, pressedAlpha = 0.75f) {
-                                            onUpdate { it.copy(translationEngine = TranslationEngineType.LIVE_INTERPRET_2) }
-                                        }
-                                        .padding(vertical = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "同声传译 2.0",
-                                        color = if (isAst2Selected) Terracotta else InkSub,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = if (isAst2Selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
+                                    }
+                                },
+                            )
                         }
 
                         if (!isAst2Selected) {
@@ -1558,12 +1454,7 @@ internal fun SettingsTab(
                             )
                         }
                         if (settings.mcpServerEnabled) {
-                            Icon(
-                                imageVector = if (mcpExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = InkFaint,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            EditorialExpandChevron(expanded = mcpExpanded, size = 18.dp)
                         }
                     }
                     Switch(
@@ -1573,7 +1464,11 @@ internal fun SettingsTab(
                     )
                 }
 
-                AnimatedVisibility(visible = settings.mcpServerEnabled && mcpExpanded) {
+                AnimatedVisibility(
+                    visible = settings.mcpServerEnabled && mcpExpanded,
+                    enter = EditorialExpandEnter,
+                    exit = EditorialExpandExit,
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2025,15 +1920,14 @@ internal fun SettingsTab(
                             )
                         }
                     }
-                    Icon(
-                        imageVector = if (showDiagnostics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = InkFaint,
-                        modifier = Modifier.size(19.dp),
-                    )
+                    EditorialExpandChevron(expanded = showDiagnostics)
                 }
 
-                AnimatedVisibility(visible = showDiagnostics) {
+                AnimatedVisibility(
+                    visible = showDiagnostics,
+                    enter = EditorialExpandEnter,
+                    exit = EditorialExpandExit,
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
