@@ -1623,7 +1623,7 @@ class FloatingOverlayController(
             }
         }
         val remoteTab = TextView(context).apply {
-            text = "听对方字幕"
+            text = "听对方"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             gravity = Gravity.CENTER
             setPadding(dp(2f).toInt(), dp(3.5f).toInt(), dp(2f).toInt(), dp(3.5f).toInt())

@@ -17,12 +17,10 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -34,7 +32,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -79,7 +76,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -292,7 +288,6 @@ fun PhantomMainScreen(
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         dismissInputFocus()
-        viewModel.setSelfTestSpeaking(false)
     }
 
     Box(
@@ -382,8 +377,6 @@ fun PhantomMainScreen(
                         onPreviewStagedClip = { viewModel.previewStagedClip() },
                         onRearmStagedClip = { viewModel.rearmStagedClip() },
                         onClearStagedClip = { viewModel.clearStagedClip() },
-                        onSetSelfTestSpeaking = { viewModel.setSelfTestSpeaking(it) },
-                        onToggleSelfTest = { showTransientTip(viewModel.toggleTranslateSelfTest()) },
                         onGoApps = { switchTab(1) },
                         onGoSettings = { switchTab(2) },
                         onGoDiagnostics = {
@@ -477,12 +470,13 @@ fun PhantomMainScreen(
             visible = showRemoteListenSheet,
             settings = settings,
             runtime = runtime,
+            headsetConnected = headsetConnected,
             onToggleRemoteListen = { viewModel.toggleRemoteListen() },
             onPickRemoteSourceLang = { languagePickerKind = LanguagePickerKind.REMOTE_SOURCE },
             onPickRemoteTargetLang = { languagePickerKind = LanguagePickerKind.REMOTE_TARGET },
+            onToggleRemoteVoiceDubbing = { showTransientTip(viewModel.toggleRemoteVoiceDubbing()) },
             onToggleSubtitleOverlay = { showTransientTip(viewModel.toggleRemoteSubtitleOverlay()) },
             onToggleSubtitleLock = { showTransientTip(viewModel.toggleSubtitleTouchLock()) },
-            onToggleSelfTest = { showTransientTip(viewModel.toggleTranslateSelfTest()) },
             onDismiss = { showRemoteListenSheet = false },
         )
 
@@ -569,8 +563,9 @@ fun PhantomMainScreen(
                     text = toastTipText,
                     color = InkMain,
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1157,8 +1152,6 @@ private fun ConsoleTab(
     onPreviewStagedClip: () -> Unit,
     onRearmStagedClip: () -> Unit,
     onClearStagedClip: () -> Unit,
-    onSetSelfTestSpeaking: (Boolean) -> Unit,
-    onToggleSelfTest: () -> Unit,
     onGoApps: () -> Unit,
     onGoSettings: () -> Unit,
     onGoDiagnostics: () -> Unit,
@@ -1183,17 +1176,25 @@ private fun ConsoleTab(
     )
     val pagerScope = rememberCoroutineScope()
 
-    // 外部状态（如悬浮球或 MCP）切模式时，同步平滑滚动工作台卡片
-    LaunchedEffect(targetSettingPage) {
-        if (pagerState.currentPage != targetSettingPage && !pagerState.isScrollInProgress) {
+    // 外部状态（如悬浮球或 MCP）切模式时，同步平滑滚动工作台卡片（含滚动结束后的补齐同步，避免与程序化动画互咬）
+    var lastSyncedExternalPage by remember { mutableIntStateOf(targetSettingPage) }
+    LaunchedEffect(targetSettingPage, pagerState.isScrollInProgress) {
+        if (!pagerState.isScrollInProgress && pagerState.currentPage != targetSettingPage) {
+            lastSyncedExternalPage = targetSettingPage
             pagerState.animateScrollToPage(targetSettingPage)
+        } else if (pagerState.currentPage == targetSettingPage) {
+            lastSyncedExternalPage = targetSettingPage
         }
     }
-    // 手势左右滑动落定后，同步通知业务层切换场景模式（0=实时对话，1=实时翻译，2=录音发送）
+    // 仅在用户手势滑动落定到与外部状态不同的页面时回写业务层（避免外部刚切场景时被旧 settledPage 反向覆盖）
     LaunchedEffect(pagerState.settledPage) {
-        val pageMode = pageToScene(pagerState.settledPage)
-        if (settings.sceneMode != pageMode) {
-            onSelectSceneMode(pageMode)
+        val settled = pagerState.settledPage
+        if (settled != lastSyncedExternalPage) {
+            lastSyncedExternalPage = settled
+            val pageMode = pageToScene(settled)
+            if (settings.sceneMode != pageMode) {
+                onSelectSceneMode(pageMode)
+            }
         }
     }
 
@@ -1271,9 +1272,6 @@ private fun ConsoleTab(
         -1f
     }
 
-    val selfTestActive = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
-    val selfTestSpeaking = selfTestActive && runtime.selfTestUserSpeaking
-
     val heroTitle = when {
         runtime.runState == EngineRunState.STARTING -> "正在启动声控引擎…"
         runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "通话优先 · 已自动退让"
@@ -1288,12 +1286,6 @@ private fun ConsoleTab(
             StagedClipState.READY -> "已备好 · ${formatSeconds(m.stagedDurationMs)}"
             StagedClipState.INJECTING -> "正在灌入 · 剩 ${formatSeconds(m.stagedRemainingMs)}"
             StagedClipState.DONE -> if (m.stagedCompletedNaturally) "已完整灌入 · 可松手" else "上次语音已保留（未待发）"
-        }
-        selfTestActive -> when {
-            selfTestSpeaking -> "自测 · 我发言中（松手发送）"
-            m.ttsActive || runtime.telemetry.queueMs > 40 -> "自测 · 译文发给对方中…"
-            runtime.remoteListeningActive -> "自测 · 听对方说话中…"
-            else -> "双机自测 · 听对方中（已闭麦）"
         }
         isTranslate -> when {
             m.ttsActive || runtime.telemetry.queueMs > 40 -> "同传外语播报中"
@@ -1310,7 +1302,6 @@ private fun ConsoleTab(
         runtime.runState == EngineRunState.ERROR -> runtime.statusMessage
         !isRunning -> when {
             isRecord -> "先预录或文字合成，再在目标应用中 0ms 无空白灌入"
-            selfTestActive -> "已开启单人双机自测 · 启动后默认闭麦听对方，按住我发言防串音"
             isTranslate && isAst2 -> "豆包同声传译 2.0 端到端同传 · 零样本复刻原声"
             isTranslate -> "国际游戏与网络通话同传 · 保留全部豆包 3.0 声线"
             else -> "支持语音通话与游戏实时变声 · 系统通话硬隔离"
@@ -1318,11 +1309,6 @@ private fun ConsoleTab(
         isRecord && m.stagedState == StagedClipState.READY ->
             if (runtime.telemetry.targetRecording) "已感知目标应用开录" else "在目标应用中开始录音即 0ms 自动灌入"
         isRecord -> "先预录或输入文字合成，再无空白灌入目标应用"
-        selfTestActive -> if (selfTestSpeaking) {
-            "对方字幕监听已暂停 · 说完松手立即译出并闭麦防回声"
-        } else {
-            "本机物理麦已关闭 · 直接对另一部手机说话，或按住下方发言"
-        }
         isTranslate -> {
             val pair = TranslationLanguages.shortPairLabel(effectiveOutSourceCode, effectiveOutTargetCode)
             if (isAst2) {
@@ -1489,7 +1475,6 @@ private fun ConsoleTab(
                     !isRunning -> "stopped"
                     isRecord && settings.voiceMode == VoiceMode.MUTE -> "record_muted"
                     isRecord -> "record_${m.stagedState.name}"
-                    selfTestActive -> "translate_self_test"
                     else -> "realtime_running"
                 }
                 AnimatedContent(
@@ -1604,63 +1589,6 @@ private fun ConsoleTab(
                                 ) {
                                     Text("停止引擎", color = InkSub, fontSize = 12.5.sp)
                                 }
-                            }
-                        } else if (key == "translate_self_test") {
-                            val pttBg by animateColorAsState(
-                                targetValue = if (selfTestSpeaking) Rust else Terracotta,
-                                animationSpec = tween(140),
-                                label = "self_test_ptt_bg",
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(24.dp))
-                                    .background(pttBg)
-                                    .pointerInput(Unit) {
-                                        // 按住发言期间独占指针并消费移动事件，防止手指轻微晃动触发父容器横滑切场景导致中断发言与退出自测
-                                        awaitEachGesture {
-                                            val down = awaitFirstDown(requireUnconsumed = false)
-                                            down.consume()
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onSetSelfTestSpeaking(true)
-                                            try {
-                                                while (true) {
-                                                    val event = awaitPointerEvent()
-                                                    event.changes.forEach { it.consume() }
-                                                    if (event.changes.none { it.pressed }) break
-                                                }
-                                            } finally {
-                                                onSetSelfTestSpeaking(false)
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            }
-                                        }
-                                    }
-                                    .padding(horizontal = 20.dp, vertical = 11.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (selfTestSpeaking) "松手结束发言" else "按住我发言",
-                                    color = PaperSheet,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onToggleSelfTest,
-                                shape = RoundedCornerShape(24.dp),
-                                border = BorderStroke(0.75.dp, Hairline),
-                                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
-                            ) {
-                                Text("退出自测", color = InkMain, fontSize = 12.sp, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = onStop,
-                                shape = RoundedCornerShape(24.dp),
-                                border = BorderStroke(0.75.dp, Rust.copy(alpha = 0.45f)),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                Text("停止", color = Rust, fontSize = 12.sp, maxLines = 1)
                             }
                         } else {
                             OutlinedButton(
@@ -2434,7 +2362,6 @@ private fun RemoteListenSummaryRow(
     onOpenSheet: () -> Unit,
 ) {
     val remoteOn = settings.remoteListenEnabled
-    val selfTestOn = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
     val hasRemoteErr = remoteOn && runtime.remoteLastError.isNotBlank()
     val (effRemoteSrc, effRemoteTgt) = remember(
         settings.remoteSourceLang,
@@ -2510,9 +2437,9 @@ private fun RemoteListenSummaryRow(
                 Text(
                     text = when {
                         hasRemoteErr -> "下行异常 · 点此查看"
-                        !remoteOn -> "保留原声出字幕 · 点此开启"
-                        selfTestOn && !settings.remoteSubtitleOverlayEnabled -> "双机自测 · 字幕已关"
-                        selfTestOn -> "双机自测 · 悬浮字幕"
+                        !remoteOn -> "字幕或翻译声音 · 点此开启"
+                        settings.remoteVoiceDubbingEnabled && settings.remoteSubtitleOverlayEnabled -> "翻译声音 · 悬浮字幕"
+                        settings.remoteVoiceDubbingEnabled -> "翻译声音 · 纯语音"
                         !settings.remoteSubtitleOverlayEnabled -> "原声直出 · 字幕已关"
                         else -> "原声直出 · 悬浮字幕"
                     },

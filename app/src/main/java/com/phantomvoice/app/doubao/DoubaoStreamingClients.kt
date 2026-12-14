@@ -9,11 +9,15 @@ import java.net.URLEncoder
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -121,12 +125,16 @@ internal class IncrementalClauseEmitter(
     }
 
     /** ASR 服务端返回 `definite=true` 分句时，按稳定前缀精准去重后输出增量部分（前缀被回改时从分歧处保留完整修正）。 */
-    fun onDefiniteFullOrUtterance(fullOrAccumulatedText: String): String? {
+    fun onDefiniteFullOrUtterance(fullOrAccumulatedText: String, isFinalFlush: Boolean = false): String? {
         val text = fullOrAccumulatedText.trim()
         if (text.isEmpty()) return null
         val cleanText = stripPunc(text)
         if (cleanText.isEmpty()) return null
         val emitted = emittedCleanText.toString()
+        // 非终包收尾阶段若服务端中间回改短于已预览发射长度，不回缩 emittedCleanText 防止重复播报，留待 flushTail 统一纠偏
+        if (!isFinalFlush && emitted.isNotEmpty() && cleanText.length < emitted.length) {
+            return null
+        }
         val skipClean = if (emitted.isEmpty()) {
             0
         } else if (cleanText.startsWith(emitted)) {
@@ -152,7 +160,7 @@ internal class IncrementalClauseEmitter(
     }
 
     /** 本轮 ASR 结束时冲刷尚未合成的剩余尾句。 */
-    fun flushTail(finalFullText: String): String? = onDefiniteFullOrUtterance(finalFullText)
+    fun flushTail(finalFullText: String): String? = onDefiniteFullOrUtterance(finalFullText, isFinalFlush = true)
 
     companion object {
         private val CLAUSE_PUNCTUATION = setOf('，', '。', '！', '？', '；', ',', '.', '!', '?', ';')
@@ -244,13 +252,16 @@ internal class IncrementalClauseEmitter(
 class DoubaoTtsConnectionPool : Closeable {
     private val mutex = Mutex()
     private val closed = AtomicBoolean(false)
+    private val dropPendingAfterTurn = AtomicBoolean(false)
+    private val liveSocketRef = AtomicReference<DoubaoWebSocket?>(null)
     @Volatile
-    private var liveSocket: DoubaoWebSocket? = null
     private var liveConfigSig: String = ""
+    @Volatile
     private var lastActiveAtMs: Long = 0L
 
     fun reopen() {
         closed.set(false)
+        dropPendingAfterTurn.set(false)
     }
 
     /** 提前异步预热豆包 3.0 长连接（例如检测到刚开口说话时调用），失败静默忽略。 */
@@ -260,23 +271,27 @@ class DoubaoTtsConnectionPool : Closeable {
         runCatching {
             mutex.withLock {
                 if (closed.get()) return@withLock
+                dropPendingAfterTurn.set(false)
                 ensureConnectedLocked(config, voice)
             }
         }
     }
 
-    /** 主动释放闲置长连接（如切换至闭麦/原声/同传 2.0 时调用，不永久关闭池）。 */
+    /** 主动释放闲置长连接（如切换至闭麦/原声/同传 2.0 时调用，不永久关闭池；若正在合成则延迟到本句结束后释放，杜绝无锁打断在途会话）。 */
     fun dropIdle() {
-        val s = liveSocket
-        if (s != null) {
-            liveSocket = null
-            liveConfigSig = ""
-            lastActiveAtMs = 0L
-            runCatching { s.close() }
+        if (mutex.tryLock()) {
+            try {
+                dropPendingAfterTurn.set(false)
+                dropLocked()
+            } finally {
+                mutex.unlock()
+            }
+        } else {
+            dropPendingAfterTurn.set(true)
         }
     }
 
-    /** 在已预热的复用长连接上流式合成一句文本；若旧连接已过期或首包前异常断开，自动重建并无缝重试一次。 */
+    /** 在已预热的复用长连接上流式合成一句文本；若旧连接已过期、半开超时、传输断链或残留空 final，自动重建并无缝重试一次。 */
     suspend fun synthesizeStream(
         config: DoubaoEndpointConfig,
         speakerId: String,
@@ -285,13 +300,15 @@ class DoubaoTtsConnectionPool : Closeable {
     ) {
         val cleaned = text.trim()
         val voice = speakerId.trim()
-        if (cleaned.isEmpty() || voice.isEmpty()) return
+        if (cleaned.isEmpty() || voice.isEmpty() || closed.get()) return
         mutex.withLock {
+            if (closed.get()) return@withLock
+            dropPendingAfterTurn.set(false)
             var audioDelivered = false
             var attempt = 0
             while (attempt < 2) {
                 attempt++
-                val socket = ensureConnectedLocked(config, voice)
+                val (socket, reusedExisting) = ensureConnectedLocked(config, voice)
                 try {
                     val reusable = runSessionOnSocket(
                         socket = socket,
@@ -301,21 +318,31 @@ class DoubaoTtsConnectionPool : Closeable {
                             onAudio24k(chunk)
                         },
                     )
-                    if (reusable) {
-                        lastActiveAtMs = System.currentTimeMillis()
-                    } else {
-                        Log.i(TAG, "TTS 3.0 socket ended non-reusable (closed/empty), dropping from pool")
+                    if (!reusable || dropPendingAfterTurn.getAndSet(false)) {
+                        Log.i(TAG, "TTS 3.0 socket ended non-reusable (closed/empty/drop), dropping from pool")
                         dropLocked()
+                    } else {
+                        lastActiveAtMs = System.currentTimeMillis()
+                    }
+                    // 复用旧连接时若残留服务端空闲 final 导致 0 字节返回，立即重建重试一次，杜绝整句静默吞掉
+                    if (!audioDelivered && attempt == 1 && reusedExisting && !closed.get()) {
+                        Log.i(TAG, "TTS 3.0 reused socket returned 0 bytes, reconnecting once")
+                        continue
                     }
                     return
                 } catch (ce: CancellationException) {
                     dropLocked()
+                    val isLocalTimeout = ce is TimeoutCancellationException && currentCoroutineContext().isActive
+                    if (isLocalTimeout && attempt == 1 && !audioDelivered && reusedExisting && !closed.get()) {
+                        Log.w(TAG, "TTS 3.0 reused socket timed out before first chunk, reconnecting once")
+                        continue
+                    }
                     throw ce
                 } catch (t: Throwable) {
                     dropLocked()
-                    val canRetry = attempt == 1 && !audioDelivered && t !is DoubaoApiException
+                    val canRetry = attempt == 1 && !audioDelivered && !closed.get() && isRetryableTtsError(t)
                     if (canRetry) {
-                        Log.i(TAG, "TTS 3.0 pooled socket expired before first chunk, reconnecting once: ${t.message}")
+                        Log.i(TAG, "TTS 3.0 pooled socket failed before first chunk, reconnecting once: ${t.message}")
                         continue
                     }
                     throw t
@@ -324,19 +351,24 @@ class DoubaoTtsConnectionPool : Closeable {
         }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private suspend fun ensureConnectedLocked(
         config: DoubaoEndpointConfig,
         speakerId: String,
-    ): DoubaoWebSocket {
+    ): Pair<DoubaoWebSocket, Boolean> {
+        if (closed.get()) {
+            throw CancellationException("TTS pool closed")
+        }
         val sig = configSignature(config, speakerId)
         val now = System.currentTimeMillis()
-        val existing = liveSocket
+        val existing = liveSocketRef.get()
         if (existing != null &&
             liveConfigSig == sig &&
             (now - lastActiveAtMs) < IDLE_TTL_MS &&
-            existing.isOpen
+            existing.isOpen &&
+            existing.messages.isEmpty
         ) {
-            return existing
+            return existing to true
         }
         dropLocked()
 
@@ -374,7 +406,7 @@ class DoubaoTtsConnectionPool : Closeable {
                                 runCatching { socket.close() }
                                 throw CancellationException("TTS pool closed during handshake")
                             }
-                            liveSocket = socket
+                            liveSocketRef.set(socket)
                             liveConfigSig = sig
                             lastActiveAtMs = System.currentTimeMillis()
                             Log.i(TAG, "TTS_3_0_POOL_CONNECTED voice=$speakerId")
@@ -394,7 +426,7 @@ class DoubaoTtsConnectionPool : Closeable {
             runCatching { socket.close() }
             throw t
         }
-        return liveSocket!!
+        return socket to false
     }
 
     private suspend fun runSessionOnSocket(
@@ -437,8 +469,7 @@ class DoubaoTtsConnectionPool : Closeable {
     }
 
     private fun dropLocked() {
-        val s = liveSocket
-        liveSocket = null
+        val s = liveSocketRef.getAndSet(null)
         liveConfigSig = ""
         lastActiveAtMs = 0L
         if (s != null) {
@@ -449,8 +480,8 @@ class DoubaoTtsConnectionPool : Closeable {
 
     override fun close() {
         closed.set(true)
-        val s = liveSocket
-        liveSocket = null
+        dropPendingAfterTurn.set(false)
+        val s = liveSocketRef.getAndSet(null)
         liveConfigSig = ""
         lastActiveAtMs = 0L
         if (s != null) {
@@ -463,10 +494,17 @@ class DoubaoTtsConnectionPool : Closeable {
 
     companion object {
         private const val TAG = "PhantomVoice.TtsPool"
-        // 放宽至 90s（配合 OkHttp 20s WebSocket Ping 保活，大幅降低短停顿后撞上 3s 冷建连的概率；若服务端提前关闭会自动透明重连一次）
-        private const val IDLE_TTL_MS = 90_000L
+        // 收敛至 55s（配合 OkHttp 20s WebSocket Ping 保活，兼顾短停顿免冷建连与规避服务端业务空闲超时）
+        private const val IDLE_TTL_MS = 55_000L
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val SESSION_TIMEOUT_MS = 20_000L
+
+        /** 放行传输层断链/发包拥塞异常重试，严格禁止对鉴权/限流/业务错码重试。 */
+        internal fun isRetryableTtsError(t: Throwable): Boolean = when (t) {
+            is DoubaoApiException -> t.code in setOf("NETWORK", "SEND_BACKPRESSURE", "BACKPRESSURE", "TTS3_EOF")
+            is java.io.IOException -> true
+            else -> false
+        }
 
         /**
          * 判断豆包 TTS 3.0 `final` 事件结束后底层 WebSocket 是否仍可安全复用：

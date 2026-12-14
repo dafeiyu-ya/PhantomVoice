@@ -22,6 +22,8 @@ object AudioBridgeProtocol {
     const val TYPE_REMOTE_PLAYBACK_PCM_16K: Byte = 9
     /** 宿主开关白名单目标应用播放内录（payload: 1 byte, 1=开启, 0=暂停） */
     const val TYPE_SET_REMOTE_CAPTURE: Byte = 10
+    /** 宿主原地热更新 Mix 2（下行拾音轨与原声静音策略，零触碰 Mix 1 虚拟麦；payload: UTF-8 JSON） */
+    const val TYPE_RECONFIG_REMOTE_POLICY: Byte = 11
 
     data class Frame(
         val type: Byte,
@@ -114,6 +116,7 @@ data class BridgeTelemetry(
     val activeTargetRecCount: Int = 0,
     val targetRecDevice: String = "-",
     val remoteCaptureReady: Boolean = false,
+    val muteOriginalActive: Boolean = false,
     val bridgeUid: Int = 0,
     val error: String = "",
 )

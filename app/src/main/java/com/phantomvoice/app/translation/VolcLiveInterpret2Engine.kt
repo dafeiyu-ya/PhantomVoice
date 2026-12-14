@@ -366,7 +366,8 @@ class VolcLiveInterpret2Engine(
         val effectiveMode = if (mode == "s2t") "s2t" else "s2s"
 
         val sessionStarted = CompletableDeferred<Unit>()
-        val inbound = Channel<Ast2ProtobufCodec.DecodedResponse>(capacity = 256)
+        // 使用 UNLIMITED 防止上层保序 await 期间突发音频分片溢出丢弃 SENTENCE_END / SESSION_FINISHED 控制帧
+        val inbound = Channel<Ast2ProtobufCodec.DecodedResponse>(capacity = Channel.UNLIMITED)
         val failure = CompletableDeferred<Throwable>()
 
         val wsRequest = buildHandshakeRequest(cfg, connectId)

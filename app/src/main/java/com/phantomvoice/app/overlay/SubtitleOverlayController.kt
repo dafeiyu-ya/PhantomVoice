@@ -115,12 +115,13 @@ class SubtitleOverlayController(
         } else {
             TranslationLanguages.shortPairLabel(remoteSrc, remoteTgt)
         }
+        val dubTag = if (snapshot.remoteVoiceDubbingEnabled) " · 译文语音" else ""
         headerText?.text = if (!locked) {
             "拖动调整位置 · 轻点锁定 · 对方 $pairLabel"
         } else if (snapshot.remoteListeningActive) {
-            "正在听对方 · $pairLabel"
+            "正在听对方 · $pairLabel$dubTag"
         } else {
-            "对方字幕 · $pairLabel"
+            "对方字幕 · $pairLabel$dubTag"
         }
         headerText?.setTextColor(if (!locked) TERRACOTTA else INK_MUTED)
 

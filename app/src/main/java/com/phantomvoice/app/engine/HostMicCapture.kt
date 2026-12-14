@@ -4,11 +4,14 @@ import android.annotation.SuppressLint
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioRouting
 import android.media.MediaRecorder
 import android.os.Process
+import com.phantomvoice.app.bridge.BtScoMicGainNormalizer
 import com.phantomvoice.app.bridge.PcmMath
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,9 +75,16 @@ class HostMicCapture(
                 rec.startRecording()
                 recorder = rec
 
+                val routedDevRef = AtomicReference<AudioDeviceInfo?>(runCatching { rec.routedDevice }.getOrNull())
+                val routingListener = AudioRouting.OnRoutingChangedListener { router ->
+                    routedDevRef.set(runCatching { router.routedDevice }.getOrNull())
+                }
+                runCatching { rec.addOnRoutingChangedListener(routingListener, null) }
+
                 worker = Thread({
                     runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
                     val buf = ByteArray(CHUNK_BYTES)
+                    val btGainNormalizer = BtScoMicGainNormalizer()
                     var ticks = 0
                     var consecutiveErrors = 0
                     var fatalErrorReason: String? = null
@@ -96,6 +106,15 @@ class HostMicCapture(
                                 continue
                             }
                             consecutiveErrors = 0
+                            if (ticks % 10 == 0 || routedDevRef.get() == null) {
+                                routedDevRef.set(runCatching { rec.routedDevice }.getOrNull())
+                            }
+                            val routedDev = routedDevRef.get()
+                            btGainNormalizer.processInPlace(
+                                bytes = buf,
+                                length = read,
+                                active = BtScoMicGainNormalizer.isBluetoothVoiceMicDeviceType(routedDev?.type),
+                            )
                             val payload = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
                             if (!_frames.trySend(payload).isSuccess) {
                                 _frames.tryReceive()
@@ -103,7 +122,7 @@ class HostMicCapture(
                             }
                             if (ticks % 10 == 0) {
                                 val rms = PcmMath.computeRmsPcm16Le(buf, read)
-                                val devName = formatDevice(rec.routedDevice)
+                                val devName = formatDevice(routedDev)
                                 val silenced = runCatching {
                                     rec.activeRecordingConfiguration?.isClientSilenced == true
                                 }.getOrDefault(false)
@@ -117,6 +136,7 @@ class HostMicCapture(
                         }
                     } finally {
                         _frames.close()
+                        runCatching { rec.removeOnRoutingChangedListener(routingListener) }
                         runCatching { rec.stop() }
                         runCatching { rec.release() }
                         val err = fatalErrorReason

@@ -766,7 +766,7 @@ internal fun SettingsTab(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("对方字幕拾音轨", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Text("对方听译拾音轨", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                                 if (selectedTracks != DownlinkAudioTrack.DEFAULT_SET) {
                                     Box(
                                         modifier = Modifier
@@ -883,9 +883,9 @@ internal fun SettingsTab(
 
                             Text(
                                 text = if (engineRunning) {
-                                    "勾选后会捕获对应音轨生成对方字幕；运行中调整将自动平滑重建音频桥生效"
+                                    "勾选的音轨用于对方听译；开启「翻译对方声音」时会静音所选轨原声改播译文（运行中调整自动热重载）"
                                 } else {
-                                    "勾选后会捕获对应音轨生成对方字幕；取消勾选即可过滤该类声音"
+                                    "勾选的音轨用于对方听译；开启「翻译对方声音」时会静音所选轨原声改播译文，未勾轨保持直出"
                                 },
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
@@ -1689,13 +1689,14 @@ internal fun SettingsTab(
                             Switch(
                                 checked = keepAliveSwitchChecked,
                                 onCheckedChange = { on ->
-                                    onUpdate { it.copy(mcpOverlayKeepAlive = on) }
                                     if (on && !hasOverlayPermission) {
                                         val intent = Intent(
                                             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                             "package:${context.packageName}".toUri(),
                                         )
                                         runCatching { context.startActivity(intent) }
+                                    } else {
+                                        onUpdate { it.copy(mcpOverlayKeepAlive = on) }
                                     }
                                 },
                                 colors = warmSwitchColors(),

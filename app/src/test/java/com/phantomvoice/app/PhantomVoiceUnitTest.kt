@@ -1115,40 +1115,28 @@ class PhantomVoiceUnitTest {
     }
 
     @Test
-    fun headsetGuardCleansUpSelfTestOnSceneOrListenExitAndDisablesSpeakerMonitor() {
-        val selfTestSettings = PhantomSettings(
+    fun headsetGuardEnforcesMonitorAndDubbingRulesCleanly() {
+        val speakerSettings = PhantomSettings(
             sceneMode = SceneMode.TRANSLATE,
             remoteListenEnabled = true,
             localMonitorEnabled = true,
-            translateSelfTestEnabled = true,
+            remoteVoiceDubbingEnabled = true,
         )
-        val sanitizedInSelfTest = HeadsetAudioGuard.sanitizeSettings(selfTestSettings, headsetConnected = false)
-        assertTrue("自测模式保留开启", sanitizedInSelfTest.translateSelfTestEnabled)
-        assertFalse("自测模式无耳机时仍禁止实时耳返防按住说话啸叫", sanitizedInSelfTest.localMonitorEnabled)
+        val sanitizedNoHeadset = HeadsetAudioGuard.sanitizeSettings(speakerSettings, headsetConnected = false)
+        assertFalse("无耳机时禁止实时耳返", sanitizedNoHeadset.localMonitorEnabled)
+        assertFalse("无耳机时自动关闭翻译对方声音并恢复原声", sanitizedNoHeadset.remoteVoiceDubbingEnabled)
 
-        // 切出实时翻译场景时：自动关闭双机自测
-        val leftScene = HeadsetAudioGuard.sanitizeSettings(
-            sanitizedInSelfTest.copy(sceneMode = SceneMode.REALTIME_CHAT),
-            headsetConnected = false,
-        )
-        assertFalse("切出实时翻译必须自动关闭双机自测", leftScene.translateSelfTestEnabled)
+        // 戴耳机时耳返与翻译对方声音均完整保留
+        val sanitizedWithHeadset = HeadsetAudioGuard.sanitizeSettings(speakerSettings, headsetConnected = true)
+        assertTrue(sanitizedWithHeadset.localMonitorEnabled)
+        assertTrue(sanitizedWithHeadset.remoteVoiceDubbingEnabled)
 
-        // 关闭「听对方」总开关时：必须同步退出双机自测，绝不残留闭麦态
-        val disabledRemoteListen = HeadsetAudioGuard.sanitizeSettings(
-            sanitizedInSelfTest.copy(remoteListenEnabled = false),
-            headsetConnected = false,
-        )
-        assertFalse("关闭听对方总开关必须自动退出双机自测", disabledRemoteListen.translateSelfTestEnabled)
-
-        // 悬浮字幕独立开关可关闭，不影响听对方与耳机状态
-        val hiddenOverlaySettings = PhantomSettings(
-            sceneMode = SceneMode.TRANSLATE,
-            remoteListenEnabled = true,
-            remoteSubtitleOverlayEnabled = false,
-        )
+        // 悬浮字幕独立开关可关闭，不影响听对方与语音播报
+        val hiddenOverlaySettings = speakerSettings.copy(remoteSubtitleOverlayEnabled = false)
         val sanitizedHidden = HeadsetAudioGuard.sanitizeSettings(hiddenOverlaySettings, headsetConnected = true)
         assertFalse(sanitizedHidden.remoteSubtitleOverlayEnabled)
         assertTrue(sanitizedHidden.remoteListenEnabled)
+        assertTrue(sanitizedHidden.remoteVoiceDubbingEnabled)
     }
 
     @Test
@@ -1183,8 +1171,8 @@ class PhantomVoiceUnitTest {
     }
 
     @Test
-    fun orbSubtitleToggleStopsDownlinkNormallyAndKeepsSelfTestAlive() {
-        // 普通模式：关闭状态短按「字幕」-> 同时开启听对方与悬浮字幕
+    fun orbSubtitleToggleStopsDownlinkNormallyAndKeepsDubbingAlive() {
+        // 普通纯字幕模式：关闭状态短按「字幕」-> 同时开启听对方与悬浮字幕
         val off = PhantomSettings(
             sceneMode = SceneMode.TRANSLATE,
             remoteListenEnabled = false,
@@ -1192,7 +1180,7 @@ class PhantomVoiceUnitTest {
         )
         assertEquals(Triple(true, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(off))
 
-        // 普通模式：已开启字幕时短按「字幕」-> 同步停掉下行监听（避免后台空跑云端识别耗额度）
+        // 普通纯字幕模式：已开启字幕时短按「字幕」-> 同步停掉下行监听（避免后台空跑云端识别耗额度）
         val normalOn = PhantomSettings(
             sceneMode = SceneMode.TRANSLATE,
             remoteListenEnabled = true,
@@ -1201,17 +1189,17 @@ class PhantomVoiceUnitTest {
         )
         assertEquals(Triple(false, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(normalOn))
 
-        // 双机自测模式：短按「字幕」只切换悬浮字幕显隐，绝不误关听对方或退出双机自测
-        val selfTestOn = PhantomSettings(
+        // 开启「翻译对方声音」模式：短按「字幕」只切换悬浮字幕显隐，绝不误关语音翻译
+        val dubbingOn = PhantomSettings(
             sceneMode = SceneMode.TRANSLATE,
             remoteListenEnabled = true,
+            remoteVoiceDubbingEnabled = true,
             remoteSubtitleOverlayEnabled = true,
-            translateSelfTestEnabled = true,
             subtitleOverlayTouchLocked = false,
         )
-        assertEquals(Triple(true, false, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(selfTestOn))
-        val selfTestHidden = selfTestOn.copy(remoteSubtitleOverlayEnabled = false, subtitleOverlayTouchLocked = true)
-        assertEquals(Triple(true, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(selfTestHidden))
+        assertEquals(Triple(true, false, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(dubbingOn))
+        val dubbingHidden = dubbingOn.copy(remoteSubtitleOverlayEnabled = false, subtitleOverlayTouchLocked = true)
+        assertEquals(Triple(true, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(dubbingHidden))
     }
 
     @Test
@@ -1343,5 +1331,266 @@ class PhantomVoiceUnitTest {
         assertTrue(com.phantomvoice.app.translation.TranslationLanguages.supportsAutoSource(com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2, "en"))
         assertFalse(com.phantomvoice.app.translation.TranslationLanguages.supportsAutoSource(com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2, "ja"))
         assertTrue(com.phantomvoice.app.translation.TranslationLanguages.supportsAutoSource(com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION, "ja"))
+    }
+
+    @Test
+    fun remoteVoiceDubbingGuardMutePolicyAndOrbSubtitleIsolation() {
+        val base = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteVoiceDubbingEnabled = true,
+            remoteSubtitleOverlayEnabled = true,
+        )
+        // 戴耳机时允许开启并触发硬件级彻底静音原声（Mix 2 LOOP_BACK）
+        assertTrue(HeadsetAudioGuard.canEnableRemoteVoiceDubbing(headsetConnected = true))
+        assertTrue(HeadsetAudioGuard.shouldMuteOriginalRemote(base, headsetConnected = true))
+
+        // 拔掉耳机后严格禁止播报、立即停止静音原声，且 sanitizeSettings 自动关闭翻译对方声音
+        assertFalse(HeadsetAudioGuard.canEnableRemoteVoiceDubbing(headsetConnected = false))
+        assertFalse(HeadsetAudioGuard.shouldMuteOriginalRemote(base, headsetConnected = false))
+        val sanitizedUnplugged = HeadsetAudioGuard.sanitizeSettings(base, headsetConnected = false)
+        assertFalse(sanitizedUnplugged.remoteVoiceDubbingEnabled)
+
+        // 切离实时翻译或关闭听对方时，绝对不再静音原声
+        assertFalse(HeadsetAudioGuard.shouldMuteOriginalRemote(base.copy(sceneMode = SceneMode.REALTIME_CHAT), headsetConnected = true))
+        assertFalse(HeadsetAudioGuard.shouldMuteOriginalRemote(base.copy(remoteListenEnabled = false), headsetConnected = true))
+
+        // 开启「翻译对方声音」后，悬浮球短按「字幕」仅隐藏悬浮字幕，绝不误关听对方语音翻译
+        assertEquals(
+            Triple(true, false, true),
+            com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(base),
+        )
+        assertEquals(
+            Triple(true, true, true),
+            com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(base.copy(remoteSubtitleOverlayEnabled = false)),
+        )
+    }
+
+    @Test
+    fun startPreflightBlocksMissingKeysForDownlinkListenEvenInPassthroughOrMute() {
+        val readyShizuku = ShizukuStatus(ShizukuAvailability.READY, 2000, "已就绪")
+        val base = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            voiceMode = VoiceMode.PASSTHROUGH,
+            remoteListenEnabled = true,
+            translationEngine = TranslationEngineType.ARK_SEED_TRANSLATION,
+            targetPackages = setOf("com.tencent.mm"),
+            bridgeBackendMode = BridgeBackendMode.SHIZUKU,
+            doubaoAsr = DoubaoEndpointConfig(apiKey = ""),
+            doubaoTts = DoubaoEndpointConfig(apiKey = ""),
+            arkTranslation = ArkTranslationConfig(apiKey = ""),
+        )
+        // 即使上行处于原声透传或闭麦，只要开启了听对方，缺少豆包或方舟密钥仍必须拦截
+        val missingDoubao = StartPreflightGuard.evaluate(base, readyShizuku, true)
+        assertEquals(StartBlockerAction.GO_SETTINGS, missingDoubao?.primaryAction)
+
+        val missingArkInMute = StartPreflightGuard.evaluate(
+            base.copy(
+                voiceMode = VoiceMode.MUTE,
+                doubaoAsr = DoubaoEndpointConfig(apiKey = "doubao-ok"),
+            ),
+            readyShizuku,
+            true,
+        )
+        assertEquals(StartBlockerAction.GO_SETTINGS, missingArkInMute?.primaryAction)
+        assertTrue(missingArkInMute?.title?.contains("方舟") == true)
+
+        // 补齐密钥后放行
+        assertNull(
+            StartPreflightGuard.evaluate(
+                base.copy(
+                    voiceMode = VoiceMode.MUTE,
+                    doubaoAsr = DoubaoEndpointConfig(apiKey = "doubao-ok"),
+                    arkTranslation = ArkTranslationConfig(apiKey = "ark-ok"),
+                ),
+                readyShizuku,
+                true,
+            ),
+        )
+
+        // 同传 2.0 闭麦听对方缺密钥同样拦截，补齐后放行
+        val ast2Missing = base.copy(
+            voiceMode = VoiceMode.MUTE,
+            translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+            liveInterpret2 = com.phantomvoice.app.data.LiveInterpret2Config(apiKey = ""),
+        )
+        assertEquals(
+            StartBlockerAction.GO_SETTINGS,
+            StartPreflightGuard.evaluate(ast2Missing, readyShizuku, true)?.primaryAction,
+        )
+        assertNull(
+            StartPreflightGuard.evaluate(
+                ast2Missing.copy(liveInterpret2 = com.phantomvoice.app.data.LiveInterpret2Config(apiKey = "ast2-ok")),
+                readyShizuku,
+                true,
+            ),
+        )
+
+        // 未开启听对方且上行原声透传时无需云端密钥，直接放行
+        assertNull(
+            StartPreflightGuard.evaluate(
+                base.copy(remoteListenEnabled = false),
+                readyShizuku,
+                true,
+            ),
+        )
+    }
+
+    @Test
+    fun mcpToolSchemasExposeRemoteVoiceDubbingAndSubtitleOverlay() {
+        val router = com.phantomvoice.app.mcp.McpProtocolRouter(
+            serverVersion = "2.3.2",
+            bearerTokenProvider = { "test-tok" },
+            executor = object : com.phantomvoice.app.mcp.McpToolExecutor {
+                override suspend fun execute(name: String, arguments: org.json.JSONObject) =
+                    com.phantomvoice.app.mcp.McpToolCallResult(text = "ok")
+            },
+        )
+        val resp = kotlinx.coroutines.runBlocking {
+            router.handle(
+                com.phantomvoice.app.mcp.McpHttpRequest(
+                    method = "POST",
+                    path = "/mcp",
+                    headers = mapOf("Authorization" to "Bearer test-tok"),
+                    body = """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""",
+                ),
+            )
+        }
+        assertEquals(200, resp.statusCode)
+        val tools = org.json.JSONObject(resp.body).getJSONObject("result").getJSONArray("tools")
+        val targetTools = setOf("start_voice_changer", "update_voice_settings")
+        var checked = 0
+        for (i in 0 until tools.length()) {
+            val tool = tools.getJSONObject(i)
+            if (tool.getString("name") in targetTools) {
+                val props = tool.getJSONObject("inputSchema").getJSONObject("properties")
+                assertTrue(props.has("remote_voice_dubbing"))
+                assertTrue(props.has("remote_subtitle_overlay"))
+                checked++
+            }
+        }
+        assertEquals(2, checked)
+    }
+
+    @Test
+    fun btScoMicGainNormalizerBoostsQuietSpeechWithoutClippingLoudHeadsetOrBuiltInMic() {
+        fun constantPcm16(amp: Short, samples: Int = 320): ByteArray {
+            val out = ByteArray(samples * 2)
+            for (i in 0 until samples) {
+                val v = if (i % 2 == 0) amp.toInt() else -amp.toInt()
+                out[i * 2] = (v and 0xFF).toByte()
+                out[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+
+        val norm = com.phantomvoice.app.bridge.BtScoMicGainNormalizer()
+
+        // 1. 仅识别蓝牙通话麦（BT SCO=7 / LE Audio=26），不误触手机主麦（15）或有线麦（3）
+        assertTrue(com.phantomvoice.app.bridge.BtScoMicGainNormalizer.isBluetoothVoiceMicDeviceType(7))
+        assertTrue(com.phantomvoice.app.bridge.BtScoMicGainNormalizer.isBluetoothVoiceMicDeviceType(26))
+        assertFalse(com.phantomvoice.app.bridge.BtScoMicGainNormalizer.isBluetoothVoiceMicDeviceType(15))
+        assertFalse(com.phantomvoice.app.bridge.BtScoMicGainNormalizer.isBluetoothVoiceMicDeviceType(3))
+        assertFalse(com.phantomvoice.app.bridge.BtScoMicGainNormalizer.isBluetoothVoiceMicDeviceType(null))
+
+        // 2. 蓝牙静音底噪（RMS=2）绝不误触发门限
+        val silence = constantPcm16(2)
+        norm.processInPlace(silence, active = true)
+        assertTrue("蓝牙静音底噪增益后仍应远低于门限", PcmMath.computeRmsPcm16Le(silence) < 20)
+
+        // 3. 低电平蓝牙通话麦（模拟实机 -48.6 dBFS / RMS=120）：首帧即刻跨过 320 门限，后续平稳抬升至清晰人声响度
+        val firstQuietSpeech = constantPcm16(120)
+        norm.processInPlace(firstQuietSpeech, active = true)
+        val firstOutRms = PcmMath.computeRmsPcm16Le(firstQuietSpeech)
+        assertTrue("首帧蓝牙小声语音应立即跨过 320 开麦门限，实际=$firstOutRms", firstOutRms >= 500)
+
+        var steadyOutRms = firstOutRms
+        repeat(15) {
+            val f = constantPcm16(120)
+            norm.processInPlace(f, active = true)
+            steadyOutRms = PcmMath.computeRmsPcm16Le(f)
+        }
+        assertTrue("稳态蓝牙小声语音应收敛到 700+ RMS，实际=$steadyOutRms", steadyOutRms >= 700)
+
+        // 4. 大音量蓝牙耳机（RMS=12000）立即触发峰值压限（含帧前半段插值起点收紧，零硬削波），且增益回落低倍
+        val loudFrame = constantPcm16(12_000)
+        norm.processInPlace(loudFrame, active = true)
+        assertTrue("大音量蓝牙耳机瞬时压限后增益不得大于 2.2", norm.gain() <= 2.2f)
+        val loudFirstSample = ((loudFrame[1].toInt() shl 8) or (loudFrame[0].toInt() and 0xFF)).toShort().toInt()
+        assertTrue("帧首样本应同步收紧增益避免前半段削波，实际=$loudFirstSample", kotlin.math.abs(loudFirstSample) <= 26_500)
+        repeat(15) {
+            val f = constantPcm16(12_000)
+            norm.processInPlace(f, active = true)
+        }
+        assertTrue("大音量蓝牙耳机持续说话应回落至 1.0x 直通，实际=${norm.gain()}", norm.gain() <= 1.05f)
+
+        // 5. 切回手机内置麦（active=false）：首帧平滑淡出并复位增益，后续帧必须逐字节原样直通
+        val fadeFrame = constantPcm16(1500)
+        norm.processInPlace(fadeFrame, active = false)
+        val builtIn = constantPcm16(1500)
+        val builtInCopy = builtIn.copyOf()
+        norm.processInPlace(builtIn, active = false)
+        assertTrue(builtIn.contentEquals(builtInCopy))
+        assertEquals(com.phantomvoice.app.bridge.BtScoMicGainNormalizer.DEFAULT_GAIN, norm.gain())
+    }
+
+    @Test
+    fun btScoMicGainNormalizerSuppressesNoisyRoomFloorWithoutFalseVad() {
+        fun constantPcm16(amp: Short, samples: Int = 320): ByteArray {
+            val out = ByteArray(samples * 2)
+            for (i in 0 until samples) {
+                val v = if (i % 2 == 0) amp.toInt() else -amp.toInt()
+                out[i * 2] = (v and 0xFF).toByte()
+                out[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+
+        val norm = com.phantomvoice.app.bridge.BtScoMicGainNormalizer()
+        var lastRms = 0
+        // 模拟室内风扇/空调 75 RMS 持续底噪（~2 秒）
+        repeat(100) {
+            val noise = constantPcm16(75)
+            norm.processInPlace(noise, active = true)
+            lastRms = PcmMath.computeRmsPcm16Le(noise)
+        }
+        assertTrue("高底噪环境下蓝牙增益应收敛至底噪安全上限，绝不泵吸击穿 320 VAD 门限，实际=$lastRms", lastRms < 220)
+    }
+
+    @Test
+    fun headsetSanitizeRestoresSubtitleOverlayWhenPureDubbingDropsAndPreflightGuardsRecordSendPassthrough() {
+        // 1. 纯听译文语音（字幕已关）拔耳机自动关播报时，同步恢复悬浮字幕防止后台黑屏空烧
+        val pureDubbing = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteVoiceDubbingEnabled = true,
+            remoteSubtitleOverlayEnabled = false,
+        )
+        val sanitized = HeadsetAudioGuard.sanitizeSettings(pureDubbing, headsetConnected = false)
+        assertFalse(sanitized.remoteVoiceDubbingEnabled)
+        assertTrue("拔耳机降级关闭播报时应自动恢复悬浮字幕", sanitized.remoteSubtitleOverlayEnabled)
+
+        // 2. RECORD_SEND + PASSTHROUGH（无豆包密钥）不得绕过 StartPreflightGuard 预检
+        val readyShizuku = ShizukuStatus(ShizukuAvailability.READY, 2000, "已就绪")
+        val recordPassthroughNoKey = PhantomSettings(
+            sceneMode = SceneMode.RECORD_SEND,
+            voiceMode = VoiceMode.PASSTHROUGH,
+            targetPackages = setOf("com.tencent.mm"),
+            bridgeBackendMode = BridgeBackendMode.SHIZUKU,
+            doubaoAsr = DoubaoEndpointConfig(apiKey = ""),
+            doubaoTts = DoubaoEndpointConfig(apiKey = ""),
+        )
+        assertEquals(
+            StartBlockerAction.GO_SETTINGS,
+            StartPreflightGuard.evaluate(recordPassthroughNoKey, readyShizuku, true)?.primaryAction,
+        )
+
+        // 3. TTS 连接池重试策略：仅放行传输层/断链异常，严格拒绝鉴权/业务错码重试
+        assertTrue(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(com.phantomvoice.app.doubao.DoubaoApiException("NETWORK", "eof")))
+        assertTrue(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(com.phantomvoice.app.doubao.DoubaoApiException("SEND_BACKPRESSURE", "full")))
+        assertTrue(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(java.io.EOFException("closed")))
+        assertFalse(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(com.phantomvoice.app.doubao.DoubaoApiException("AUTH", "401")))
+        assertFalse(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(com.phantomvoice.app.doubao.DoubaoApiException("RATE_LIMIT", "429")))
+        assertFalse(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(com.phantomvoice.app.doubao.DoubaoApiException("TTS3_4001", "bad speaker")))
     }
 }

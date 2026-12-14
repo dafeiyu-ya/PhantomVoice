@@ -55,8 +55,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 幻声核心前台服务：
@@ -74,7 +76,6 @@ class VoiceChangerService : Service() {
     private val settingsState = MutableStateFlow(PhantomSettings())
     private val modeState = MutableStateFlow(VoiceMode.AI_CHANGE)
     private val headsetConnectedState = MutableStateFlow(false)
-    private val selfTestUserSpeakingState = MutableStateFlow(false)
 
     private var bridgeHost: AudioBridgeHost? = null
     private var micCapture: HostMicCapture? = null
@@ -89,7 +90,9 @@ class VoiceChangerService : Service() {
     private var metricsJob: Job? = null
     private var remoteMetricsJob: Job? = null
     private var remoteCaptureSyncJob: Job? = null
+    private var remotePolicyReconfigJob: Job? = null
     private var headsetDisconnectGuardJob: Job? = null
+    private var headsetReconnectJob: Job? = null
     private var callMonitorJob: Job? = null
     private var telephonyCallback: TelephonyCallback? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
@@ -112,6 +115,9 @@ class VoiceChangerService : Service() {
 
     @Volatile
     private var activeRemoteCaptureTracks: Set<DownlinkAudioTrack> = DownlinkAudioTrack.DEFAULT_SET
+
+    @Volatile
+    private var activeMuteOriginalRemote: Boolean = false
 
     @Volatile
     private var lastNotificationKey: String = ""
@@ -205,10 +211,6 @@ class VoiceChangerService : Service() {
                 }
                 settingsState.value = settings
                 modeState.value = settings.voiceMode
-                val selfTestActiveNow = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
-                if (!selfTestActiveNow && selfTestUserSpeakingState.value) {
-                    selfTestUserSpeakingState.value = false
-                }
                 PhantomRuntimeHub.update {
                     it.copy(
                         sceneMode = settings.sceneMode,
@@ -221,9 +223,8 @@ class VoiceChangerService : Service() {
                         remoteSourceLang = settings.remoteSourceLang,
                         remoteTargetLang = settings.remoteTargetLang,
                         remoteListenEnabled = settings.remoteListenEnabled,
+                        remoteVoiceDubbingEnabled = settings.remoteVoiceDubbingEnabled,
                         remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
-                        translateSelfTestEnabled = selfTestActiveNow,
-                        selfTestUserSpeaking = selfTestActiveNow && selfTestUserSpeakingState.value,
                         subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
                         overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
                         mode = settings.voiceMode,
@@ -239,21 +240,26 @@ class VoiceChangerService : Service() {
                 if (bridgeHost != null && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
                     syncFloatingOverlayVisibility()
                 }
-                // 若运行中用户变更白名单、下行拾音轨或切换 Root/Shizuku 后端，350ms 防抖合并后平滑重启一次音频桥
+                // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，350ms 防抖合并后平滑重启音频桥
+                val wantTracks = settings.effectiveRemoteCaptureTracks()
+                val wantMuteOriginal = HeadsetAudioGuard.shouldMuteOriginalRemote(settings, lastHeadsetConnected)
                 if (bridgeHost != null && !yieldedForCall &&
                     (settings.targetPackages != activeTargetSignature ||
-                        settings.bridgeBackendMode != activeBackendMode ||
-                        settings.effectiveRemoteCaptureTracks() != activeRemoteCaptureTracks)
+                        settings.bridgeBackendMode != activeBackendMode)
                 ) {
                     delay(350)
                     val latestAfterDelay = settingsState.value
                     if (bridgeHost != null && !yieldedForCall &&
                         (latestAfterDelay.targetPackages != activeTargetSignature ||
-                            latestAfterDelay.bridgeBackendMode != activeBackendMode ||
-                            latestAfterDelay.effectiveRemoteCaptureTracks() != activeRemoteCaptureTracks)
+                            latestAfterDelay.bridgeBackendMode != activeBackendMode)
                     ) {
                         launchBridgeAndPipeline(latestAfterDelay)
                     }
+                } else if (bridgeHost != null && !yieldedForCall &&
+                    (wantTracks != activeRemoteCaptureTracks || wantMuteOriginal != activeMuteOriginalRemote)
+                ) {
+                    // 2) 仅下行拾音轨或「翻译对方声音」/切场景静音原声状态变化：原地热更新独立 Mix 2，零触碰 Mix 1 上行虚拟麦（通话中零打断！）
+                    scheduleRemotePolicyReconfig(delayMs = if (wantMuteOriginal != activeMuteOriginalRemote) 0L else 250L)
                 }
             }
         }
@@ -270,6 +276,28 @@ class VoiceChangerService : Service() {
 
     private fun dispatchRemoteCaptureEnabled(enabled: Boolean) {
         remoteCaptureDesiredFlow.value = enabled
+    }
+
+    /** 原地热更新独立 Mix 2 AudioPolicy（仅改动下行捕获/静音，绝不注销 Mix 1 上行虚拟麦，通话中切场景/开关译文语音 0ms 零打断）。 */
+    private fun scheduleRemotePolicyReconfig(delayMs: Long) {
+        remotePolicyReconfigJob?.cancel()
+        val myGen = launchGeneration
+        remotePolicyReconfigJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (myGen != launchGeneration || yieldedForCall || !userWantsRunning) return@launch
+            val host = bridgeHost ?: return@launch
+            val latest = settingsState.value
+            val tracks = latest.effectiveRemoteCaptureTracks()
+            val wantMute = HeadsetAudioGuard.shouldMuteOriginalRemote(latest, refreshHeadsetStateNow())
+            if (tracks == activeRemoteCaptureTracks && wantMute == activeMuteOriginalRemote) return@launch
+            val ok = withContext(Dispatchers.IO) {
+                host.reconfigureRemotePolicy(tracks.map { it.audioUsage }, wantMute)
+            }
+            if (ok && myGen == launchGeneration && bridgeHost === host) {
+                activeRemoteCaptureTracks = tracks
+                activeMuteOriginalRemote = wantMute
+            }
+        }
     }
 
     private fun syncFloatingOverlayVisibility() {
@@ -346,11 +374,6 @@ class VoiceChangerService : Service() {
                 pipeline?.clearStagedClip()
                 return START_STICKY
             }
-            ACTION_SET_SELF_TEST_SPEAKING -> {
-                val speaking = intent.getBooleanExtra(EXTRA_SELF_TEST_SPEAKING, false)
-                setSelfTestUserSpeaking(speaking)
-                return START_STICKY
-            }
             else -> {
                 stopGeneration++
                 userWantsRunning = true
@@ -409,7 +432,7 @@ class VoiceChangerService : Service() {
     }
 
     private fun setSceneMode(sceneMode: SceneMode) {
-        val hasHeadset = isHeadsetOutputConnected()
+        val hasHeadset = refreshHeadsetStateNow()
         val dropMonitor = !hasHeadset &&
             sceneMode != SceneMode.RECORD_SEND &&
             settingsState.value.localMonitorEnabled
@@ -441,7 +464,6 @@ class VoiceChangerService : Service() {
             it.copy(
                 sceneMode = optimisticSettings.sceneMode,
                 mode = optimisticSettings.voiceMode,
-                translateSelfTestEnabled = HeadsetAudioGuard.isTranslateSelfTestActive(optimisticSettings),
             )
         }
         dispatchRemoteCaptureEnabled(sceneMode == SceneMode.TRANSLATE && optimisticSettings.remoteListenEnabled)
@@ -453,12 +475,17 @@ class VoiceChangerService : Service() {
 
     /**
      * 悬浮球短按「字幕」：
-     * - 双机自测模式下：仅独立切换「悬浮字幕」显隐，绝不误退自测门控；
-     * - 普通模式下：关闭字幕时同步停掉下行内录（防后台空跑云端识别耗额度），开启时恢复「听对方 + 悬浮字幕」。
+     * - 开启「翻译对方声音」时：仅独立切换「悬浮字幕」显隐，绝不误关译文语音播报；
+     * - 纯字幕模式下：关闭字幕时同步停掉下行内录（防后台空跑云端识别耗额度），开启时恢复「听对方 + 悬浮字幕」。
      */
     private fun toggleSubtitleOverlayFromOrb() {
         val cur = settingsState.value
         val (nextListen, nextSubOverlay, nextLocked) = resolveOrbSubtitleToggle(cur)
+        settingsState.value = cur.copy(
+            remoteListenEnabled = nextListen,
+            remoteSubtitleOverlayEnabled = nextSubOverlay,
+            subtitleOverlayTouchLocked = nextLocked,
+        )
         scope.launch {
             settingsStore.update {
                 it.copy(
@@ -485,6 +512,11 @@ class VoiceChangerService : Service() {
         val cur = settingsState.value
         if (!cur.remoteListenEnabled || !cur.remoteSubtitleOverlayEnabled) {
             // 未开启听对方或未开启悬浮字幕时长按「字幕」：自动开启并直接进入拖动解锁态，绝不静默篡改隐藏态锁状态
+            settingsState.value = cur.copy(
+                remoteListenEnabled = true,
+                remoteSubtitleOverlayEnabled = true,
+                subtitleOverlayTouchLocked = false,
+            )
             scope.launch {
                 settingsStore.update {
                     it.copy(
@@ -612,10 +644,12 @@ class VoiceChangerService : Service() {
     }
 
     private fun toggleLiveInterpret2PreserveTimbre() {
-        val nextDenoise = !settingsState.value.liveInterpret2.denoise
+        val cur = settingsState.value
+        val nextDenoise = !cur.liveInterpret2.denoise
+        settingsState.value = cur.copy(liveInterpret2 = cur.liveInterpret2.copy(denoise = nextDenoise))
         scope.launch {
-            settingsStore.update { cur ->
-                cur.copy(liveInterpret2 = cur.liveInterpret2.copy(denoise = nextDenoise))
+            settingsStore.update { latest ->
+                latest.copy(liveInterpret2 = latest.liveInterpret2.copy(denoise = nextDenoise))
             }
         }
         PhantomRuntimeHub.update { it.copy(liveInterpret2PreserveTimbre = !nextDenoise) }
@@ -733,7 +767,8 @@ class VoiceChangerService : Service() {
 
             val usingStandaloneAst2 = settings.sceneMode == SceneMode.TRANSLATE &&
                 settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
-            if (settings.voiceMode == VoiceMode.AI_CHANGE) {
+            val needsRemoteTranslationKeys = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
+            if (settings.voiceMode == VoiceMode.AI_CHANGE || needsRemoteTranslationKeys) {
                 if (usingStandaloneAst2) {
                     if (!settings.effectiveLiveInterpret2Config().isConfigured()) {
                         PhantomRuntimeHub.update {
@@ -773,6 +808,9 @@ class VoiceChangerService : Service() {
             activeBackendMode = settings.bridgeBackendMode
             val resolvedCaptureTracks = settings.effectiveRemoteCaptureTracks()
             activeRemoteCaptureTracks = resolvedCaptureTracks
+            val headsetNow = refreshHeadsetStateNow()
+            val muteOriginalRemote = HeadsetAudioGuard.shouldMuteOriginalRemote(settings, headsetNow)
+            activeMuteOriginalRemote = muteOriginalRemote
             val backendLabel = if (settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU) "Shizuku 免 Root" else "Root"
             PhantomRuntimeHub.update {
                 it.copy(
@@ -788,6 +826,7 @@ class VoiceChangerService : Service() {
                     remoteSourceLang = settings.remoteSourceLang,
                     remoteTargetLang = settings.remoteTargetLang,
                     remoteListenEnabled = settings.remoteListenEnabled,
+                    remoteVoiceDubbingEnabled = settings.remoteVoiceDubbingEnabled,
                     remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
                     subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
                     overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
@@ -808,6 +847,7 @@ class VoiceChangerService : Service() {
                             targetUids = uids,
                             backendMode = settings.bridgeBackendMode,
                             remoteCaptureUsages = resolvedCaptureTracks.map { it.audioUsage },
+                            muteOriginalRemote = muteOriginalRemote,
                             onCellularCallYield = {
                                 mainHandler.post {
                                     if (myGen == launchGeneration) enterCallYieldState()
@@ -874,11 +914,18 @@ class VoiceChangerService : Service() {
             bridgeHost = host
             runCatching { wakeLock?.acquire(4 * 60 * 60 * 1000L) }
 
-            // Root 模式：宿主采物理麦；
+            // Root 模式：等待子进程应用并发录音白名单（a11y + OPLUS）并注册 Mix 1 后再启动宿主物理麦，消除抢跑首帧静音竞态；
             // Shizuku 模式：由 uid=2000 子进程采物理麦经匿名管道回传，免 Root 并发录音不被系统静音。
             val mic: HostMicCapture? = if (host.capturesMicInChild) {
                 null
             } else {
+                withTimeoutOrNull(2_000L) {
+                    host.telemetry.first { it.state == "running" || !host.isAlive }
+                }
+                if (myGen != launchGeneration || !userWantsRunning || yieldedForCall || !host.isAlive) {
+                    teardownBridgeAndPipeline(keepYieldState = yieldedForCall)
+                    return@launch
+                }
                 lateinit var localMicRef: HostMicCapture
                 localMicRef = HostMicCapture(
                     onCaptureError = { errMsg ->
@@ -946,10 +993,48 @@ class VoiceChangerService : Service() {
                     updateNotification()
                 }
             }
+            val handleRemoteUnsafeActualRoute: () -> Unit = {
+                mainHandler.post {
+                    if (myGen != launchGeneration) return@post
+                    val cur = settingsState.value
+                    if (!cur.remoteVoiceDubbingEnabled) return@post
+                    remotePipeline?.flushPlayback()
+                    val restoreSub = cur.remoteListenEnabled && !cur.remoteSubtitleOverlayEnabled
+                    settingsState.value = cur.copy(
+                        remoteVoiceDubbingEnabled = false,
+                        remoteSubtitleOverlayEnabled = if (restoreSub) true else cur.remoteSubtitleOverlayEnabled,
+                    )
+                    scope.launch {
+                        settingsStore.update { latest ->
+                            latest.copy(
+                                remoteVoiceDubbingEnabled = false,
+                                remoteSubtitleOverlayEnabled = if (latest.remoteListenEnabled && !latest.remoteSubtitleOverlayEnabled) {
+                                    true
+                                } else {
+                                    latest.remoteSubtitleOverlayEnabled
+                                },
+                            )
+                        }
+                    }
+                    PhantomRuntimeHub.update {
+                        it.copy(statusMessage = "检测到实际音频路由切至外放，已自动关闭翻译对方声音并恢复原声")
+                    }
+                    updateNotification()
+                }
+            }
             val remotePipe = RemoteTranslationPipeline(
                 scope = scope,
                 settingsFlow = settingsState,
-                selfTestUserSpeakingFlow = selfTestUserSpeakingState,
+                isHeadsetConnected = { isHeadsetOutputConnected() },
+                isCommunicationMode = inVoipMode,
+                onUnsafePlaybackRoute = handleRemoteUnsafeActualRoute,
+                onRemoteTtsPlaybackError = { errMsg ->
+                    mainHandler.post {
+                        if (myGen == launchGeneration) {
+                            PhantomRuntimeHub.update { it.copy(remoteLastError = errMsg) }
+                        }
+                    }
+                },
             )
             remotePipeline = remotePipe
 
@@ -958,7 +1043,6 @@ class VoiceChangerService : Service() {
                 settingsFlow = settingsState,
                 modeFlow = modeState,
                 headsetConnectedFlow = headsetConnectedState,
-                selfTestUserSpeakingFlow = selfTestUserSpeakingState,
                 isCommunicationMode = inVoipMode,
                 isRemoteSpeaking = { remotePipe.isRecentlySpeaking() },
                 onInject24k = { host.sendInjectPcm24k(it) },
@@ -983,8 +1067,29 @@ class VoiceChangerService : Service() {
                     if (bridgeHost === host && host.isAlive) {
                         val ok = host.setRemoteCaptureEnabled(want)
                         if (!ok && want && myGen == launchGeneration) {
+                            if (activeMuteOriginalRemote && settingsState.value.remoteVoiceDubbingEnabled) {
+                                mainHandler.post {
+                                    if (myGen == launchGeneration && settingsState.value.remoteVoiceDubbingEnabled) {
+                                        remotePipeline?.flushPlayback()
+                                        val cur = settingsState.value
+                                        val restoreSub = cur.remoteListenEnabled && !cur.remoteSubtitleOverlayEnabled
+                                        settingsState.value = cur.copy(
+                                            remoteVoiceDubbingEnabled = false,
+                                            remoteSubtitleOverlayEnabled = if (restoreSub) true else cur.remoteSubtitleOverlayEnabled,
+                                        )
+                                        scope.launch {
+                                            settingsStore.update {
+                                                it.copy(
+                                                    remoteVoiceDubbingEnabled = false,
+                                                    remoteSubtitleOverlayEnabled = if (it.remoteListenEnabled && !it.remoteSubtitleOverlayEnabled) true else it.remoteSubtitleOverlayEnabled,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             PhantomRuntimeHub.update {
-                                it.copy(remoteLastError = "听对方内录控制指令未送达音频桥，请重试")
+                                it.copy(remoteLastError = "听对方内录控制指令未送达音频桥，已自动恢复对方原声")
                             }
                         }
                     }
@@ -1077,12 +1182,34 @@ class VoiceChangerService : Service() {
                             targetUid = t.recordingTargetUid,
                         )
                     }
+                    // P0 防静音黑洞与防重音：若宿主期望 LOOP_BACK 静音原声，但子进程回环不可用或已自动回退为非静音（muteOriginalActive=false），
+                    // 立刻同步关闭「翻译对方声音」（并按需恢复悬浮字幕防空烧），绝不出现原声+译文重音或无声黑洞！
+                    if (t.state == "running" && (!t.remoteCaptureReady || !t.muteOriginalActive) &&
+                        activeMuteOriginalRemote && settingsState.value.remoteVoiceDubbingEnabled
+                    ) {
+                        activeMuteOriginalRemote = t.muteOriginalActive
+                        remotePipeline?.flushPlayback()
+                        val cur = settingsState.value
+                        val restoreSub = cur.remoteListenEnabled && !cur.remoteSubtitleOverlayEnabled
+                        settingsState.value = cur.copy(
+                            remoteVoiceDubbingEnabled = false,
+                            remoteSubtitleOverlayEnabled = if (restoreSub) true else cur.remoteSubtitleOverlayEnabled,
+                        )
+                        scope.launch {
+                            settingsStore.update {
+                                it.copy(
+                                    remoteVoiceDubbingEnabled = false,
+                                    remoteSubtitleOverlayEnabled = if (it.remoteListenEnabled && !it.remoteSubtitleOverlayEnabled) true else it.remoteSubtitleOverlayEnabled,
+                                )
+                            }
+                        }
+                    }
                     PhantomRuntimeHub.update { snap ->
                         val remoteActiveRequested = snap.sceneMode == SceneMode.TRANSLATE && snap.remoteListenEnabled
                         val remoteUnavailableHint = when {
                             !remoteActiveRequested -> ""
                             t.state == "running" && !t.remoteCaptureReady && snap.remoteLastError.isBlank() ->
-                                "目标应用音频回环捕获不可用（上行变声/翻译仍正常运行）"
+                                "目标应用音频回环捕获不可用（已保留对方原声，上行变声/翻译仍正常运行）"
                             t.remoteCaptureReady && snap.remoteLastError.startsWith("目标应用音频回环捕获不可用") -> ""
                             else -> snap.remoteLastError
                         }
@@ -1124,18 +1251,22 @@ class VoiceChangerService : Service() {
                 }
             }
 
-            // B15：若握手期间用户变更了白名单、下行拾音轨或后端模式，立即按最新配置平滑重建一次
+            // B15：若握手期间用户变更了白名单或后端模式，重建整桥；若仅变更下行轨或静音原声，原地热更新 Mix 2 零打断 Mix 1
             val latestNow = settingsState.value
-            if (myGen == launchGeneration && !yieldedForCall &&
-                (latestNow.targetPackages != activeTargetSignature ||
-                    latestNow.bridgeBackendMode != activeBackendMode ||
-                    latestNow.effectiveRemoteCaptureTracks() != activeRemoteCaptureTracks)
-            ) {
-                scope.launch {
-                    delay(200L)
-                    if (myGen == launchGeneration && userWantsRunning && !yieldedForCall) {
-                        launchBridgeAndPipeline(settingsState.value)
+            val latestNowTracks = latestNow.effectiveRemoteCaptureTracks()
+            val latestNowMute = HeadsetAudioGuard.shouldMuteOriginalRemote(latestNow, lastHeadsetConnected)
+            if (myGen == launchGeneration && !yieldedForCall) {
+                if (latestNow.targetPackages != activeTargetSignature ||
+                    latestNow.bridgeBackendMode != activeBackendMode
+                ) {
+                    scope.launch {
+                        delay(200L)
+                        if (myGen == launchGeneration && userWantsRunning && !yieldedForCall) {
+                            launchBridgeAndPipeline(settingsState.value)
+                        }
                     }
+                } else if (latestNowTracks != activeRemoteCaptureTracks || latestNowMute != activeMuteOriginalRemote) {
+                    scheduleRemotePolicyReconfig(delayMs = 0L)
                 }
             }
 
@@ -1164,12 +1295,20 @@ class VoiceChangerService : Service() {
 
             remoteMetricsJob = scope.launch {
                 remotePipe.metrics.collectLatest { rm ->
-                    PhantomRuntimeHub.update {
-                        it.copy(
+                    PhantomRuntimeHub.update { snap ->
+                        val preservedErr = if (rm.lastError.isBlank() &&
+                            snap.remoteLastError.startsWith("目标应用音频回环捕获不可用") &&
+                            !snap.telemetry.remoteCaptureReady
+                        ) {
+                            snap.remoteLastError
+                        } else {
+                            rm.lastError
+                        }
+                        snap.copy(
                             remoteListeningActive = rm.listeningActive,
                             remoteSourceSubtitle = rm.sourceSubtitle,
                             remoteTranslatedSubtitle = rm.translatedSubtitle,
-                            remoteLastError = rm.lastError,
+                            remoteLastError = preservedErr,
                             remoteSubtitleEventSeq = rm.subtitleEventSeq,
                         )
                     }
@@ -1182,7 +1321,6 @@ class VoiceChangerService : Service() {
     private fun enterCallYieldState() {
         if (yieldedForCall && bridgeHost == null && bridgeLaunchJob?.isActive != true) return
         yieldedForCall = true
-        selfTestUserSpeakingState.value = false
         ++launchGeneration
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
@@ -1190,7 +1328,6 @@ class VoiceChangerService : Service() {
         PhantomRuntimeHub.update {
             it.copy(
                 runState = EngineRunState.YIELDED_FOR_CELLULAR_CALL,
-                selfTestUserSpeaking = false,
                 remoteListeningActive = false,
                 remoteSourceSubtitle = "",
                 remoteTranslatedSubtitle = "",
@@ -1257,7 +1394,10 @@ class VoiceChangerService : Service() {
     private fun isCellularCallActive(): Boolean {
         if (telephonyCallActive) return true
         val mode = audioManager.mode
-        return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE
+        return mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_RINGTONE ||
+            mode == AudioManager.MODE_CALL_SCREENING ||
+            mode == AudioManager.MODE_CALL_REDIRECT
     }
 
     private fun registerHeadsetProtection() {
@@ -1282,34 +1422,65 @@ class VoiceChangerService : Service() {
         runCatching { audioManager.registerAudioDeviceCallback(cb, mainHandler) }
     }
 
-    private fun syncHeadsetState() {
+    private fun refreshHeadsetStateNow(): Boolean {
         val connected = isHeadsetOutputConnected()
-        val prev = lastHeadsetConnected
         lastHeadsetConnected = connected
         headsetConnectedState.value = connected
         PhantomRuntimeHub.update { it.copy(headsetConnected = connected) }
+        return connected
+    }
+
+    private fun syncHeadsetState() {
+        val connected = refreshHeadsetStateNow()
         if (connected) {
-            // 蓝牙 A2DP ↔ SCO 切轨或短暂重连恢复时取消误判，绝不误关耳返
+            // 蓝牙 A2DP ↔ SCO 切轨或短暂重连恢复时取消误判，绝不误关耳返与翻译对方声音
             headsetDisconnectGuardJob?.cancel()
             headsetDisconnectGuardJob = null
+            // P0 防重音：耳机重连后若静音原声态与实际 Mix 2 不一致，防抖托管单协程原地热更新 Mix 2（不打断 Mix 1）
+            val cur = settingsState.value
+            val wantMute = HeadsetAudioGuard.shouldMuteOriginalRemote(cur, headsetConnected = true)
+            if (bridgeHost != null && !yieldedForCall && wantMute != activeMuteOriginalRemote) {
+                headsetReconnectJob?.cancel()
+                val myGen = launchGeneration
+                headsetReconnectJob = scope.launch {
+                    delay(250L)
+                    if (myGen != launchGeneration || yieldedForCall || !userWantsRunning) return@launch
+                    val latest = settingsState.value
+                    val latestMute = HeadsetAudioGuard.shouldMuteOriginalRemote(latest, refreshHeadsetStateNow())
+                    if (bridgeHost != null && latestMute != activeMuteOriginalRemote) {
+                        scheduleRemotePolicyReconfig(delayMs = 0L)
+                    }
+                }
+            }
             return
         }
-        // 拔掉有线/USB/蓝牙耳机后延迟 800ms 二次确认，确认真实断开再自动关闭实时耳返防啸叫
-        // （录音发送灌注走虚拟声卡不采物理麦，外放安全，不误关录音发送耳返）
+        headsetReconnectJob?.cancel()
+        headsetReconnectJob = null
+        // 拔掉有线/USB/蓝牙耳机瞬间 0ms 立即清空本地耳返与译文播放缓冲防外放泄音，
+        // 再经 800ms 二次确认真实断开后持久化关闭开关并恢复原声（防蓝牙 A2DP↔SCO 瞬态切轨误关）。
         val monitorNeedsReset = settingsState.value.localMonitorEnabled &&
             settingsState.value.sceneMode != SceneMode.RECORD_SEND
-        if (prev && monitorNeedsReset) {
-            headsetDisconnectGuardJob?.cancel()
+        val dubbingNeedsReset = settingsState.value.remoteVoiceDubbingEnabled
+        if (monitorNeedsReset) pipeline?.flushMonitor()
+        if (dubbingNeedsReset) remotePipeline?.flushPlayback()
+        if ((monitorNeedsReset || dubbingNeedsReset) && headsetDisconnectGuardJob?.isActive != true) {
             headsetDisconnectGuardJob = scope.launch {
                 delay(800L)
-                if (isHeadsetOutputConnected()) return@launch
+                if (refreshHeadsetStateNow()) return@launch
                 val curSettings = settingsState.value
                 val curMonitorReset = curSettings.localMonitorEnabled && curSettings.sceneMode != SceneMode.RECORD_SEND
-                if (!curMonitorReset) return@launch
-                pipeline?.flushMonitor()
+                val curDubbingReset = curSettings.remoteVoiceDubbingEnabled
+                if (!curMonitorReset && !curDubbingReset) return@launch
+                if (curMonitorReset) pipeline?.flushMonitor()
+                if (curDubbingReset) remotePipeline?.flushPlayback()
                 settingsStore.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+                val tip = when {
+                    curMonitorReset && curDubbingReset -> "检测到耳机已断开，已自动关闭耳返与翻译对方声音并恢复原声"
+                    curDubbingReset -> "检测到耳机已断开，已自动关闭翻译对方声音并恢复原声"
+                    else -> "检测到耳机已断开，已自动关闭耳返防啸叫"
+                }
                 PhantomRuntimeHub.update {
-                    it.copy(statusMessage = "检测到耳机已断开，已自动关闭耳返防啸叫")
+                    it.copy(statusMessage = tip)
                 }
                 updateNotification()
             }
@@ -1321,8 +1492,10 @@ class VoiceChangerService : Service() {
     private fun teardownBridgeAndPipeline(keepYieldState: Boolean) {
         remoteCaptureSyncJob?.cancel()
         remoteCaptureSyncJob = null
-        headsetDisconnectGuardJob?.cancel()
-        headsetDisconnectGuardJob = null
+        remotePolicyReconfigJob?.cancel()
+        remotePolicyReconfigJob = null
+        headsetReconnectJob?.cancel()
+        headsetReconnectJob = null
         telemetryJob?.cancel()
         telemetryJob = null
         micTelemetryJob?.cancel()
@@ -1365,19 +1538,19 @@ class VoiceChangerService : Service() {
         startInitJob = null
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
+        headsetDisconnectGuardJob?.cancel()
+        headsetDisconnectGuardJob = null
         teardownBridgeAndPipeline(keepYieldState = false)
-        val currentHeadset = isHeadsetOutputConnected()
-        selfTestUserSpeakingState.value = false
-        // 停止引擎时自动复位耳返、字幕锁定与单人双机自测态，防止下次启动外放啸叫或残留自测闭麦
+        val currentHeadset = refreshHeadsetStateNow()
+        // 停止引擎时自动复位耳返、字幕锁定以及无耳机时的翻译对方声音，防止下次启动外放啸叫
         val needResetMonitor = settingsState.value.localMonitorEnabled
         val needResetLock = !settingsState.value.subtitleOverlayTouchLocked
-        val needResetSelfTest = settingsState.value.translateSelfTestEnabled
-        if (needResetMonitor || needResetLock || needResetSelfTest) {
+        val needResetDubbing = !currentHeadset && settingsState.value.remoteVoiceDubbingEnabled
+        if (needResetMonitor || needResetLock || needResetDubbing) {
             val cleaned = HeadsetAudioGuard.sanitizeSettings(
                 settingsState.value.copy(
                     localMonitorEnabled = false,
                     subtitleOverlayTouchLocked = true,
-                    translateSelfTestEnabled = false,
                 ),
                 headsetConnected = currentHeadset,
             )
@@ -1390,7 +1563,6 @@ class VoiceChangerService : Service() {
                             cur.copy(
                                 localMonitorEnabled = false,
                                 subtitleOverlayTouchLocked = true,
-                                translateSelfTestEnabled = false,
                             ),
                             headsetConnected = currentHeadset,
                         )
@@ -1413,9 +1585,8 @@ class VoiceChangerService : Service() {
                     remoteSourceLang = settingsState.value.remoteSourceLang,
                     remoteTargetLang = settingsState.value.remoteTargetLang,
                     remoteListenEnabled = settingsState.value.remoteListenEnabled,
+                    remoteVoiceDubbingEnabled = settingsState.value.remoteVoiceDubbingEnabled,
                     remoteSubtitleOverlayEnabled = settingsState.value.remoteSubtitleOverlayEnabled,
-                    translateSelfTestEnabled = false,
-                    selfTestUserSpeaking = false,
                     subtitleOverlayTouchLocked = settingsState.value.subtitleOverlayTouchLocked,
                     overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
                     headsetConnected = currentHeadset,
@@ -1437,18 +1608,6 @@ class VoiceChangerService : Service() {
         } else {
             stopSelf()
         }
-    }
-
-    private fun setSelfTestUserSpeaking(speaking: Boolean) {
-        val active = HeadsetAudioGuard.isTranslateSelfTestActive(settingsState.value) &&
-            PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
-        val next = speaking && active
-        // A04：松手请求（speaking=false）绝不因桥重建/状态瞬变而被跳过
-        val stateChanged = selfTestUserSpeakingState.value != next
-        val snapChanged = PhantomRuntimeHub.snapshot.value.selfTestUserSpeaking != next
-        if (!stateChanged && !snapChanged) return
-        selfTestUserSpeakingState.value = next
-        PhantomRuntimeHub.update { it.copy(selfTestUserSpeaking = next) }
     }
 
     private fun ensureNotificationChannel() {
@@ -1610,13 +1769,11 @@ class VoiceChangerService : Service() {
         const val ACTION_PREVIEW_STAGED = "com.phantomvoice.app.action.PREVIEW_STAGED"
         const val ACTION_REARM_STAGED = "com.phantomvoice.app.action.REARM_STAGED"
         const val ACTION_CLEAR_STAGED = "com.phantomvoice.app.action.CLEAR_STAGED"
-        const val ACTION_SET_SELF_TEST_SPEAKING = "com.phantomvoice.app.action.SET_SELF_TEST_SPEAKING"
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_SCENE_MODE = "extra_scene_mode"
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_EXPECTED_REQ_SEQ = "extra_expected_req_seq"
         const val EXTRA_REQUEST_TOKEN = "extra_request_token"
-        const val EXTRA_SELF_TEST_SPEAKING = "extra_self_test_speaking"
 
         fun start(context: Context) {
             val intent = Intent(context, VoiceChangerService::class.java).setAction(ACTION_START)
@@ -1684,18 +1841,11 @@ class VoiceChangerService : Service() {
             runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_CLEAR_STAGED)) }
         }
 
-        fun setSelfTestSpeaking(context: Context, speaking: Boolean) {
-            val intent = Intent(context, VoiceChangerService::class.java)
-                .setAction(ACTION_SET_SELF_TEST_SPEAKING)
-                .putExtra(EXTRA_SELF_TEST_SPEAKING, speaking)
-            runCatching { context.startService(intent) }
-        }
-
         internal fun resolveOrbSubtitleToggle(cur: PhantomSettings): Triple<Boolean, Boolean, Boolean> {
             if (!cur.remoteListenEnabled) {
                 return Triple(true, true, cur.subtitleOverlayTouchLocked)
             }
-            if (HeadsetAudioGuard.isTranslateSelfTestActive(cur)) {
+            if (cur.remoteVoiceDubbingEnabled) {
                 val nextOverlay = !cur.remoteSubtitleOverlayEnabled
                 val nextLocked = if (!nextOverlay) true else cur.subtitleOverlayTouchLocked
                 return Triple(true, nextOverlay, nextLocked)

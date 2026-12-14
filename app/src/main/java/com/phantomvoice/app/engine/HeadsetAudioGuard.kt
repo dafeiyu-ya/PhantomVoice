@@ -9,19 +9,17 @@ import com.phantomvoice.app.data.SceneMode
  * 耳机连接检测与外放防回声硬保护策略（单一事实来源）：
  * - 实时对话 / 实时翻译：未连接耳机时硬禁止开启「耳返」，杜绝外放串麦啸叫；
  * - 录音发送：灌注走虚拟声卡且不采物理麦，外放开耳返完全安全无回声，任何状态均允许开启耳返；
- * - 实时翻译下行（听对方）始终保留对方原声无损直出并仅展示极速悬浮双语字幕，不合成外放语音，零耳机门槛。
+ * - 实时翻译下行（听对方）：
+ *   - 关闭「翻译对方声音」（默认）：无损保留对方原声直出并仅展示悬浮双语字幕，零耳机门槛；
+ *   - 开启「翻译对方声音」：彻底静音已选下行拾音轨原声并语音播报译文，必须佩戴耳机防回声。
  */
 object HeadsetAudioGuard {
 
     const val TIP_MONITOR_NEEDS_HEADSET = "变声发给对方不受影响 · 仅监听耳返需佩戴耳机防啸叫"
     const val TIP_MONITOR_OPENED = "耳返已开 · 监听你发出的声音"
-    const val TIP_SELF_TEST_ENABLED = "双机自测已开 · 按住主屏我发言，松手自动听另一部手机出字幕"
-    const val TIP_SELF_TEST_DISABLED = "已退出双机自测 · 恢复正常全双工实时翻译"
-
-    fun isTranslateSelfTestActive(settings: PhantomSettings): Boolean =
-        settings.sceneMode == SceneMode.TRANSLATE &&
-            settings.remoteListenEnabled &&
-            settings.translateSelfTestEnabled
+    const val TIP_REMOTE_DUBBING_NEEDS_HEADSET = "「翻译对方声音」需佩戴耳机防回声"
+    const val TIP_REMOTE_DUBBING_ENABLED = "已开启翻译对方声音 · 已选拾音轨原声已静音，直接播报译文"
+    const val TIP_REMOTE_DUBBING_DISABLED = "已关闭翻译对方声音 · 恢复对方原声并仅显示双语字幕"
 
     fun isHeadsetDeviceType(deviceType: Int): Boolean = when (deviceType) {
         AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -54,24 +52,41 @@ object HeadsetAudioGuard {
     fun canEnableMonitor(sceneMode: SceneMode, headsetConnected: Boolean): Boolean =
         sceneMode == SceneMode.RECORD_SEND || headsetConnected
 
-    /** 代码层硬保护清洗：非录音发送场景未连耳机时复位耳返；切出实时翻译或关闭听对方时自动关闭双机自测。 */
+    /** 当前耳机状态下是否允许开启「翻译对方声音」（必须佩戴耳机防回声）。 */
+    fun canEnableRemoteVoiceDubbing(headsetConnected: Boolean): Boolean = headsetConnected
+
+    /** 判断当前是否应对已选下行拾音轨启用硬件级静音（Mix 2 走 LOOP_BACK）。 */
+    fun shouldMuteOriginalRemote(settings: PhantomSettings, headsetConnected: Boolean): Boolean =
+        settings.sceneMode == SceneMode.TRANSLATE &&
+            settings.remoteListenEnabled &&
+            settings.remoteVoiceDubbingEnabled &&
+            headsetConnected
+
+    /** 代码层硬保护清洗：非录音发送场景未连耳机时复位耳返；未连耳机时自动关闭「翻译对方声音」并恢复原声（若字幕已关则同步恢复悬浮字幕防后台空烧）。 */
     fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {
-        val nextSelfTest = settings.translateSelfTestEnabled &&
-            settings.sceneMode == SceneMode.TRANSLATE &&
-            settings.remoteListenEnabled
         val nextMonitor = if (headsetConnected || settings.sceneMode == SceneMode.RECORD_SEND) {
             settings.localMonitorEnabled
         } else {
             false
         }
-        if (nextSelfTest == settings.translateSelfTestEnabled &&
-            nextMonitor == settings.localMonitorEnabled
+        val nextDubbing = settings.remoteVoiceDubbingEnabled && headsetConnected
+        val nextSubOverlay = if (settings.remoteVoiceDubbingEnabled && !nextDubbing &&
+            settings.remoteListenEnabled && !settings.remoteSubtitleOverlayEnabled
+        ) {
+            true
+        } else {
+            settings.remoteSubtitleOverlayEnabled
+        }
+        if (nextMonitor == settings.localMonitorEnabled &&
+            nextDubbing == settings.remoteVoiceDubbingEnabled &&
+            nextSubOverlay == settings.remoteSubtitleOverlayEnabled
         ) {
             return settings
         }
         return settings.copy(
-            translateSelfTestEnabled = nextSelfTest,
             localMonitorEnabled = nextMonitor,
+            remoteVoiceDubbingEnabled = nextDubbing,
+            remoteSubtitleOverlayEnabled = nextSubOverlay,
         )
     }
 }

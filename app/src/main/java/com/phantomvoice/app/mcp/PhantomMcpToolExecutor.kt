@@ -102,7 +102,9 @@ class PhantomMcpToolExecutor(
                     .put("ark_configured", settings.arkTranslation.isConfigured())
                     .put("live_interpret_2_configured", settings.effectiveLiveInterpret2Config().isConfigured())
                     .put("remote_listen_enabled", settings.remoteListenEnabled)
+                    .put("remote_voice_dubbing_enabled", settings.remoteVoiceDubbingEnabled)
                     .put("remote_subtitle_overlay_enabled", settings.remoteSubtitleOverlayEnabled)
+                    .put("remote_capture_tracks", JSONArray(settings.effectiveRemoteCaptureTracks().map { it.name.lowercase() }))
                     .put("remote_source_lang", settings.remoteSourceLang)
                     .put("remote_target_lang", settings.remoteTargetLang)
                     .put("remote_capture_ready", runtime.telemetry.remoteCaptureReady)
@@ -286,7 +288,9 @@ class PhantomMcpToolExecutor(
             updated.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
         val usingArkTranslate = updated.sceneMode == SceneMode.TRANSLATE &&
             updated.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
-        if (updated.voiceMode == VoiceMode.AI_CHANGE) {
+        val needsRemoteTranslationKeys = updated.sceneMode == SceneMode.TRANSLATE && updated.remoteListenEnabled
+        val needsRecordSendAiKeys = updated.sceneMode == SceneMode.RECORD_SEND && updated.voiceMode == VoiceMode.PASSTHROUGH
+        if (updated.voiceMode == VoiceMode.AI_CHANGE || needsRemoteTranslationKeys || needsRecordSendAiKeys) {
             if (usingStandaloneAst2) {
                 if (!updated.effectiveLiveInterpret2Config().isConfigured()) {
                     return McpToolCallResult(
@@ -428,12 +432,12 @@ class PhantomMcpToolExecutor(
         if (result.isError) return result
 
         val updated = settingsStore.current()
-        val running = PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
-        if (running) {
-            if (args.has("scene_mode")) {
+        val curRunState = PhantomRuntimeHub.snapshot.value.runState
+        if (curRunState == EngineRunState.RUNNING || curRunState == EngineRunState.STARTING) {
+            if (args.has("scene_mode") && !args.isNull("scene_mode")) {
                 VoiceChangerService.switchSceneMode(context, updated.sceneMode)
             }
-            if (args.has("voice_mode")) {
+            if (args.has("voice_mode") && !args.isNull("voice_mode")) {
                 VoiceChangerService.switchMode(context, updated.voiceMode)
             }
         }
@@ -575,10 +579,23 @@ class PhantomMcpToolExecutor(
             }
         }
 
-        // action == "synthesize"：先完成全部参数/密钥/模式校验再落盘修改全局音色（修复 R09/R07）
+        if (action != "synthesize") {
+            return McpToolCallResult(
+                text = "无效的 action：$action（仅支持 synthesize / speak_preview / preview / rearm / clear）。",
+                isError = true,
+            )
+        }
+
+        // action == "synthesize"：先完成全部参数/密钥/模式/运行状态校验再落盘修改全局音色（修复 R09/R07）
         val text = args.optString("text", "").trim()
         if (text.isEmpty()) {
             return McpToolCallResult(text = "请提供要合成的 text 文本内容。", isError = true)
+        }
+        if (!running && !previewLocally) {
+            return McpToolCallResult(
+                text = "变声引擎当前未启动，无法缓存待灌入语音条。请先调用 start_voice_changer（可设 scene_mode=record_send）后再合成，或传 preview_locally=true 仅在本机播报。",
+                isError = true,
+            )
         }
         val currentSettings = settingsStore.current()
         val ttsConfig = currentSettings.effectiveTtsConfig()
@@ -816,10 +833,34 @@ class PhantomMcpToolExecutor(
             changes.add("翻译引擎 → $label")
         }
 
+        fun parseStrictBoolean(key: String): Pair<Boolean?, McpToolCallResult?> {
+            if (!args.has(key) || args.isNull(key)) return null to null
+            val v = args.opt(key)
+            return if (v is Boolean) {
+                v to null
+            } else {
+                null to McpToolCallResult(text = "参数 $key 类型错误：需要布尔值（true / false）。", isError = true)
+            }
+        }
+
+        fun parseStrictInt(key: String): Pair<Int?, McpToolCallResult?> {
+            if (!args.has(key) || args.isNull(key)) return null to null
+            val v = args.opt(key)
+            return if (v is Number && v !is Double && v !is Float) {
+                v.toInt() to null
+            } else if (v is Number && v.toDouble() == v.toInt().toDouble()) {
+                v.toInt() to null
+            } else {
+                null to McpToolCallResult(text = "参数 $key 类型错误：需要整数。", isError = true)
+            }
+        }
+
         var nextRemoteListen = current.remoteListenEnabled
-        if (args.has("remote_listen") && !args.isNull("remote_listen")) {
-            nextRemoteListen = args.optBoolean("remote_listen")
-            changes.add("听对方双语字幕 → ${if (nextRemoteListen) "开启" else "关闭"}")
+        val (parsedRemoteListen, remoteListenErr) = parseStrictBoolean("remote_listen")
+        if (remoteListenErr != null) return remoteListenErr to null
+        if (parsedRemoteListen != null) {
+            nextRemoteListen = parsedRemoteListen
+            changes.add("听对方 → ${if (nextRemoteListen) "开启" else "关闭"}")
         }
 
         var nextRemoteSrcLang = current.remoteSourceLang
@@ -849,7 +890,42 @@ class PhantomMcpToolExecutor(
         val audioManager = context.getSystemService(AudioManager::class.java)
         val headsetConnected = audioManager != null && HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
 
+        var nextRemoteDubbing = current.remoteVoiceDubbingEnabled
+        var forceEnableRemoteListenForDubbing = false
+        val (parsedRemoteDubbing, remoteDubbingErr) = parseStrictBoolean("remote_voice_dubbing")
+        if (remoteDubbingErr != null) return remoteDubbingErr to null
+        if (parsedRemoteDubbing != null) {
+            val wantDubbing = parsedRemoteDubbing
+            if (wantDubbing && !HeadsetAudioGuard.canEnableRemoteVoiceDubbing(headsetConnected)) {
+                return McpToolCallResult(
+                    text = "${HeadsetAudioGuard.TIP_REMOTE_DUBBING_NEEDS_HEADSET}（未佩戴耳机时禁止开启翻译对方声音）。",
+                    isError = true,
+                ) to null
+            }
+            if (wantDubbing && parsedRemoteListen == false) {
+                return McpToolCallResult(
+                    text = "开启翻译对方声音（remote_voice_dubbing=true）时必须开启听对方（remote_listen=true）。",
+                    isError = true,
+                ) to null
+            }
+            nextRemoteDubbing = wantDubbing
+            if (wantDubbing && !nextRemoteListen) {
+                nextRemoteListen = true
+                forceEnableRemoteListenForDubbing = true
+            }
+            changes.add("翻译对方声音 → ${if (wantDubbing) "开启" else "关闭"}")
+        }
+
+        var nextRemoteSubtitleOverlay = current.remoteSubtitleOverlayEnabled
+        val (parsedRemoteSubOverlay, remoteSubOverlayErr) = parseStrictBoolean("remote_subtitle_overlay")
+        if (remoteSubOverlayErr != null) return remoteSubOverlayErr to null
+        if (parsedRemoteSubOverlay != null) {
+            nextRemoteSubtitleOverlay = parsedRemoteSubOverlay
+            changes.add("对方悬浮字幕 → ${if (nextRemoteSubtitleOverlay) "显示" else "隐藏"}")
+        }
+
         var nextVoiceMode = current.voiceMode
+        var forceAiChangeForRecordSend = false
         if (args.has("voice_mode") && !args.isNull("voice_mode")) {
             val raw = args.optString("voice_mode", "").trim().lowercase()
             nextVoiceMode = when (raw) {
@@ -861,12 +937,24 @@ class PhantomMcpToolExecutor(
                     isError = true,
                 ) to null
             }
+            if (nextScene == SceneMode.RECORD_SEND && nextVoiceMode == VoiceMode.PASSTHROUGH) {
+                return McpToolCallResult(
+                    text = "录音发送模式（record_send）为严格隔离真实麦克风，不支持原声透传（passthrough），请使用 ai_change 或 mute。",
+                    isError = true,
+                ) to null
+            }
             changes.add("模式 → ${nextVoiceMode.name.lowercase()}")
+        } else if (nextScene == SceneMode.RECORD_SEND && nextVoiceMode == VoiceMode.PASSTHROUGH) {
+            nextVoiceMode = VoiceMode.AI_CHANGE
+            forceAiChangeForRecordSend = true
+            changes.add("模式 → ai_change（录音发送自动归位）")
         }
 
         var nextEarMonitor = current.localMonitorEnabled
-        if (args.has("ear_monitor") && !args.isNull("ear_monitor")) {
-            val wantOn = args.optBoolean("ear_monitor")
+        val (parsedEarMonitor, earMonitorErr) = parseStrictBoolean("ear_monitor")
+        if (earMonitorErr != null) return earMonitorErr to null
+        if (parsedEarMonitor != null) {
+            val wantOn = parsedEarMonitor
             val isRunning = PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
             if (wantOn && !isRunning && !allowEarMonitorWhenStopped) {
                 return McpToolCallResult(
@@ -885,20 +973,26 @@ class PhantomMcpToolExecutor(
         }
 
         var nextOverlay = current.floatingOverlayEnabled
-        if (args.has("floating_overlay") && !args.isNull("floating_overlay")) {
-            nextOverlay = args.optBoolean("floating_overlay")
+        val (parsedOverlay, overlayErr) = parseStrictBoolean("floating_overlay")
+        if (overlayErr != null) return overlayErr to null
+        if (parsedOverlay != null) {
+            nextOverlay = parsedOverlay
             changes.add("悬浮球 → ${if (nextOverlay) "显示" else "隐藏"}")
         }
 
         var nextSilenceMs = current.endpointSilenceMs
-        if (args.has("endpoint_silence_ms") && !args.isNull("endpoint_silence_ms")) {
-            nextSilenceMs = args.optInt("endpoint_silence_ms", current.endpointSilenceMs).coerceIn(300, 2000)
+        val (parsedSilenceMs, silenceErr) = parseStrictInt("endpoint_silence_ms")
+        if (silenceErr != null) return silenceErr to null
+        if (parsedSilenceMs != null) {
+            nextSilenceMs = parsedSilenceMs.coerceIn(300, 2000)
             changes.add("断句停顿 → ${nextSilenceMs}ms")
         }
 
         var nextVad = current.vadRmsThreshold
-        if (args.has("vad_rms_threshold") && !args.isNull("vad_rms_threshold")) {
-            nextVad = args.optInt("vad_rms_threshold", current.vadRmsThreshold).coerceIn(80, 2000)
+        val (parsedVad, vadErr) = parseStrictInt("vad_rms_threshold")
+        if (vadErr != null) return vadErr to null
+        if (parsedVad != null) {
+            nextVad = parsedVad.coerceIn(80, 2000)
             changes.add("开麦门限 → $nextVad")
         }
 
@@ -993,7 +1087,7 @@ class PhantomMcpToolExecutor(
         val removeSet = current.targetPackages - nextTargets
         val hasVoiceArg = args.has("voice") && !args.isNull("voice")
         val hasSceneArg = args.has("scene_mode") && !args.isNull("scene_mode")
-        val hasVoiceModeArg = args.has("voice_mode") && !args.isNull("voice_mode")
+        val hasVoiceModeArg = (args.has("voice_mode") && !args.isNull("voice_mode")) || forceAiChangeForRecordSend
         val hasEarMonitorArg = args.has("ear_monitor") && !args.isNull("ear_monitor")
         val hasOverlayArg = args.has("floating_overlay") && !args.isNull("floating_overlay")
         val hasSilenceArg = args.has("endpoint_silence_ms") && !args.isNull("endpoint_silence_ms")
@@ -1002,18 +1096,34 @@ class PhantomMcpToolExecutor(
         val hasOutLangArg = hasTrEngineArg ||
             (args.has("translation_source_lang") && !args.isNull("translation_source_lang")) ||
             (args.has("translation_target_lang") && !args.isNull("translation_target_lang"))
-        val hasRemoteListenArg = args.has("remote_listen") && !args.isNull("remote_listen")
+        val hasRemoteListenArg = (args.has("remote_listen") && !args.isNull("remote_listen")) || forceEnableRemoteListenForDubbing
+        val hasRemoteDubbingArg = args.has("remote_voice_dubbing") && !args.isNull("remote_voice_dubbing")
+        val hasRemoteSubtitleOverlayArg = args.has("remote_subtitle_overlay") && !args.isNull("remote_subtitle_overlay")
         val hasRemoteLangArg = hasTrEngineArg ||
             (args.has("remote_source_lang") && !args.isNull("remote_source_lang")) ||
             (args.has("remote_target_lang") && !args.isNull("remote_target_lang"))
 
         val patchTransform: (PhantomSettings) -> PhantomSettings = { latest ->
             val mergedTargets = (latest.targetPackages + addSet) - removeSet
+            val finalScene = if (hasSceneArg) nextScene else latest.sceneMode
+            val rawVoiceMode = if (hasVoiceModeArg) nextVoiceMode else latest.voiceMode
+            val finalVoiceMode = if (finalScene == SceneMode.RECORD_SEND && rawVoiceMode == VoiceMode.PASSTHROUGH) {
+                VoiceMode.AI_CHANGE
+            } else {
+                rawVoiceMode
+            }
+            val finalRemoteListen = if (hasRemoteListenArg) nextRemoteListen else latest.remoteListenEnabled
+            val finalRemoteSubOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else latest.remoteSubtitleOverlayEnabled
+            val finalSubtitleTouchLocked = if (!finalRemoteListen || !finalRemoteSubOverlay) {
+                true
+            } else {
+                latest.subtitleOverlayTouchLocked
+            }
             HeadsetAudioGuard.sanitizeSettings(
                 latest.copy(
                     speakerId = if (hasVoiceArg) nextSpeaker else latest.speakerId,
-                    sceneMode = if (hasSceneArg) nextScene else latest.sceneMode,
-                    voiceMode = if (hasVoiceModeArg) nextVoiceMode else latest.voiceMode,
+                    sceneMode = finalScene,
+                    voiceMode = finalVoiceMode,
                     localMonitorEnabled = if (hasEarMonitorArg) nextEarMonitor else latest.localMonitorEnabled,
                     floatingOverlayEnabled = if (hasOverlayArg) nextOverlay else latest.floatingOverlayEnabled,
                     endpointSilenceMs = if (hasSilenceArg) nextSilenceMs else latest.endpointSilenceMs,
@@ -1022,7 +1132,10 @@ class PhantomMcpToolExecutor(
                     translationEngine = if (hasTrEngineArg) nextTrEngine else latest.translationEngine,
                     translationSourceLang = if (hasOutLangArg) resolvedOutSrc else latest.translationSourceLang,
                     translationTargetLang = if (hasOutLangArg) resolvedOutTgt else latest.translationTargetLang,
-                    remoteListenEnabled = if (hasRemoteListenArg) nextRemoteListen else latest.remoteListenEnabled,
+                    remoteListenEnabled = finalRemoteListen,
+                    remoteVoiceDubbingEnabled = if (hasRemoteDubbingArg) nextRemoteDubbing else latest.remoteVoiceDubbingEnabled,
+                    remoteSubtitleOverlayEnabled = finalRemoteSubOverlay,
+                    subtitleOverlayTouchLocked = finalSubtitleTouchLocked,
                     remoteSourceLang = if (hasRemoteLangArg) resolvedRemSrc else latest.remoteSourceLang,
                     remoteTargetLang = if (hasRemoteLangArg) resolvedRemTgt else latest.remoteTargetLang,
                 ),
@@ -1040,7 +1153,8 @@ class PhantomMcpToolExecutor(
                 append("\n已安全拦截：").append(rejectedApps.joinToString("、"))
             }
         }
-        return McpToolCallResult(text = summary) to patchTransform
+        val allRejected = changes.isEmpty() && rejectedApps.isNotEmpty()
+        return McpToolCallResult(text = summary, isError = allRejected) to (if (allRejected) null else patchTransform)
     }
 
     companion object {

@@ -52,6 +52,8 @@ class AudioBridgeHost private constructor(
     private val writeLock = ReentrantLock()
     @Volatile
     private var lastRemoteCaptureSent: Boolean? = null
+    @Volatile
+    private var lastRemotePolicySig: String? = null
 
     val telemetry: StateFlow<BridgeTelemetry> get() = _telemetry.asStateFlow()
     val micFrames: ReceiveChannel<ByteArray> get() = _micFrames
@@ -115,6 +117,39 @@ class AudioBridgeHost private constructor(
         }
     }
 
+    /**
+     * 原地热更新下行 Mix 2 策略（拾音轨集合与是否彻底静音原声），零触碰 Mix 1 上行虚拟麦（通话中切场景/开关播报零打断）。
+     */
+    fun reconfigureRemotePolicy(
+        remoteCaptureUsages: List<Int>,
+        muteOriginalRemote: Boolean,
+    ): Boolean {
+        if (closed.get()) return false
+        val sanitized = remoteCaptureUsages.distinct().ifEmpty { DownlinkAudioTrack.DEFAULT_USAGES }
+        val sig = "${sanitized.joinToString(",")}|$muteOriginalRemote"
+        if (lastRemotePolicySig == sig) return true
+        return writeLock.withLock {
+            if (closed.get()) return false
+            if (lastRemotePolicySig == sig) return true
+            val payload = JSONObject()
+                .put("usages", JSONArray(sanitized))
+                .put("muteOriginal", muteOriginalRemote)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            val ok = runCatching {
+                AudioBridgeProtocol.writeFrame(
+                    output,
+                    AudioBridgeProtocol.TYPE_RECONFIG_REMOTE_POLICY,
+                    payload,
+                )
+            }.isSuccess
+            if (ok) {
+                lastRemotePolicySig = sig
+            }
+            ok
+        }
+    }
+
     override fun close() {
         closeInternal("host_close")
     }
@@ -130,6 +165,8 @@ class AudioBridgeHost private constructor(
             }
         }
         runCatching { stdinOut.close() }
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
         runCatching { socket?.close() }
         _micFrames.close()
         _remotePlaybackFrames.close()
@@ -137,6 +174,7 @@ class AudioBridgeHost private constructor(
             val exited = waitForProcessExitSafe(process, 2_000L)
             if (!exited) {
                 process.destroyForcibly()
+                waitForProcessExitSafe(process, 300L)
             }
         }
         readerThread.interrupt()
@@ -214,6 +252,7 @@ class AudioBridgeHost private constructor(
             targetUids: List<Int>,
             backendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
             remoteCaptureUsages: List<Int> = DownlinkAudioTrack.DEFAULT_USAGES,
+            muteOriginalRemote: Boolean = false,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -223,6 +262,7 @@ class AudioBridgeHost private constructor(
                     context = context,
                     targetUids = targetUids,
                     remoteCaptureUsages = sanitizedUsages,
+                    muteOriginalRemote = muteOriginalRemote,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
@@ -230,6 +270,7 @@ class AudioBridgeHost private constructor(
                     context = context,
                     targetUids = targetUids,
                     remoteCaptureUsages = sanitizedUsages,
+                    muteOriginalRemote = muteOriginalRemote,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
@@ -240,6 +281,7 @@ class AudioBridgeHost private constructor(
             context: Context,
             targetUids: List<Int>,
             remoteCaptureUsages: List<Int>,
+            muteOriginalRemote: Boolean,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -270,6 +312,7 @@ class AudioBridgeHost private constructor(
                     .put("targetUids", JSONArray(safeTargets))
                     .put("forbiddenUids", JSONArray(forbiddenUids.toList()))
                     .put("remoteCaptureUsages", JSONArray(remoteCaptureUsages))
+                    .put("muteOriginalRemote", muteOriginalRemote)
                     .toString() + "\n"
                 proc.outputStream.write(bootstrap.toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()
@@ -337,7 +380,11 @@ class AudioBridgeHost private constructor(
                     onUnexpectedExit = onUnexpectedExit,
                 )
             } catch (t: Throwable) {
+                runCatching { process?.outputStream?.close() }
+                runCatching { process?.inputStream?.close() }
+                runCatching { process?.errorStream?.close() }
                 runCatching { process?.destroyForcibly() }
+                process?.let { runCatching { waitForProcessExitSafe(it, 300L) } }
                 throw t
             }
         }
@@ -346,6 +393,7 @@ class AudioBridgeHost private constructor(
             context: Context,
             targetUids: List<Int>,
             remoteCaptureUsages: List<Int>,
+            muteOriginalRemote: Boolean,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -393,6 +441,7 @@ class AudioBridgeHost private constructor(
                     .put("targetUids", JSONArray(safeTargets))
                     .put("forbiddenUids", JSONArray(forbiddenUids.toList()))
                     .put("remoteCaptureUsages", JSONArray(remoteCaptureUsages))
+                    .put("muteOriginalRemote", muteOriginalRemote)
                     .toString() + "\n"
                 proc.outputStream.write(bootstrap.toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()
@@ -461,7 +510,11 @@ class AudioBridgeHost private constructor(
             } catch (t: Throwable) {
                 runCatching { serverSocket.close() }
                 runCatching { clientSocket?.close() }
+                runCatching { process?.outputStream?.close() }
+                runCatching { process?.inputStream?.close() }
+                runCatching { process?.errorStream?.close() }
                 runCatching { process?.destroyForcibly() }
+                process?.let { runCatching { waitForProcessExitSafe(it, 300L) } }
                 throw t
             }
         }
@@ -555,6 +608,7 @@ class AudioBridgeHost private constructor(
                                         activeTargetRecCount = obj.optInt("activeTargetRecCount", 0),
                                         targetRecDevice = obj.optString("targetRecDevice", "-"),
                                         remoteCaptureReady = obj.optBoolean("remoteCaptureReady", false),
+                                        muteOriginalActive = obj.optBoolean("muteOriginalActive", false),
                                         bridgeUid = obj.optInt("bridgeUid", bridgeUid),
                                         error = obj.optString("error", ""),
                                     )

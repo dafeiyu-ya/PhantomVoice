@@ -119,9 +119,6 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     private var liveInterpret2TestJob: Job? = null
     @Volatile
     private var activePreviewPlayer: SmoothPreviewPlayer? = null
-    // A04：进入双机自测前快照用户原先的静音/听对方状态，退出自测时原样还原
-    private var preSelfTestVoiceMode: VoiceMode? = null
-    private var preSelfTestRemoteListen: Boolean? = null
 
     init {
         registerHeadsetObserver()
@@ -147,7 +144,6 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                         sceneMode = SceneMode.REALTIME_CHAT,
                         localMonitorEnabled = false,
                         subtitleOverlayTouchLocked = true,
-                        translateSelfTestEnabled = false,
                     )
                 } else if (validSpeaker != cur.speakerId) {
                     cur.copy(speakerId = validSpeaker)
@@ -182,7 +178,8 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         val connected = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
         _headsetConnected.value = connected
         PhantomRuntimeHub.update { it.copy(headsetConnected = connected) }
-        if (!connected && PhantomRuntimeHub.snapshot.value.runState == EngineRunState.STOPPED) {
+        val curRunState = PhantomRuntimeHub.snapshot.value.runState
+        if (!connected && (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR)) {
             viewModelScope.launch {
                 store.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
             }
@@ -295,14 +292,15 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             val app = getApplication<Application>()
             val apps = AppWhitelistProvider.loadSelectableApps(app)
             _installedApps.value = apps
-            // 自动清理已卸载或不再可用的幽灵白名单包名，防止底部徽标虚高且启动报错
-            val curTargets = settings.value.targetPackages
+            // 自动清理已卸载或不再可用的幽灵白名单包名（仅按差集移除，防止并发覆盖用户刚新勾选的应用）
+            val curTargets = store.current().targetPackages
             if (curTargets.isNotEmpty()) {
                 val validTargets = withContext(Dispatchers.IO) {
                     AppWhitelistProvider.filterInstalledTargetPackages(app, curTargets)
                 }
-                if (validTargets != curTargets) {
-                    updateSettings { it.copy(targetPackages = validTargets) }
+                val removed = curTargets - validTargets
+                if (removed.isNotEmpty()) {
+                    updateSettings { it.copy(targetPackages = it.targetPackages - removed) }
                 }
             }
             _appsLoading.value = false
@@ -416,7 +414,14 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectSceneMode(sceneMode: SceneMode) {
-        updateSettings { it.copy(sceneMode = sceneMode) }
+        updateSettings { cur ->
+            val nextVoiceMode = if (sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
+                VoiceMode.AI_CHANGE
+            } else {
+                cur.voiceMode
+            }
+            cur.copy(sceneMode = sceneMode, voiceMode = nextVoiceMode)
+        }
         val state = runtime.value.runState
         if (state == EngineRunState.RUNNING || state == EngineRunState.STARTING) {
             VoiceChangerService.switchSceneMode(getApplication(), sceneMode)
@@ -479,17 +484,39 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleRemoteListen() {
-        val turningOff = settings.value.remoteListenEnabled
-        if (turningOff && runtime.value.runState == EngineRunState.RUNNING) {
-            VoiceChangerService.setSelfTestSpeaking(getApplication(), false)
-        }
         updateSettings { cur ->
             val next = !cur.remoteListenEnabled
             cur.copy(
                 remoteListenEnabled = next,
-                translateSelfTestEnabled = if (!next) false else cur.translateSelfTestEnabled,
                 subtitleOverlayTouchLocked = if (!next) true else cur.subtitleOverlayTouchLocked,
             )
+        }
+    }
+
+    /**
+     * 切换「翻译对方声音」（彻底静音已选拾音轨原声，直接流式播报译文语音）：
+     * - 必须佩戴耳机防回声（外放自动拦截）；
+     * - 开启时自动联动开启「听对方」，无需用户手动切两次开关。
+     */
+    fun toggleRemoteVoiceDubbing(): String? {
+        val cur = settings.value
+        val wantOn = !cur.remoteVoiceDubbingEnabled
+        val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
+        _headsetConnected.value = hasHeadset
+        PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+        if (wantOn && !HeadsetAudioGuard.canEnableRemoteVoiceDubbing(hasHeadset)) {
+            return HeadsetAudioGuard.TIP_REMOTE_DUBBING_NEEDS_HEADSET
+        }
+        updateSettings { latest ->
+            latest.copy(
+                remoteListenEnabled = if (wantOn) true else latest.remoteListenEnabled,
+                remoteVoiceDubbingEnabled = wantOn,
+            )
+        }
+        return when {
+            wantOn -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_ENABLED
+            cur.remoteSubtitleOverlayEnabled -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_DISABLED
+            else -> "已关闭翻译对方声音 · 已恢复对方原声（悬浮字幕当前已关）"
         }
     }
 
@@ -513,53 +540,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         return if (wantOn) HeadsetAudioGuard.TIP_MONITOR_OPENED else null
     }
 
-    /** 切换实时翻译「单人双机自测（半双工对讲态）」：默认闭麦听对方出字幕、按住我发言防空气串音与循环互译，退出时恢复开启前的静音/听对方状态。 */
-    fun toggleTranslateSelfTest(): String? {
-        val cur = settings.value
-        val wantOn = !cur.translateSelfTestEnabled
-        if (wantOn && cur.sceneMode != SceneMode.TRANSLATE) {
-            return "请先切到「实时翻译」场景后开启双机自测"
-        }
-        val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
-        if (wantOn) {
-            preSelfTestVoiceMode = cur.voiceMode
-            preSelfTestRemoteListen = cur.remoteListenEnabled
-        } else {
-            // A04：无论引擎当前处于 RUNNING 还是桥重建 STARTING，退出自测一律发一次松手清零
-            VoiceChangerService.setSelfTestSpeaking(getApplication(), false)
-        }
-        val restoreMode = if (!wantOn) preSelfTestVoiceMode else null
-        val restoreListen = if (!wantOn) preSelfTestRemoteListen else null
-        if (!wantOn) {
-            preSelfTestVoiceMode = null
-            preSelfTestRemoteListen = null
-        }
-        updateSettings { latest ->
-            if (wantOn) {
-                latest.copy(
-                    translateSelfTestEnabled = true,
-                    remoteListenEnabled = true,
-                    voiceMode = VoiceMode.AI_CHANGE,
-                )
-            } else {
-                val restored = latest.copy(
-                    translateSelfTestEnabled = false,
-                    voiceMode = restoreMode ?: latest.voiceMode,
-                    remoteListenEnabled = restoreListen ?: latest.remoteListenEnabled,
-                )
-                HeadsetAudioGuard.sanitizeSettings(restored, hasHeadset)
-            }
-        }
-        return if (wantOn) HeadsetAudioGuard.TIP_SELF_TEST_ENABLED else HeadsetAudioGuard.TIP_SELF_TEST_DISABLED
-    }
-
-    fun setSelfTestSpeaking(speaking: Boolean) {
-        // A04：按下仅在 RUNNING 生效；松手必须无条件投递，绝不因桥短暂重启（STARTING）丢失松手导致一直锁死在发言态
-        if (speaking && runtime.value.runState != EngineRunState.RUNNING) return
-        VoiceChangerService.setSelfTestSpeaking(getApplication(), speaking)
-    }
-
-    /** 切换屏幕上是否显示听对方悬浮双语字幕条（保留对方原声，关闭后仅在抽屉内查看译文）。 */
+    /** 切换屏幕上是否显示听对方悬浮双语字幕条（关闭后可纯听译文或在本页查看译文）。 */
     fun toggleRemoteSubtitleOverlay(): String? {
         val cur = settings.value
         val wantOn = !cur.remoteSubtitleOverlayEnabled
@@ -570,7 +551,11 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         return if (!wantOn) {
-            "悬浮字幕已关闭，保留对方原声（仍可在本页查看译文）"
+            if (cur.remoteListenEnabled && cur.remoteVoiceDubbingEnabled) {
+                "悬浮字幕已关闭，继续语音播报对方译文"
+            } else {
+                "悬浮字幕已关闭，保留对方原声（仍可在本页查看译文）"
+            }
         } else {
             null
         }

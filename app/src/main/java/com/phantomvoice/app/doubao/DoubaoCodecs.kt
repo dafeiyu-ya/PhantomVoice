@@ -122,6 +122,7 @@ class DoubaoWebSocket(request: Request) : Closeable {
 
     private fun deliver(socket: WebSocket, bytes: ByteArray) {
         if (bytes.size > DoubaoHttp.MAX_FRAME_BYTES || !messages.trySend(bytes).isSuccess) {
+            openFlag.set(false)
             val err = DoubaoApiException("BACKPRESSURE", "豆包下行帧积压，已断开重连")
             messages.close(err)
             socket.cancel()
@@ -148,7 +149,7 @@ class DoubaoWebSocket(request: Request) : Closeable {
         openFlag.set(false)
         ws.cancel()
         ready.cancel()
-        messages.cancel()
+        messages.close(java.io.EOFException("WebSocket closed"))
     }
 }
 

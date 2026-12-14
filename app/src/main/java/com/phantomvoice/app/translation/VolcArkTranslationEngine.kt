@@ -90,7 +90,7 @@ class VolcArkTranslationEngine(
         )
     }
 
-    private suspend fun executeCancellable(httpReq: Request): Response {
+    private suspend fun executeCancellableText(httpReq: Request): Pair<Int, String> {
         val call = client.newCall(httpReq)
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation {
@@ -105,10 +105,17 @@ class VolcArkTranslationEngine(
                     }
 
                     override fun onResponse(call: Call, response: Response) {
-                        if (cont.isActive) {
-                            cont.resume(response)
-                        } else {
-                            runCatching { response.close() }
+                        try {
+                            response.use { resp ->
+                                val raw = resp.body.string()
+                                if (cont.isActive) {
+                                    cont.resume(resp.code to raw)
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(t)
+                            }
                         }
                     }
                 },
@@ -147,18 +154,16 @@ class VolcArkTranslationEngine(
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        executeCancellable(httpReq).use { resp ->
-            val raw = resp.body.string()
-            if (!resp.isSuccessful) {
-                // 若接入点仅支持 chat/completions（如通用大模型或第三方代理），平滑回退
-                if (resp.code == 404 || (resp.code == 400 && (raw.contains("translation_options", ignoreCase = true) || raw.contains("responses", ignoreCase = true)))) {
-                    throw FallbackToChatException()
-                }
-                throw IOException(friendlyHttpError(resp.code, raw))
+        val (code, raw) = executeCancellableText(httpReq)
+        if (code !in 200..299) {
+            // 若接入点仅支持 chat/completions（如通用大模型或第三方代理），平滑回退
+            if (code == 404 || (code == 400 && (raw.contains("translation_options", ignoreCase = true) || raw.contains("responses", ignoreCase = true)))) {
+                throw FallbackToChatException()
             }
-            return parseResponsesPayload(raw)
-                ?: throw IOException("火山方舟翻译返回为空，请检查模型配置")
+            throw IOException(friendlyHttpError(code, raw))
         }
+        return parseResponsesPayload(raw)
+            ?: throw IOException("火山方舟翻译返回为空，请检查模型配置")
     }
 
     private suspend fun callChatCompletionsApi(
@@ -195,14 +200,12 @@ class VolcArkTranslationEngine(
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        executeCancellable(httpReq).use { resp ->
-            val raw = resp.body.string()
-            if (!resp.isSuccessful) {
-                throw IOException(friendlyHttpError(resp.code, raw))
-            }
-            return parseChatCompletionsPayload(raw)
-                ?: throw IOException("火山方舟翻译返回为空，请检查模型配置")
+        val (code, raw) = executeCancellableText(httpReq)
+        if (code !in 200..299) {
+            throw IOException(friendlyHttpError(code, raw))
         }
+        return parseChatCompletionsPayload(raw)
+            ?: throw IOException("火山方舟翻译返回为空，请检查模型配置")
     }
 
     private class FallbackToChatException : RuntimeException()

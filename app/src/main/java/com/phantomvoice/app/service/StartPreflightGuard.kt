@@ -51,7 +51,9 @@ object StartPreflightGuard {
             settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
         val usingArkTranslate = settings.sceneMode == SceneMode.TRANSLATE &&
             settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
-        if (settings.voiceMode == VoiceMode.AI_CHANGE) {
+        val needsRemoteTranslationKeys = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
+        val needsRecordSendAiKeys = settings.sceneMode == SceneMode.RECORD_SEND && settings.voiceMode == VoiceMode.PASSTHROUGH
+        if (settings.voiceMode == VoiceMode.AI_CHANGE || needsRemoteTranslationKeys || needsRecordSendAiKeys) {
             val speechConfigured = if (usingStandaloneAst2) {
                 settings.effectiveLiveInterpret2Config().isConfigured()
             } else {
@@ -61,7 +63,7 @@ object StartPreflightGuard {
                 val hint = if (usingStandaloneAst2) {
                     "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填写火山引擎 API Key 后再启动。"
                 } else {
-                    "请先在「设置 → 豆包语音服务」填写火山引擎 API Key（或先切换为原声透传模式）。"
+                    "请先在「设置 → 豆包语音服务」填写火山引擎 API Key 后再启动。"
                 }
                 return StartPreflightBlocker(
                     title = "尚未配置语音服务密钥",

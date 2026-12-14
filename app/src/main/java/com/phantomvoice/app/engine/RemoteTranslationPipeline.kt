@@ -2,10 +2,12 @@ package com.phantomvoice.app.engine
 
 import android.util.Log
 import com.phantomvoice.app.bridge.PcmMath
+import com.phantomvoice.app.data.DoubaoEndpointConfig
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.doubao.ClauseSplitMode
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
+import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
 import com.phantomvoice.app.translation.RealtimeSpeechTranslationEngine
 import com.phantomvoice.app.translation.TextTranslationEngine
 import com.phantomvoice.app.translation.TranslationEngineType
@@ -13,6 +15,7 @@ import com.phantomvoice.app.translation.TranslationLanguages
 import com.phantomvoice.app.translation.TranslationRequest
 import com.phantomvoice.app.translation.VolcArkTranslationEngine
 import com.phantomvoice.app.translation.VolcLiveInterpret2Engine
+import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -44,22 +47,43 @@ data class RemoteTranslationMetrics(
 )
 
 /**
- * 听对方实时双语字幕管线（仅在 `SceneMode.TRANSLATE && remoteListenEnabled` 时激活）：
- * - 消费子进程零 Hook 白名单只读播放内录（16kHz 单声道 PCM），完整保留对方原声与游戏脚步声无损直出；
- * - 独立 VAD 切分对方语音回合，按「对方说 → 译给我」实时输出极速双语字幕（同传 2.0 固定 `s2t` 纯字幕，方舟纯文字转译，零下行 TTS 开销与延迟）。
+ * 听对方实时双语字幕与语音播报管线（仅在 `SceneMode.TRANSLATE && remoteListenEnabled` 时激活）：
+ * - 消费子进程零 Hook 白名单播放内录（16kHz 单声道 PCM）：
+ *   - 默认仅字幕模式：对方原声无损直出，同传 2.0 走 `s2t`、方舟走纯文字转译（零下行 TTS 费用）；
+ *   - 开启「翻译对方声音」：音频桥硬件级静音已选下行轨原声，同传 2.0 切 `s2s` 流式复刻、方舟复用当前 3.0 音色经独立连接池流式合成直出耳机。
  */
 class RemoteTranslationPipeline(
     private val scope: CoroutineScope,
     private val settingsFlow: StateFlow<PhantomSettings>,
-    private val selfTestUserSpeakingFlow: StateFlow<Boolean> = MutableStateFlow(false),
+    private val isHeadsetConnected: () -> Boolean = { true },
+    private val isCommunicationMode: () -> Boolean = { false },
+    private val onUnsafePlaybackRoute: () -> Unit = {},
+    private val onRemoteTtsPlaybackError: (String) -> Unit = {},
     private val textEngine: TextTranslationEngine = VolcArkTranslationEngine { settingsFlow.value.arkTranslation },
     private val liveInterpret2Engine: RealtimeSpeechTranslationEngine = VolcLiveInterpret2Engine { settingsFlow.value.effectiveLiveInterpret2Config() },
+    private val ttsStreamOverride: (suspend (DoubaoEndpointConfig, String, String, suspend (ByteArray) -> Unit) -> Unit)? = null,
 ) {
     private val _metrics = MutableStateFlow(RemoteTranslationMetrics())
     val metrics: StateFlow<RemoteTranslationMetrics> = _metrics.asStateFlow()
 
+    private val remoteTtsPool = DoubaoTtsConnectionPool()
+    private val remotePlayer = LocalMonitorPlayer(
+        isCommunicationMode = isCommunicationMode,
+        requireHeadsetRoute = { true },
+        onUnsafeRouteDetected = onUnsafePlaybackRoute,
+        onPlaybackError = onRemoteTtsPlaybackError,
+    )
+    private data class RemoteTtsTask(
+        val epoch: Long,
+        val text: String,
+    )
+
+    private var prewarmJob: Job? = null
     private var mainJob: Job? = null
-    private var selfTestObserverJob: Job? = null
+    private var remoteTtsWorkerJob: Job? = null
+    @Volatile
+    private var activeRemoteTtsTurnJob: Job? = null
+    private var remoteTtsQueue: Channel<RemoteTtsTask>? = null
     private val activeTurnJobs = Collections.synchronizedSet(HashSet<Job>())
     private val configEpoch = AtomicLong(0L)
     private val turnSeqCounter = AtomicLong(0L)
@@ -82,21 +106,147 @@ class RemoteTranslationPipeline(
         }
     }
 
-    /** 供外放防串麦门控查询：当前下行是否正在（或刚结束 350ms 内）播放对方人声。 */
+    /** 供外放防串麦门控查询：当前下行是否正在（或刚结束 350ms 内）播放对方人声或译文语音。 */
     fun isRecentlySpeaking(tailGuardMs: Long = REMOTE_ECHO_TAIL_GUARD_MS): Boolean {
+        if (remotePlayer.isCurrentlyPlaying()) return true
         val ts = lastRemoteSpeechAtMs
         return ts > 0L && (System.currentTimeMillis() - ts) < tailGuardMs
     }
 
+    /** 立即清空下行译文播报缓冲（如拔出耳机防啸叫或关闭播报时调用）。 */
+    fun flushPlayback() {
+        remotePlayer.flush()
+    }
+
+    private fun scheduleRemoteTtsPrewarm(settings: PhantomSettings) {
+        val wantArkDubbing = settings.sceneMode == SceneMode.TRANSLATE &&
+            settings.remoteListenEnabled &&
+            settings.remoteVoiceDubbingEnabled &&
+            settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION &&
+            HeadsetAudioGuard.canEnableRemoteVoiceDubbing(isHeadsetConnected()) &&
+            ttsStreamOverride == null
+        if (wantArkDubbing) {
+            prewarmJob?.cancel()
+            prewarmJob = scope.launch(Dispatchers.IO) {
+                remoteTtsPool.prewarm(settings.effectiveTtsConfig(), settings.speakerId)
+            }
+        } else {
+            prewarmJob?.cancel()
+            prewarmJob = null
+            remoteTtsPool.dropIdle()
+        }
+    }
+
     fun start(remoteFrames: ReceiveChannel<ByteArray>) {
         stop()
-
-        // 实时响应双机自测「按住我发言」，按下瞬间取消下行在途回合，避免 180ms 轮询延迟
-        selfTestObserverJob = scope.launch(Dispatchers.IO) {
-            selfTestUserSpeakingFlow.collect { speakingNow ->
-                if (speakingNow && HeadsetAudioGuard.isTranslateSelfTestActive(settingsFlow.value)) {
-                    invalidateAllTurns()
-                    _metrics.update { it.copy(listeningActive = false) }
+        remoteTtsPool.reopen()
+        val ttsCh = Channel<RemoteTtsTask>(capacity = 4)
+        remoteTtsQueue = ttsCh
+        // 独立有序下行 TTS 合成消费者：绝不阻塞字幕更新与回合保序，单句失败隔离不影响后续播报
+        remoteTtsWorkerJob = scope.launch(Dispatchers.IO) {
+            for (task in ttsCh) {
+                if (task.epoch != configEpoch.get()) continue
+                val curSettings = settingsFlow.value
+                if (!curSettings.remoteListenEnabled ||
+                    !curSettings.remoteVoiceDubbingEnabled ||
+                    !isHeadsetConnected()
+                ) {
+                    continue
+                }
+                val ttsCfg = curSettings.effectiveTtsConfig()
+                val speakerId = curSettings.speakerId
+                if (!ttsCfg.isConfigured() && ttsStreamOverride == null) {
+                    if (task.epoch == configEpoch.get()) {
+                        _metrics.update {
+                            it.copy(
+                                lastError = "请先在「设置 → 豆包语音服务」填入火山引擎 API Key",
+                                subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                            )
+                        }
+                    }
+                    continue
+                }
+                // 使用 scope.launch + LAZY 先登记后校验，与上行一致做 450ms TTS 3.0 起播防抖且失效即刻中断流
+                val synthJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                    val prebuf = ByteArrayOutputStream(REMOTE_TTS3_PREBUFFER_BYTES * 2)
+                    var prebufFlushed = false
+                    fun flushPrebufIfAllowed() {
+                        if (prebuf.size() <= 0) return
+                        val stillAllowed = task.epoch == configEpoch.get() &&
+                            settingsFlow.value.remoteVoiceDubbingEnabled &&
+                            isHeadsetConnected()
+                        if (stillAllowed) {
+                            lastRemoteSpeechAtMs = System.currentTimeMillis()
+                            remotePlayer.write24kMono(prebuf.toByteArray())
+                        }
+                        prebuf.reset()
+                    }
+                    try {
+                        val emitChunk: suspend (ByteArray) -> Unit = { pcm24k ->
+                            val stillAllowed = task.epoch == configEpoch.get() &&
+                                settingsFlow.value.remoteVoiceDubbingEnabled &&
+                                isHeadsetConnected()
+                            if (!stillAllowed) {
+                                throw CancellationException("stale remote tts")
+                            }
+                            if (pcm24k.isNotEmpty()) {
+                                if (!prebufFlushed) {
+                                    prebuf.write(pcm24k)
+                                    if (prebuf.size() >= REMOTE_TTS3_PREBUFFER_BYTES) {
+                                        prebufFlushed = true
+                                        flushPrebufIfAllowed()
+                                    }
+                                } else {
+                                    lastRemoteSpeechAtMs = System.currentTimeMillis()
+                                    remotePlayer.write24kMono(pcm24k)
+                                }
+                            }
+                        }
+                        val override = ttsStreamOverride
+                        if (override != null) {
+                            override(ttsCfg, speakerId, task.text, emitChunk)
+                        } else {
+                            remoteTtsPool.synthesizeStream(
+                                config = ttsCfg,
+                                speakerId = speakerId,
+                                text = task.text,
+                                onAudio24k = emitChunk,
+                            )
+                        }
+                        if (!prebufFlushed) {
+                            prebufFlushed = true
+                            flushPrebufIfAllowed()
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "REMOTE_TTS_ERR: ${t.message}")
+                        if (task.epoch == configEpoch.get()) {
+                            _metrics.update {
+                                it.copy(
+                                    lastError = t.message ?: "对方译文语音合成失败",
+                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                )
+                            }
+                        }
+                    }
+                }
+                activeRemoteTtsTurnJob = synthJob
+                if (task.epoch != configEpoch.get() ||
+                    !settingsFlow.value.remoteVoiceDubbingEnabled ||
+                    !isHeadsetConnected()
+                ) {
+                    synthJob.cancel()
+                    if (activeRemoteTtsTurnJob === synthJob) activeRemoteTtsTurnJob = null
+                    continue
+                }
+                synthJob.start()
+                try {
+                    synthJob.join()
+                } finally {
+                    if (activeRemoteTtsTurnJob === synthJob) {
+                        activeRemoteTtsTurnJob = null
+                    }
                 }
             }
         }
@@ -109,11 +259,13 @@ class RemoteTranslationPipeline(
             var lastSpeechAtMs = 0L
             var lastFrameAtMs = 0L
             var wasEnabled = false
-            var wasSelfTestMutedDownlink = false
-            var selfTestListenResumeAtMs = 0L
             var lastEngine = settingsFlow.value.translationEngine
             var lastRemoteSrc = settingsFlow.value.remoteSourceLang
             var lastRemoteTgt = settingsFlow.value.remoteTargetLang
+            var lastVoiceDubbing = settingsFlow.value.remoteVoiceDubbingEnabled
+            var lastSpeakerId = settingsFlow.value.speakerId
+            var lastAst2Denoise = settingsFlow.value.liveInterpret2.denoise
+            var lastHeadsetState = isHeadsetConnected()
 
             try {
                 while (true) {
@@ -127,15 +279,13 @@ class RemoteTranslationPipeline(
                     val now = System.currentTimeMillis()
                     val settings = settingsFlow.value
                     val enabled = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
-                    val selfTestMutedDownlink = HeadsetAudioGuard.isTranslateSelfTestActive(settings) &&
-                        selfTestUserSpeakingFlow.value
 
                     if (!enabled) {
-                        wasSelfTestMutedDownlink = false
-                        selfTestListenResumeAtMs = 0L
                         if (wasEnabled) {
                             wasEnabled = false
                             invalidateAllTurns()
+                            remotePlayer.flush()
+                            remoteTtsPool.dropIdle()
                             preRoll.clear()
                             consecutiveSpeech = 0
                             consecutiveSilence = 0
@@ -144,34 +294,27 @@ class RemoteTranslationPipeline(
                         continue
                     }
 
-                    // 半双工单人双机自测：用户按住「我发言」期间立刻暂停下行内录，防空气串音与循环互译
-                    if (selfTestMutedDownlink) {
-                        if (!wasSelfTestMutedDownlink) {
-                            wasSelfTestMutedDownlink = true
-                            invalidateAllTurns()
-                            preRoll.clear()
-                            consecutiveSpeech = 0
-                            consecutiveSilence = 0
-                            _metrics.update { it.copy(listeningActive = false) }
-                        }
-                        continue
-                    } else if (wasSelfTestMutedDownlink) {
-                        wasSelfTestMutedDownlink = false
-                        selfTestListenResumeAtMs = now + SELF_TEST_LISTEN_COOLDOWN_MS
-                    }
-                    if (selfTestListenResumeAtMs > 0L && now < selfTestListenResumeAtMs) {
-                        continue
-                    }
-
-                    // 切换翻译引擎或更改对方/接收语种时递增代次并取消全部在途旧回合，杜绝老配置回写字幕
+                    // 切换翻译引擎、更改对方/接收语种、降噪开关、或开关语音播报时递增代次并取消全部在途旧回合
+                    val headsetNow = isHeadsetConnected()
+                    val ast2HeadsetRecovered = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2 &&
+                        settings.remoteVoiceDubbingEnabled && !lastHeadsetState && headsetNow
+                    lastHeadsetState = headsetNow
                     val configChanged = settings.translationEngine != lastEngine ||
                         settings.remoteSourceLang != lastRemoteSrc ||
-                        settings.remoteTargetLang != lastRemoteTgt
+                        settings.remoteTargetLang != lastRemoteTgt ||
+                        settings.remoteVoiceDubbingEnabled != lastVoiceDubbing ||
+                        settings.liveInterpret2.denoise != lastAst2Denoise ||
+                        ast2HeadsetRecovered
                     if (configChanged) {
                         lastEngine = settings.translationEngine
                         lastRemoteSrc = settings.remoteSourceLang
                         lastRemoteTgt = settings.remoteTargetLang
+                        lastVoiceDubbing = settings.remoteVoiceDubbingEnabled
+                        lastSpeakerId = settings.speakerId
+                        lastAst2Denoise = settings.liveInterpret2.denoise
                         invalidateAllTurns()
+                        remotePlayer.flush()
+                        scheduleRemoteTtsPrewarm(settings)
                         preRoll.clear()
                         consecutiveSpeech = 0
                         consecutiveSilence = 0
@@ -183,10 +326,14 @@ class RemoteTranslationPipeline(
                                 lastError = "",
                             )
                         }
+                    } else if (settings.speakerId != lastSpeakerId) {
+                        lastSpeakerId = settings.speakerId
+                        scheduleRemoteTtsPrewarm(settings)
                     }
 
                     if (!wasEnabled) {
                         wasEnabled = true
+                        scheduleRemoteTtsPrewarm(settings)
                     }
 
                     val isAst2 = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
@@ -284,6 +431,8 @@ class RemoteTranslationPipeline(
             remoteTargetCode = settings.remoteTargetLang,
             engineType = settings.translationEngine,
         )
+        val dubbingActive = settings.remoteVoiceDubbingEnabled &&
+            HeadsetAudioGuard.canEnableRemoteVoiceDubbing(isHeadsetConnected())
 
         if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
             if (!settings.effectiveLiveInterpret2Config().isConfigured() &&
@@ -307,6 +456,7 @@ class RemoteTranslationPipeline(
                     return@launch
                 }
                 var orderAwaited = false
+                var audioOrderAwaited = false
                 var latestSrcForTurn = ""
                 var sentenceEndedInTurn = false
                 fun ensureRemoteOrderReady(): Boolean {
@@ -324,8 +474,8 @@ class RemoteTranslationPipeline(
                         sourceLang = remoteSrc,
                         targetLang = remoteTgt,
                         audioFrames16k = audioCh,
-                        mode = "s2t",
-                        streamAudioChunks = false,
+                        mode = if (dubbingActive) "s2s" else "s2t",
+                        streamAudioChunks = dubbingActive,
                         onSourceSubtitle = { src ->
                             if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
                             latestSrcForTurn = src
@@ -357,7 +507,25 @@ class RemoteTranslationPipeline(
                                 )
                             }
                         },
-                        onTranslatedAudio24k = {},
+                        onTranslatedAudio24k = { pcm24k ->
+                            // 音频流先等待上一回合尾段播完防两句交错撕裂，但不被下一句早期原文预览掐断半句
+                            if (!dubbingActive || pcm24k.isEmpty() || turnEpoch != configEpoch.get()) return@runSession
+                            if (!settingsFlow.value.remoteVoiceDubbingEnabled || !isHeadsetConnected()) return@runSession
+                            if (!audioOrderAwaited) {
+                                audioOrderAwaited = true
+                                if (prevTurnDone != null && prevTurnDone.count > 0L) {
+                                    runCatching { prevTurnDone.await(REMOTE_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
+                                }
+                                if (turnEpoch != configEpoch.get() ||
+                                    !settingsFlow.value.remoteVoiceDubbingEnabled ||
+                                    !isHeadsetConnected()
+                                ) {
+                                    return@runSession
+                                }
+                            }
+                            lastRemoteSpeechAtMs = System.currentTimeMillis()
+                            remotePlayer.write24kMono(pcm24k)
+                        },
                         onTranslatedAudioSentenceEnd = {
                             sentenceEndedInTurn = true
                         },
@@ -408,7 +576,7 @@ class RemoteTranslationPipeline(
             return audioCh
         }
 
-        // 默认引擎：豆包 ASR + 火山方舟翻译（极速纯字幕，零 TTS 开销）
+        // 默认引擎：豆包 ASR + 火山方舟翻译（按需异步送入独立下行 TTS 队列播报）
         val asrConfig = settings.effectiveAsrConfig()
         if (!asrConfig.isConfigured()) {
             myTurnDone.countDown()
@@ -468,6 +636,18 @@ class RemoteTranslationPipeline(
                                     lastError = "",
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
+                            }
+                            // 开启「翻译对方声音」时实时核验播报开关与耳机连接并异步入队（不被回合初蓝牙瞬断锁死为静音）
+                            val curSettings = settingsFlow.value
+                            if (curSettings.remoteVoiceDubbingEnabled && isHeadsetConnected()) {
+                                val ttsQueue = remoteTtsQueue
+                                if (ttsQueue != null) {
+                                    val task = RemoteTtsTask(epoch = turnEpoch, text = trText)
+                                    if (!ttsQueue.trySend(task).isSuccess) {
+                                        ttsQueue.tryReceive()
+                                        ttsQueue.trySend(task)
+                                    }
+                                }
                             }
                         }
                     }.onFailure { t ->
@@ -603,6 +783,13 @@ class RemoteTranslationPipeline(
         }
         activeTurnCh?.close()
         activeTurnCh = null
+        activeRemoteTtsTurnJob?.cancel()
+        activeRemoteTtsTurnJob = null
+        remoteTtsQueue?.let { q ->
+            while (q.tryReceive().isSuccess) {
+                // drain stale tasks
+            }
+        }
         val snapshot = synchronized(activeTurnJobs) {
             val copy = activeTurnJobs.toList()
             activeTurnJobs.clear()
@@ -617,11 +804,17 @@ class RemoteTranslationPipeline(
 
     fun stop() {
         lastRemoteSpeechAtMs = 0L
-        selfTestObserverJob?.cancel()
-        selfTestObserverJob = null
+        prewarmJob?.cancel()
+        prewarmJob = null
         mainJob?.cancel()
         mainJob = null
         abortActiveTurn()
+        remoteTtsQueue?.close()
+        remoteTtsQueue = null
+        remoteTtsWorkerJob?.cancel()
+        remoteTtsWorkerJob = null
+        remotePlayer.release()
+        remoteTtsPool.close()
         _metrics.value = RemoteTranslationMetrics()
     }
 
@@ -638,7 +831,7 @@ class RemoteTranslationPipeline(
         private const val REMOTE_ECHO_TAIL_GUARD_MS = 350L
         /** 同代次下行相邻回合的有界等待上限：正常抖动严格 1->2 配对，超限跳过绝不出现 src2+tr1 错配。 */
         internal const val REMOTE_ORDER_WAIT_MS = 1_800L
-        /** 单人双机自测松手切回「听对方」后的短尾音静默冷却（ms），防止刚发出的句尾残响触发下行。 */
-        private const val SELF_TEST_LISTEN_COOLDOWN_MS = 350L
+        // 与上行一致的豆包 TTS 3.0 450ms 起播防抖水位（24kHz MONO PCM16 = 48,000 B/s）
+        private const val REMOTE_TTS3_PREBUFFER_BYTES = 24_000 * 2 * 450 / 1000
     }
 }

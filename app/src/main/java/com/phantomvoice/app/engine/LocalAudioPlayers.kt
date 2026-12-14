@@ -183,6 +183,7 @@ class LocalMonitorPlayer(
     private fun writeInterruptible(track: AudioTrack, data: ShortArray, startOffset: Int, expectedGen: Long): Int {
         var offset = startOffset
         var totalWritten = 0
+        var zeroWriteStartMs = 0L
         while (offset < data.size && running.get() && expectedGen == queue.currentGeneration()) {
             val remaining = data.size - offset
             val written = runCatching {
@@ -194,6 +195,16 @@ class LocalMonitorPlayer(
             if (written == 0) {
                 if (!running.get() || expectedGen != queue.currentGeneration()) break
                 if (runCatching { track.playState != AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(true)) break
+                val wantComm = runCatching { isCommunicationMode() }.getOrDefault(false)
+                if (trackForCommunication != wantComm) {
+                    return -1
+                }
+                val nowMs = System.currentTimeMillis()
+                if (zeroWriteStartMs == 0L) {
+                    zeroWriteStartMs = nowMs
+                } else if (nowMs - zeroWriteStartMs >= WRITE_STALL_TIMEOUT_MS) {
+                    return -1
+                }
                 try {
                     Thread.sleep(6L)
                 } catch (_: InterruptedException) {
@@ -201,6 +212,7 @@ class LocalMonitorPlayer(
                 }
                 continue
             }
+            zeroWriteStartMs = 0L
             offset += written
             totalWritten += written
         }
@@ -333,6 +345,7 @@ class LocalMonitorPlayer(
                                 )
                             }
                             if (stillUnsafe) {
+                                unsafeRouteHits.set(0)
                                 flush()
                                 seenFlushGen = queue.currentGeneration()
                                 playing = false
@@ -382,6 +395,9 @@ class LocalMonitorPlayer(
                             }
                         }
                         if (item.generation != queue.currentGeneration()) {
+                            synchronized(trackLock) {
+                                if (activeTrack === track) runCatching { track.flush() }
+                            }
                             seenFlushGen = queue.currentGeneration()
                             playing = false
                             upsampler.reset()
@@ -389,6 +405,7 @@ class LocalMonitorPlayer(
                         }
                         val playOk = synchronized(trackLock) {
                             if (!running.get() || item.generation != queue.currentGeneration() || activeTrack !== track) {
+                                if (activeTrack === track) runCatching { track.flush() }
                                 false
                             } else {
                                 runCatching { track.play(); true }.getOrDefault(false)
@@ -497,28 +514,73 @@ class LocalMonitorPlayer(
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
             .build()
         return if (created.state == AudioTrack.STATE_INITIALIZED) {
+            val routeConfirmInFlight = AtomicBoolean(false)
             val listener = AudioRouting.OnRoutingChangedListener { routing ->
                 if (!requireHeadsetRoute()) return@OnRoutingChangedListener
                 val dev = routing?.routedDevice
                 if (HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(dev)) {
                     unsafeRouteHits.set(0)
                 } else {
-                    // Android 切到扬声器/听筒时 OnRoutingChangedListener 通常只触发一次：明确为内置外放则立刻熔断（修复 C02/E6）
                     val immediateUnsafe = dev != null && (
                         dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
                             dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                         )
-                    if (immediateUnsafe || unsafeRouteHits.incrementAndGet() >= 2) {
+                    if (immediateUnsafe) {
+                        // 0ms 立即静音止血防外放泄音，延迟 100ms 复核避开蓝牙 A2DP↔SCO 瞬态切轨误关用户开关
+                        flush()
+                        if (routeConfirmInFlight.compareAndSet(false, true)) {
+                            Thread({
+                                try {
+                                    Thread.sleep(ROUTE_CONFIRM_DELAY_MS)
+                                    if (!running.get() || !requireHeadsetRoute()) return@Thread
+                                    val stillBuiltIn = synchronized(trackLock) {
+                                        val curTrack = activeTrack
+                                        if (curTrack !== created) {
+                                            false
+                                        } else {
+                                            val latestDev = runCatching { curTrack.routedDevice }.getOrNull()
+                                            latestDev != null && !HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(latestDev)
+                                        }
+                                    }
+                                    if (stillBuiltIn) {
+                                        unsafeRouteHits.set(0)
+                                        flush()
+                                        runCatching { onUnsafeRouteDetected() }
+                                    }
+                                } catch (_: InterruptedException) {
+                                } finally {
+                                    routeConfirmInFlight.set(false)
+                                }
+                            }, "pv-route-confirm").apply {
+                                isDaemon = true
+                                start()
+                            }
+                        }
+                    } else if (unsafeRouteHits.incrementAndGet() >= 2) {
+                        unsafeRouteHits.set(0)
                         flush()
                         runCatching { onUnsafeRouteDetected() }
                     }
                 }
             }
             runCatching { created.addOnRoutingChangedListener(listener, null) }
-            activeRoutingListener = listener
-            activeTrack = created
-            trackForCommunication = wantComm
-            created
+            val accepted = synchronized(trackLock) {
+                if (!running.get()) {
+                    false
+                } else {
+                    activeRoutingListener = listener
+                    activeTrack = created
+                    trackForCommunication = wantComm
+                    true
+                }
+            }
+            if (accepted) {
+                created
+            } else {
+                runCatching { created.removeOnRoutingChangedListener(listener) }
+                runCatching { created.release() }
+                null
+            }
         } else {
             runCatching { created.release() }
             null
@@ -548,6 +610,8 @@ class LocalMonitorPlayer(
 
     companion object {
         // 24kHz 单声道 16-bit PCM = 48,000 bytes/s
+        private const val WRITE_STALL_TIMEOUT_MS = 600L
+        private const val ROUTE_CONFIRM_DELAY_MS = 100L
         private const val PCM_24K_BYTES_PER_SEC = 24_000 * 2
         private const val MAX_QUEUE_24K_BYTES = PCM_24K_BYTES_PER_SEC * 15 // 最多容纳 15 秒缓冲，绝不因分片过多丢字
         private const val DEFAULT_LEAD_SILENCE_MS = 60

@@ -1250,6 +1250,7 @@ class CoreIntegrationAndSecurityTest {
         val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
         val playedMarkers = java.util.Collections.synchronizedList(ArrayList<Byte>())
         val turnCount = AtomicInteger(0)
+        val turn1Entered = CompletableDeferred<Unit>()
         val turn2Started = CompletableDeferred<Unit>()
         val releaseTurn1 = CompletableDeferred<Unit>()
         val turn2AudioDone = CompletableDeferred<Unit>()
@@ -1268,6 +1269,9 @@ class CoreIntegrationAndSecurityTest {
                 onTranslatedAudioSentenceEnd: () -> Unit,
             ) {
                 val id = turnCount.incrementAndGet()
+                if (id == 1) {
+                    turn1Entered.complete(Unit)
+                }
                 for (ignored in audioFrames16k) {
                     // consume
                 }
@@ -1309,8 +1313,9 @@ class CoreIntegrationAndSecurityTest {
         try {
             val speech = ByteArray(640) { i -> if (i % 2 == 0) 0 else 10 }
             val silence = ByteArray(640)
-            // 句 1 开口并收尾（endpointSilenceMs=300 + 350 -> 33 帧静音关闭回合 1）
+            // 句 1 开口并收尾（endpointSilenceMs=300 + 350 -> 33 帧静音关闭回合 1），待句 1 确认进入 runSession 再发句 2 避免并发调度抢占 id
             repeat(4) { micCh.send(speech) }
+            withTimeout(2000L) { turn1Entered.await() }
             repeat(38) { micCh.send(silence) }
             delay(50L)
             // 句 2 开口并收尾
@@ -1717,58 +1722,25 @@ class CoreIntegrationAndSecurityTest {
     }
 
     /**
-     * 实时翻译「单人双机自测（半双工对讲态）」全链路回归：
-     * - 未按住「我发言」时，上行物理麦严格闭麦不触发识别，防止对着另一部手机说话或对方外放回录导致串音循环；
-     * - 按住「我发言」期间，上行正常采音且松手瞬间立刻收尾译出；同时下行监听自动暂停不串音；
-     * - 松手切回听对方后，下行按 s2t 极速纯字幕模式稳定产出双语字幕。
+     * 听对方同传 2.0 双模式回归：
+     * - 关闭「翻译对方声音」时固定走 `s2t` 纯字幕模式（零下行合成开销）；
+     * - 戴耳机开启「翻译对方声音」后自动切为 `s2s` 流式直出模式。
      */
     @Test
-    fun translateSelfTestEnforcesHalfDuplexMutualExclusionAndPureSubtitleDownlink() = runBlocking {
+    fun remoteTranslationPipelineSwitchesAst2BetweenS2tAndS2sByDubbingSetting() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val settingsFlow = MutableStateFlow(
             PhantomSettings(
                 sceneMode = SceneMode.TRANSLATE,
                 translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
-                translationSourceLang = "zh",
-                translationTargetLang = "en",
                 remoteListenEnabled = true,
-                translateSelfTestEnabled = true,
+                remoteVoiceDubbingEnabled = false,
                 endpointSilenceMs = 400,
-                vadRmsThreshold = 300,
             ),
         )
-        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
-        val headsetFlow = MutableStateFlow(false) // 刻意模拟不戴耳机双机放桌自测
-        val selfTestSpeakingFlow = MutableStateFlow(false)
-
-        val uplinkSessions = AtomicInteger(0)
-        val uplinkInjected = CompletableDeferred<Unit>()
-        val uplinkAst = object : RealtimeSpeechTranslationEngine {
-            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
-            override suspend fun runSession(
-                sourceLang: String,
-                targetLang: String,
-                audioFrames16k: ReceiveChannel<ByteArray>,
-                mode: String,
-                streamAudioChunks: Boolean,
-                onSourceSubtitle: (String) -> Unit,
-                onTranslatedSubtitle: (String) -> Unit,
-                onTranslatedAudio24k: (ByteArray) -> Unit,
-                onTranslatedAudioSentenceEnd: () -> Unit,
-            ) {
-                uplinkSessions.incrementAndGet()
-                for (ignored in audioFrames16k) {
-                    // 等待松手自动关闭 audioFrames16k
-                }
-                onSourceSubtitle("你好")
-                onTranslatedSubtitle("Hello")
-                onTranslatedAudio24k(ByteArray(4800) { 7 })
-                onTranslatedAudioSentenceEnd()
-            }
-        }
-
-        val downlinkModes = java.util.Collections.synchronizedList(ArrayList<String>())
-        val downlinkDone = CompletableDeferred<Unit>()
+        val capturedModes = java.util.Collections.synchronizedList(ArrayList<Pair<String, Boolean>>())
+        val firstDone = CompletableDeferred<Unit>()
+        val secondDone = CompletableDeferred<Unit>()
         val downlinkAst = object : RealtimeSpeechTranslationEngine {
             override val engineType = TranslationEngineType.LIVE_INTERPRET_2
             override suspend fun runSession(
@@ -1782,117 +1754,44 @@ class CoreIntegrationAndSecurityTest {
                 onTranslatedAudio24k: (ByteArray) -> Unit,
                 onTranslatedAudioSentenceEnd: () -> Unit,
             ) {
-                downlinkModes.add(mode)
+                capturedModes.add(mode to streamAudioChunks)
                 for (ignored in audioFrames16k) {
                     // consume
                 }
-                onSourceSubtitle("Hello there")
-                onTranslatedSubtitle("你好呀")
+                onSourceSubtitle("Hello")
+                onTranslatedSubtitle("你好")
                 onTranslatedAudioSentenceEnd()
-                downlinkDone.complete(Unit)
+                if (capturedModes.size == 1) firstDone.complete(Unit) else secondDone.complete(Unit)
             }
         }
-
-        val pipe = VoiceChangerPipeline(
-            scope = scope,
-            settingsFlow = settingsFlow,
-            modeFlow = modeFlow,
-            headsetConnectedFlow = headsetFlow,
-            selfTestUserSpeakingFlow = selfTestSpeakingFlow,
-            onInject24k = { if (it.isNotEmpty()) uplinkInjected.complete(Unit) },
-            onInject16k = {},
-            onClearQueue = {},
-            liveInterpret2Engine = uplinkAst,
-        )
         val remotePipe = RemoteTranslationPipeline(
             scope = scope,
             settingsFlow = settingsFlow,
-            selfTestUserSpeakingFlow = selfTestSpeakingFlow,
+            isHeadsetConnected = { true },
             liveInterpret2Engine = downlinkAst,
         )
-
-        val micCh = Channel<ByteArray>(capacity = 256)
         val remoteCh = Channel<ByteArray>(capacity = 256)
-        pipe.start(micCh)
         remotePipe.start(remoteCh)
         try {
             val speech = ByteArray(640) { i -> if (i % 2 == 0) 0 else 10 }
             val silence = ByteArray(640)
 
-            // 1. 默认「听对方」状态（未按住发言）：对着物理麦说话绝不触发上行
-            repeat(8) { micCh.send(speech) }
-            delay(120L)
-            assertEquals("半双工自测未按住发言时，物理麦必须严格闭麦", 0, uplinkSessions.get())
-
-            // 2. 按住「我发言」：上行正常触发，同时下行严格暂停不触发
-            selfTestSpeakingFlow.value = true
-            repeat(6) { micCh.send(speech) }
-            repeat(8) { remoteCh.send(speech) }
-            delay(120L)
-            assertEquals("按住发言期间，下行必须静音暂停零触发", 0, downlinkModes.size)
-
-            // 3. 松手结束发言：无需等静音窗口即优雅收尾并产出译文音频
-            selfTestSpeakingFlow.value = false
-            withTimeout(2500L) { uplinkInjected.await() }
-            assertEquals("松手后本轮发言应正常完成一次翻译注入", 1, uplinkSessions.get())
-
-            // 4. 冷却结束切回「听对方」：下行固定以 s2t 纯字幕模式译出对方字幕
-            delay(420L)
+            // 1. 纯字幕模式：走 s2t 且不开启流式音频
             repeat(6) { remoteCh.send(speech) }
             repeat(38) { remoteCh.send(silence) }
-            withTimeout(3000L) { downlinkDone.await() }
-            assertEquals("听对方固定走 s2t 极速纯字幕模式", listOf("s2t"), downlinkModes.toList())
-            assertEquals("你好呀", remotePipe.metrics.value.translatedSubtitle)
+            withTimeout(3000L) { firstDone.await() }
+            assertEquals("s2t" to false, capturedModes[0])
+
+            // 2. 开启「翻译对方声音」：自动切 s2s 流式直出
+            settingsFlow.value = settingsFlow.value.copy(remoteVoiceDubbingEnabled = true)
+            delay(80L)
+            repeat(6) { remoteCh.send(speech) }
+            repeat(38) { remoteCh.send(silence) }
+            withTimeout(3000L) { secondDone.await() }
+            assertEquals("s2s" to true, capturedModes[1])
         } finally {
-            micCh.close()
             remoteCh.close()
-            pipe.stop()
             remotePipe.stop()
-            scope.cancel()
-        }
-    }
-
-    /** Audit 4.0 A01：双机自测开启时，即使处于 PASSTHROUGH 原声直通，未按住「我发言」也绝不漏麦。 */
-    @Test
-    fun audit4_A01_selfTestBlocksPassthroughWhenNotHoldingPtt() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val settingsFlow = MutableStateFlow(
-            PhantomSettings(
-                sceneMode = SceneMode.TRANSLATE,
-                remoteListenEnabled = true,
-                translateSelfTestEnabled = true,
-            ),
-        )
-        val modeFlow = MutableStateFlow(VoiceMode.PASSTHROUGH)
-        val selfTestSpeakingFlow = MutableStateFlow(false)
-        val leaked16kBytes = AtomicInteger(0)
-
-        val pipe = VoiceChangerPipeline(
-            scope = scope,
-            settingsFlow = settingsFlow,
-            modeFlow = modeFlow,
-            selfTestUserSpeakingFlow = selfTestSpeakingFlow,
-            onInject24k = {},
-            onInject16k = { leaked16kBytes.addAndGet(it.size) },
-            onClearQueue = {},
-        )
-        val micCh = Channel<ByteArray>(capacity = 64)
-        pipe.start(micCh)
-        try {
-            val frame = ByteArray(640) { i -> if (i % 2 == 0) 0 else 10 }
-            repeat(6) { micCh.send(frame) }
-            delay(120L)
-            assertEquals("A01：自测未按住发言时原声直通不得透传 1 字节", 0, leaked16kBytes.get())
-
-            selfTestSpeakingFlow.value = true
-            repeat(3) { micCh.send(frame) }
-            withTimeout(1500L) {
-                while (leaked16kBytes.get() == 0) delay(15L)
-            }
-            assertTrue("按住发言时才允许输出", leaked16kBytes.get() > 0)
-        } finally {
-            micCh.close()
-            pipe.stop()
             scope.cancel()
         }
     }
@@ -1966,161 +1865,6 @@ class CoreIntegrationAndSecurityTest {
             pipe.onTargetRecordingChanged(recording = true, targetUid = 10100)
             delay(120L)
             assertEquals("A02：手动停止灌入后不得自动重发", afterManualCancel, injectedBytes.get())
-        } finally {
-            micCh.close()
-            pipe.stop()
-            scope.cancel()
-        }
-    }
-
-    /** Audit 4.0 A03：松手不依赖下一帧物理麦即可立即收尾；热开启双机自测会立即切断已打开的普通翻译回合。 */
-    @Test
-    fun audit4_A03_selfTestPttReleaseClosesImmediatelyAndHotEnableCutsOpenTurn() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val settingsFlow = MutableStateFlow(
-            PhantomSettings(
-                sceneMode = SceneMode.TRANSLATE,
-                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
-                remoteListenEnabled = true,
-                translateSelfTestEnabled = true,
-                endpointSilenceMs = 400,
-            ),
-        )
-        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
-        val selfTestSpeakingFlow = MutableStateFlow(false)
-        val sessionCount = AtomicInteger(0)
-        val session1Closed = CompletableDeferred<Unit>()
-        val session2Started = CompletableDeferred<Unit>()
-
-        val astEngine = object : RealtimeSpeechTranslationEngine {
-            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
-            override suspend fun runSession(
-                sourceLang: String,
-                targetLang: String,
-                audioFrames16k: ReceiveChannel<ByteArray>,
-                mode: String,
-                streamAudioChunks: Boolean,
-                onSourceSubtitle: (String) -> Unit,
-                onTranslatedSubtitle: (String) -> Unit,
-                onTranslatedAudio24k: (ByteArray) -> Unit,
-                onTranslatedAudioSentenceEnd: () -> Unit,
-            ) {
-                val idx = sessionCount.incrementAndGet()
-                if (idx == 2) session2Started.complete(Unit)
-                for (ignored in audioFrames16k) {
-                    // wait for channel close
-                }
-                if (idx == 1) session1Closed.complete(Unit)
-            }
-        }
-
-        val pipe = VoiceChangerPipeline(
-            scope = scope,
-            settingsFlow = settingsFlow,
-            modeFlow = modeFlow,
-            selfTestUserSpeakingFlow = selfTestSpeakingFlow,
-            onInject24k = {},
-            onInject16k = {},
-            onClearQueue = {},
-            liveInterpret2Engine = astEngine,
-        )
-        val micCh = Channel<ByteArray>(capacity = 64)
-        pipe.start(micCh)
-        try {
-            val speech = ByteArray(640) { i -> if (i % 2 == 0) 0 else 10 }
-            // 第 1 次按住发言 -> 打开会话 1
-            selfTestSpeakingFlow.value = true
-            repeat(5) { micCh.send(speech) }
-            withTimeout(1500L) {
-                while (sessionCount.get() < 1) delay(10L)
-            }
-            // 松手且不再送任何新麦克风帧：会话 1 仍必须立即收尾关闭
-            selfTestSpeakingFlow.value = false
-            withTimeout(1500L) { session1Closed.await() }
-
-            // 紧接着第 2 次按住发言：应开启独立会话 2，而不是黏进会话 1
-            selfTestSpeakingFlow.value = true
-            repeat(5) { micCh.send(speech) }
-            withTimeout(1500L) { session2Started.await() }
-            assertEquals(2, sessionCount.get())
-
-            // 切回普通实时翻译并打开一个进行中的回合 -> 热开启双机自测必须立即切断该回合
-            selfTestSpeakingFlow.value = false
-            settingsFlow.value = settingsFlow.value.copy(translateSelfTestEnabled = false)
-            delay(60L)
-            val beforeNormal = sessionCount.get()
-            repeat(5) { micCh.send(speech) }
-            withTimeout(1500L) {
-                while (sessionCount.get() <= beforeNormal) delay(10L)
-            }
-            settingsFlow.value = settingsFlow.value.copy(translateSelfTestEnabled = true)
-            delay(100L)
-            assertFalse("A03：热开启双机自测后活跃 ASR 态应立即清空", pipe.metrics.value.asrActive)
-        } finally {
-            micCh.close()
-            pipe.stop()
-            scope.cancel()
-        }
-    }
-
-    /** Audit 4.0 A05：双机自测按住发言期间，不受对方刚说完的 350ms 外放回声高门限影响，轻声短句不漏收。 */
-    @Test
-    fun audit4_A05_selfTestQuietSpeechNotBlockedByRecentRemoteEchoTail() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val settingsFlow = MutableStateFlow(
-            PhantomSettings(
-                sceneMode = SceneMode.TRANSLATE,
-                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
-                remoteListenEnabled = true,
-                translateSelfTestEnabled = true,
-                vadRmsThreshold = 320,
-            ),
-        )
-        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
-        val selfTestSpeakingFlow = MutableStateFlow(true)
-        val started = CompletableDeferred<Unit>()
-
-        val astEngine = object : RealtimeSpeechTranslationEngine {
-            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
-            override suspend fun runSession(
-                sourceLang: String,
-                targetLang: String,
-                audioFrames16k: ReceiveChannel<ByteArray>,
-                mode: String,
-                streamAudioChunks: Boolean,
-                onSourceSubtitle: (String) -> Unit,
-                onTranslatedSubtitle: (String) -> Unit,
-                onTranslatedAudio24k: (ByteArray) -> Unit,
-                onTranslatedAudioSentenceEnd: () -> Unit,
-            ) {
-                started.complete(Unit)
-                for (ignored in audioFrames16k) {
-                    // consume
-                }
-            }
-        }
-
-        val pipe = VoiceChangerPipeline(
-            scope = scope,
-            settingsFlow = settingsFlow,
-            modeFlow = modeFlow,
-            headsetConnectedFlow = MutableStateFlow(false),
-            selfTestUserSpeakingFlow = selfTestSpeakingFlow,
-            isRemoteSpeaking = { true }, // 模拟对方刚播完 350ms 内
-            onInject24k = {},
-            onInject16k = {},
-            onClearQueue = {},
-            liveInterpret2Engine = astEngine,
-        )
-        val micCh = Channel<ByteArray>(capacity = 32)
-        pipe.start(micCh)
-        try {
-            // 构造 RMS ≈ 420 的轻声短句（高于 320 但低于被抬高后的 580）
-            val quietSpeech = ByteArray(640) { i ->
-                if (i % 2 == 0) (420 and 0xFF).toByte() else ((420 shr 8) and 0xFF).toByte()
-            }
-            repeat(5) { micCh.send(quietSpeech) }
-            withTimeout(1500L) { started.await() }
         } finally {
             micCh.close()
             pipe.stop()
@@ -2337,6 +2081,78 @@ class CoreIntegrationAndSecurityTest {
         } finally {
             micCh.close()
             pipe.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun remoteAst2SwitchesBetweenS2sAndS2tByDubbingAndHeadsetState() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val headsetConnected = AtomicBoolean(true)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                remoteListenEnabled = true,
+                remoteVoiceDubbingEnabled = true,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2-key"),
+                endpointSilenceMs = 200,
+            ),
+        )
+        val observedModes = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val turn1Done = CompletableDeferred<Unit>()
+        val turn2Done = CompletableDeferred<Unit>()
+        val turnCounter = AtomicInteger(0)
+
+        val fakeAst2 = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                val n = turnCounter.incrementAndGet()
+                observedModes.add(mode to streamAudioChunks)
+                for (ignored in audioFrames16k) {
+                    // consume until silence closes turn
+                }
+                onSourceSubtitle("turn $n")
+                onTranslatedSubtitle("第${n}句")
+                onTranslatedAudioSentenceEnd()
+                if (n == 1) turn1Done.complete(Unit) else turn2Done.complete(Unit)
+            }
+        }
+
+        val remotePipe = RemoteTranslationPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            isHeadsetConnected = { headsetConnected.get() },
+            liveInterpret2Engine = fakeAst2,
+        )
+        val remoteCh = Channel<ByteArray>(capacity = 256)
+        remotePipe.start(remoteCh)
+        try {
+            // 1. 戴耳机 + 翻译对方声音开 -> 自动走 s2s + streamAudioChunks=true
+            repeat(5) { remoteCh.send(pcm16Frame(350)) }
+            repeat(35) { remoteCh.send(pcm16Frame(0)) }
+            withTimeout(3000L) { turn1Done.await() }
+            assertEquals("s2s" to true, observedModes[0])
+
+            // 2. 拔掉耳机后下一回合立刻降级为 s2t + streamAudioChunks=false（绝不走语音播报外放）
+            headsetConnected.set(false)
+            repeat(5) { remoteCh.send(pcm16Frame(350)) }
+            repeat(35) { remoteCh.send(pcm16Frame(0)) }
+            withTimeout(3000L) { turn2Done.await() }
+            assertEquals("s2t" to false, observedModes[1])
+        } finally {
+            remoteCh.close()
+            remotePipe.stop()
             scope.cancel()
         }
     }

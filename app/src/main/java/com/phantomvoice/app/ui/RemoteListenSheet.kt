@@ -53,7 +53,7 @@ import com.phantomvoice.app.translation.TranslationLanguages
 /**
  * 暖纸编辑风「听对方」专属配置抽屉：
  * - 基于 EditorialBottomSheetOverlay，无多余关闭按钮，1:1 跟手下滑收起；
- * - 集中收纳翻译方向、悬浮字幕开关与定位、双机自测以及对方实时双语/异常状态，
+ * - 集中收纳翻译方向、翻译对方声音、悬浮字幕开关与定位以及对方实时双语/异常状态，
  *   让主屏保持「我说给对方 + 听对方 + AI 声线」三卡一屏完整展示、零拦腰截断。
  */
 @Composable
@@ -61,18 +61,20 @@ internal fun RemoteListenSheetOverlay(
     visible: Boolean,
     settings: PhantomSettings,
     runtime: RuntimeSnapshot,
+    headsetConnected: Boolean,
     onToggleRemoteListen: () -> Unit,
     onPickRemoteSourceLang: () -> Unit,
     onPickRemoteTargetLang: () -> Unit,
+    onToggleRemoteVoiceDubbing: () -> Unit,
     onToggleSubtitleOverlay: () -> Unit,
     onToggleSubtitleLock: () -> Unit,
-    onToggleSelfTest: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val remoteOn = settings.remoteListenEnabled
+    val dubbingOn = settings.remoteVoiceDubbingEnabled
     val subtitleOverlayOn = settings.remoteSubtitleOverlayEnabled
-    val selfTestOn = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
+    val canEnableDubbing = HeadsetAudioGuard.canEnableRemoteVoiceDubbing(headsetConnected)
     val unlocked = !settings.subtitleOverlayTouchLocked
 
     val (effRemoteSrc, effRemoteTgt) = remember(
@@ -255,12 +257,56 @@ internal fun RemoteListenSheetOverlay(
 
         Spacer(Modifier.height(10.dp))
 
-        // 区块 2：悬浮双语字幕（始终无损保留对方原声与游戏音效，支持独立开关与自由拖动）
+        // 区块 2：翻译对方声音（彻底静音所选拾音轨原声，直接听译文）+ 悬浮双语字幕（完全独立可关）
         PaperCard(contentPadding = PaddingValues(horizontal = 15.dp, vertical = 12.dp)) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "翻译对方声音",
+                            color = if (remoteOn && dubbingOn) Terracotta else InkMain,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = when {
+                                !remoteOn && dubbingOn -> "开启上方「听对方」后生效 · 静音所选轨原声并播报译文"
+                                dubbingOn -> "已静音所选拾音轨原声，直接听译文（游戏音效默认保留）"
+                                !canEnableDubbing -> "佩戴耳机后可开启 · 彻底静音对方原声并播报译文"
+                                else -> "彻底静音对方原声，直接听译文（游戏音效默认保留）"
+                            },
+                            color = InkFaint,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Switch(
+                        checked = dubbingOn,
+                        onCheckedChange = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleRemoteVoiceDubbing()
+                        },
+                        colors = warmSwitchColors(),
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
                 val canAdjustSubtitle = runtime.runState == EngineRunState.RUNNING && remoteOn && subtitleOverlayOn
                 val effectiveUnlocked = unlocked && canAdjustSubtitle
                 Row(
@@ -282,9 +328,10 @@ internal fun RemoteListenSheetOverlay(
                         )
                         Text(
                             text = when {
+                                !subtitleOverlayOn && remoteOn && dubbingOn -> "已关闭，纯听译文语音（可在本页查看文字）"
                                 !subtitleOverlayOn -> "已关闭，保留对方原声（可在本页查看译文）"
                                 effectiveUnlocked -> "拖动屏幕字幕条，点锁定完成"
-                                else -> "保留对方原声，屏幕上显示实时双语字幕"
+                                else -> "屏幕上显示对方实时双语字幕"
                             },
                             color = InkFaint,
                             fontSize = 11.sp,
@@ -428,51 +475,6 @@ internal fun RemoteListenSheetOverlay(
                 }
             }
         }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // 区块 4（独立不置灰）：单人双机自测模式（半双工防串音，一键开启自动联动听对方，停机自动关闭）
-        PaperCard(contentPadding = PaddingValues(horizontal = 15.dp, vertical = 12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = "双机自测模式",
-                        color = if (selfTestOn) Terracotta else InkMain,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = if (selfTestOn) {
-                            "按住主屏「我发言」，松手自动听另一部手机"
-                        } else {
-                            "一个人用两部手机在身边测试时开启"
-                        },
-                        color = InkFaint,
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Switch(
-                    checked = selfTestOn,
-                    onCheckedChange = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onToggleSelfTest()
-                    },
-                    colors = warmSwitchColors(),
-                )
-            }
         }
 
         Spacer(Modifier.height(22.dp))
