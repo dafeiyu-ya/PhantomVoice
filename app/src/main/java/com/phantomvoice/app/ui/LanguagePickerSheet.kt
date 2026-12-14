@@ -149,7 +149,12 @@ internal fun LanguagePickerSheetOverlay(
                             color = if (selected) Terracotta.copy(alpha = 0.55f) else Hairline,
                             shape = RoundedCornerShape(13.dp),
                         )
-                        .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.78f) {
+                        .warmTapClickable(
+                            enabled = visible,
+                            pressedScale = 0.96f,
+                            pressedAlpha = 0.78f,
+                        ) {
+                            if (!visible) return@warmTapClickable
                             onSelect(lang.code)
                             onDismiss()
                         }
@@ -179,7 +184,7 @@ internal fun LanguagePickerSheetOverlay(
                     }
                     Text(
                         text = lang.nativeName,
-                        color = InkFaint,
+                        color = InkSub,
                         fontSize = 10.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

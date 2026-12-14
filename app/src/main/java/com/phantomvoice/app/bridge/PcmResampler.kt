@@ -88,25 +88,62 @@ class PcmUpsamplerTo48kStereo {
 
 /**
  * 轻量抗混叠降采样器：将白名单目标 App 捕获的 48kHz STEREO PCM16 降采样为 16kHz MONO PCM16LE（3:1 均值抽取）。
+ * 内置 0..5 shorts 跨块进位缓冲，确保任意拆块边界与整块输入输出完全等价、不丢样本也不错位左右声道。
  */
 class PcmDownsamplerTo16kMono {
+    private val carry = ShortArray(6)
+    private var carryLen = 0
+
+    fun reset() {
+        carryLen = 0
+    }
+
     fun stereo48kToMono16kLe(src: ShortArray, lengthShorts: Int = src.size): ByteArray {
+        val len = lengthShorts.coerceIn(0, src.size)
+        if (len <= 0) return ByteArray(0)
         // 每 3 个立体声帧（6 shorts @ 48kHz）合并输出 1 个单声道样本（2 bytes @ 16kHz）
-        val outSamples = lengthShorts / 6
-        if (outSamples <= 0) return ByteArray(0)
+        val totalShorts = carryLen + len
+        if (totalShorts < 6) {
+            System.arraycopy(src, 0, carry, carryLen, len)
+            carryLen = totalShorts
+            return ByteArray(0)
+        }
+        val outSamples = totalShorts / 6
+        val rem = totalShorts % 6
         val out = ByteArray(outSamples * 2)
-        var srcIdx = 0
         var outIdx = 0
-        for (i in 0 until outSamples) {
-            val s0 = (src[srcIdx].toInt() + src[srcIdx + 1].toInt()) shr 1
-            val s1 = (src[srcIdx + 2].toInt() + src[srcIdx + 3].toInt()) shr 1
-            val s2 = (src[srcIdx + 4].toInt() + src[srcIdx + 5].toInt()) shr 1
-            val avg = ((s0 + s1 + s2) / 3).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+        var srcIdx = 0
+
+        if (carryLen > 0) {
+            val need = 6 - carryLen
+            System.arraycopy(src, 0, carry, carryLen, need)
+            srcIdx = need
+            carryLen = 0
+            val avg = mixSixShorts(carry, 0)
+            out[outIdx++] = (avg and 0xFF).toByte()
+            out[outIdx++] = ((avg ushr 8) and 0xFF).toByte()
+        }
+
+        val fullEnd = len - rem
+        while (srcIdx + 6 <= fullEnd) {
+            val avg = mixSixShorts(src, srcIdx)
             out[outIdx++] = (avg and 0xFF).toByte()
             out[outIdx++] = ((avg ushr 8) and 0xFF).toByte()
             srcIdx += 6
         }
+
+        if (rem > 0) {
+            System.arraycopy(src, srcIdx, carry, 0, rem)
+            carryLen = rem
+        }
         return out
+    }
+
+    private fun mixSixShorts(buf: ShortArray, idx: Int): Int {
+        val s0 = (buf[idx].toInt() + buf[idx + 1].toInt()) shr 1
+        val s1 = (buf[idx + 2].toInt() + buf[idx + 3].toInt()) shr 1
+        val s2 = (buf[idx + 4].toInt() + buf[idx + 5].toInt()) shr 1
+        return ((s0 + s1 + s2) / 3).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
     }
 }
 

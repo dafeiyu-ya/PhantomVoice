@@ -2,9 +2,11 @@ package com.phantomvoice.app.ui
 
 import android.annotation.SuppressLint
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.PersistableBundle
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -59,7 +61,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -108,6 +114,8 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun SettingsTab(
     settings: PhantomSettings,
+    settingsCorrupted: Boolean,
+    isTabVisible: Boolean,
     runtime: RuntimeSnapshot,
     shizukuStatus: ShizukuStatus,
     mcpRuntime: McpRuntimeSnapshot,
@@ -121,6 +129,7 @@ internal fun SettingsTab(
     hasBatteryWhitelist: Boolean,
     initialExpandDiagnostics: Boolean,
     onUpdate: ((PhantomSettings) -> PhantomSettings) -> Unit,
+    onResetCorruptedSettings: () -> Unit,
     onSwitchBackendMode: (BridgeBackendMode) -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
@@ -128,21 +137,41 @@ internal fun SettingsTab(
     onToggleMcp: (Boolean) -> Unit,
     onRegenerateMcpToken: () -> Unit,
     onUpdateMcpPort: (Int) -> Unit,
-    onTestPreview: () -> Unit,
-    onTestTranslation: () -> Unit,
-    onTestLiveInterpret2: () -> Unit,
+    onTestPreview: (apiKeyOverride: String) -> Unit,
+    onTestTranslation: (apiKeyOverride: String, modelOverride: String) -> Unit,
+    onTestLiveInterpret2: (astApiKeyOverride: String, asrApiKeyOverride: String) -> Unit,
     onOpenManual: () -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val isApiConfigured = settings.effectiveAsrConfig().isConfigured() && settings.effectiveTtsConfig().isConfigured()
     val isTranslationConfigured = settings.isActiveTranslationConfigured()
 
+    // V4.1：密钥与模型输入框持有本地即时编辑态，消除异步 DataStore 写回导致的跳光标与粘贴后点测试读旧值
+    var asrKeyInput by remember { mutableStateOf(settings.doubaoAsr.apiKey) }
+    var arkKeyInput by remember { mutableStateOf(settings.arkTranslation.apiKey) }
+    var arkModelInput by remember { mutableStateOf(settings.arkTranslation.model) }
+    var ast2KeyInput by remember { mutableStateOf(settings.liveInterpret2.apiKey) }
+    LaunchedEffect(settings.doubaoAsr.apiKey) {
+        if (asrKeyInput != settings.doubaoAsr.apiKey) asrKeyInput = settings.doubaoAsr.apiKey
+    }
+    LaunchedEffect(settings.arkTranslation.apiKey) {
+        if (arkKeyInput != settings.arkTranslation.apiKey) arkKeyInput = settings.arkTranslation.apiKey
+    }
+    LaunchedEffect(settings.arkTranslation.model) {
+        if (arkModelInput != settings.arkTranslation.model) arkModelInput = settings.arkTranslation.model
+    }
+    LaunchedEffect(settings.liveInterpret2.apiKey) {
+        if (ast2KeyInput != settings.liveInterpret2.apiKey) ast2KeyInput = settings.liveInterpret2.apiKey
+    }
+
     // 仅在首次进入时决定默认折叠态，避免用户输入第 1 个字符时卡片突然自动合上
     var acousticsExpanded by remember { mutableStateOf(false) }
     var apiExpanded by remember { mutableStateOf(!isApiConfigured) }
     var arkExpanded by remember { mutableStateOf(false) }
+    var confirmResetCorrupted by remember { mutableStateOf(false) }
 
     val scrollState = rememberScrollState()
     // 仅在用户手指真实拖拽滚动时收起键盘；绝不误拦截输入法弹出时 Compose 自动 BringIntoView 滚屏！
@@ -160,6 +189,40 @@ internal fun SettingsTab(
     var mcpExpanded by remember(settings.mcpServerEnabled) { mutableStateOf(settings.mcpServerEnabled) }
     var showMcpToken by remember { mutableStateOf(false) }
     var editingPort by remember { mutableStateOf(false) }
+
+    // U02：切离设置页、App 退后台或折叠卡片时自动恢复遮挡所有已展开的密钥与 MCP Token
+    LaunchedEffect(isTabVisible) {
+        if (!isTabVisible) {
+            showAsrKey = false
+            showArkKey = false
+            showAst2Key = false
+            showMcpToken = false
+        }
+    }
+    LaunchedEffect(apiExpanded) {
+        if (!apiExpanded) showAsrKey = false
+    }
+    LaunchedEffect(arkExpanded) {
+        if (!arkExpanded) {
+            showArkKey = false
+            showAst2Key = false
+        }
+    }
+    LaunchedEffect(mcpExpanded) {
+        if (!mcpExpanded) showMcpToken = false
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                showAsrKey = false
+                showArkKey = false
+                showAst2Key = false
+                showMcpToken = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var portDraft by remember(settings.mcpServerPort) { mutableStateOf(settings.mcpServerPort.toString()) }
     var copiedHint by remember { mutableStateOf("") }
     var aboutCopiedHint by remember { mutableStateOf("") }
@@ -190,9 +253,16 @@ internal fun SettingsTab(
         }
     }
 
-    fun copyToClipboard(label: String, text: String, hint: String) {
+    fun copyToClipboard(label: String, text: String, hint: String, sensitive: Boolean = false) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        val clip = ClipData.newPlainText(label, text).apply {
+            if (sensitive) {
+                description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+        }
+        cm.setPrimaryClip(clip)
         copiedHint = hint
     }
 
@@ -253,6 +323,56 @@ internal fun SettingsTab(
             .padding(horizontal = PageHorizontalPadding, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
+        // C03：本地配置文件损坏不可读时显式警示并阻断假保存，仅在用户二次确认后重置为干净默认配置
+        if (settingsCorrupted) {
+            PaperCard(
+                contentPadding = PaddingValues(16.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "本地配置文件异常，已保护原数据未覆写",
+                        color = Rust,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "当前展示的是内存默认配置，新修改暂不会落盘。若无需手动抢救原文件，请点击下方确认恢复默认配置后再重新填写。",
+                        color = InkSub,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    if (!confirmResetCorrupted) {
+                        OutlinedButton(
+                            onClick = { confirmResetCorrupted = true },
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(0.8.dp, Rust.copy(alpha = 0.6f)),
+                        ) {
+                            Text("恢复默认配置…", color = Rust, fontSize = 12.5.sp)
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = {
+                                    confirmResetCorrupted = false
+                                    onResetCorruptedSettings()
+                                },
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Rust, contentColor = PaperSheet),
+                            ) {
+                                Text("确认清空并重置", fontSize = 12.5.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { confirmResetCorrupted = false },
+                                shape = RoundedCornerShape(18.dp),
+                            ) {
+                                Text("取消", color = InkSub, fontSize = 12.5.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 01 · 运行模式与浮窗
         Column {
             SectionEyebrow("01 · 运行模式与浮窗")
@@ -932,7 +1052,7 @@ internal fun SettingsTab(
                             )
                             Text(
                                 text = if (apiExpanded) "流式语音识别 ASR + 豆包语音合成 3.0（Seed TTS 3.0）" else "点击展开修改 API Key 或试听连通性",
-                                color = InkFaint,
+                                color = InkSub,
                                 fontSize = 11.5.sp,
                             )
                         }
@@ -956,8 +1076,9 @@ internal fun SettingsTab(
 
                         @Suppress("DEPRECATION")
                         OutlinedTextField(
-                            value = settings.doubaoAsr.apiKey,
+                            value = asrKeyInput,
                             onValueChange = { v ->
+                                asrKeyInput = v
                                 onUpdate {
                                     it.copy(
                                         doubaoAsr = it.doubaoAsr.copy(apiKey = v),
@@ -982,7 +1103,7 @@ internal fun SettingsTab(
                         )
 
                         Button(
-                            onClick = onTestPreview,
+                            onClick = { onTestPreview(asrKeyInput) },
                             enabled = !previewBusy,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(22.dp),
@@ -1152,8 +1273,9 @@ internal fun SettingsTab(
                         if (!isAst2Selected) {
                             @Suppress("DEPRECATION")
                             OutlinedTextField(
-                                value = settings.arkTranslation.apiKey,
+                                value = arkKeyInput,
                                 onValueChange = { v ->
+                                    arkKeyInput = v
                                     onUpdate {
                                         it.copy(arkTranslation = it.arkTranslation.copy(apiKey = v))
                                     }
@@ -1176,8 +1298,9 @@ internal fun SettingsTab(
                             )
 
                             OutlinedTextField(
-                                value = settings.arkTranslation.model,
+                                value = arkModelInput,
                                 onValueChange = { v ->
+                                    arkModelInput = v
                                     onUpdate {
                                         it.copy(arkTranslation = it.arkTranslation.copy(model = v))
                                     }
@@ -1191,7 +1314,7 @@ internal fun SettingsTab(
                             )
 
                             Button(
-                                onClick = onTestTranslation,
+                                onClick = { onTestTranslation(arkKeyInput, arkModelInput) },
                                 enabled = !translationTestBusy,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(22.dp),
@@ -1223,12 +1346,13 @@ internal fun SettingsTab(
                                 lineHeight = 16.sp,
                             )
                         } else {
-                            val reusingSharedKey = settings.liveInterpret2.apiKey.isBlank() &&
-                                settings.doubaoAsr.apiKey.isNotBlank()
+                            val reusingSharedKey = ast2KeyInput.isBlank() &&
+                                asrKeyInput.isNotBlank()
                             @Suppress("DEPRECATION")
                             OutlinedTextField(
-                                value = settings.liveInterpret2.apiKey,
+                                value = ast2KeyInput,
                                 onValueChange = { v ->
+                                    ast2KeyInput = v
                                     onUpdate {
                                         it.copy(liveInterpret2 = it.liveInterpret2.copy(apiKey = v))
                                     }
@@ -1283,7 +1407,7 @@ internal fun SettingsTab(
                             }
 
                             Button(
-                                onClick = onTestLiveInterpret2,
+                                onClick = { onTestLiveInterpret2(ast2KeyInput, asrKeyInput) },
                                 enabled = !liveInterpret2TestBusy,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(22.dp),
@@ -1540,6 +1664,7 @@ internal fun SettingsTab(
                                         maxLines = 1,
                                         softWrap = false,
                                         modifier = Modifier.warmTapClickable {
+                                            showMcpToken = false
                                             onRegenerateMcpToken()
                                             copiedHint = "已重置 Bearer Token"
                                         },
@@ -1564,7 +1689,12 @@ internal fun SettingsTab(
                                     label = "复制",
                                     enabled = token.isNotBlank(),
                                     onClick = {
-                                        copyToClipboard("PhantomVoice MCP Token", token, "已复制 Bearer Token")
+                                        copyToClipboard(
+                                            label = "PhantomVoice MCP Token",
+                                            text = token,
+                                            hint = "已复制 Bearer Token",
+                                            sensitive = true,
+                                        )
                                     },
                                 )
                             }

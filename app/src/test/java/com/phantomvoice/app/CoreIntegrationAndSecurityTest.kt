@@ -2156,4 +2156,176 @@ class CoreIntegrationAndSecurityTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun audit5_a01_b02_b03_c01_speakerOverrideOddPcmMuteRearmAndPreviewGuard() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                speakerId = "voice_A",
+                doubaoAsr = DoubaoEndpointConfig(apiKey = "fake-key"),
+            ),
+        )
+        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
+        val capturedSpeakers = CopyOnWriteArrayList<String>()
+        val emitOddBytes = AtomicBoolean(false)
+        val holdSynth = CompletableDeferred<Unit>()
+        val holdSynthActive = AtomicBoolean(false)
+        val injectedChunks = CopyOnWriteArrayList<ByteArray>()
+
+        val pipe = VoiceChangerPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = { injectedChunks.add(it) },
+            onInject16k = {},
+            onClearQueue = {},
+            ttsStreamOverride = { _, speakerId, _, onAudio24k ->
+                capturedSpeakers.add(speakerId)
+                if (holdSynthActive.get()) {
+                    holdSynth.await()
+                }
+                if (emitOddBytes.get()) {
+                    onAudio24k(ByteArray(4_801) { 3 })
+                } else {
+                    onAudio24k(ByteArray(4_800) { 2 })
+                }
+            },
+        )
+        val micCh = Channel<ByteArray>(capacity = 16)
+        pipe.start(micCh)
+        try {
+            // A01：即使 settingsFlow 仍滞留在 voice_A，带 speakerIdOverride="voice_B" 也必须精准使用 voice_B 并提交 READY
+            assertTrue(pipe.synthesizeTextClip("音色锁定测试", requestToken = "tok-a01", speakerIdOverride = "voice_B"))
+            withTimeout(2_000L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.READY) delay(15L)
+            }
+            assertEquals("voice_B", capturedSpeakers.last())
+            assertEquals("voice_B", pipe.metrics.value.stagedSpeakerId)
+
+            // B03：进入闭麦后撤销 READY，闭麦期间拒绝 rearmStagedClip()，解除闭麦后未经显式再备开麦输出 0
+            modeFlow.value = VoiceMode.MUTE
+            withTimeout(1_500L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.DONE) delay(15L)
+            }
+            assertFalse("B03：闭麦期间不得允许再备", pipe.rearmStagedClip())
+            assertEquals(StagedClipState.DONE, pipe.metrics.value.stagedState)
+
+            modeFlow.value = VoiceMode.AI_CHANGE
+            delay(50L)
+            pipe.onTargetRecordingChanged(recording = true, targetUid = 10501)
+            delay(80L)
+            assertEquals("B03：解除闭麦未显式再备时，目标开麦不得自动灌入旧稿", 0, injectedChunks.size)
+            assertTrue("解除闭麦后显式再备应成功", pipe.rearmStagedClip())
+            assertEquals(StagedClipState.READY, pipe.metrics.value.stagedState)
+
+            // C01：合成中禁止试听旧缓存
+            holdSynthActive.set(true)
+            assertTrue(pipe.synthesizeTextClip("新草稿合成中", requestToken = "tok-c01"))
+            withTimeout(1_000L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.SYNTHESIZING) delay(10L)
+            }
+            assertFalse("C01：合成中必须拒绝试听旧稿", pipe.previewStagedClip())
+            holdSynth.complete(Unit)
+            holdSynthActive.set(false)
+            withTimeout(2_000L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.READY) delay(15L)
+            }
+
+            // B02：总字节数为奇数的残缺 PCM16 不得提交 READY
+            emitOddBytes.set(true)
+            assertTrue(pipe.synthesizeTextClip("奇字节损坏测试", requestToken = "tok-b02"))
+            withTimeout(2_000L) {
+                while (pipe.metrics.value.stagedState == StagedClipState.SYNTHESIZING) delay(15L)
+            }
+            assertNotEquals("B02：奇字节残缺音频绝不能进入 READY", StagedClipState.READY, pipe.metrics.value.stagedState)
+            assertTrue(pipe.metrics.value.lastError.contains("字节未对齐"))
+        } finally {
+            if (!holdSynth.isCompleted) holdSynth.complete(Unit)
+            micCh.close()
+            pipe.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun audit5_a03_a04_a05_throwingTrackFactoryAndDubbingFallbackAndAst2Order() = runBlocking {
+        // A04：LocalMonitorPlayer 建轨抛 UnsupportedOperationException 不崩线程且去重触发 onPlaybackError
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.add(e) }
+        val errors = CopyOnWriteArrayList<String>()
+        val monitor = com.phantomvoice.app.engine.LocalMonitorPlayer(
+            onPlaybackError = { errors.add(it) },
+            trackFactory = { _, _, _ -> throw UnsupportedOperationException("simulated HAL reject") },
+        )
+        try {
+            monitor.write24kMono(ByteArray(4_800) { 5 })
+            withTimeout(1_500L) {
+                while (errors.isEmpty()) delay(20L)
+            }
+            assertTrue("A04：建轨抛异常不得从工作线程逃逸", uncaught.isEmpty())
+            assertTrue(errors.first().contains("初始化失败"))
+        } finally {
+            monitor.release()
+            Thread.setDefaultUncaughtExceptionHandler(prevHandler)
+        }
+
+        // A03：配音开启时，播放器建轨致命失败必须触发 onDubbingUnavailable 恢复原声
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val dubbingFallbackReasons = CopyOnWriteArrayList<String>()
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                remoteListenEnabled = true,
+                remoteVoiceDubbingEnabled = true,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2-key"),
+                endpointSilenceMs = 200,
+            ),
+        )
+        val ast2Once = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                for (ignored in audioFrames16k) {}
+                onTranslatedAudio24k(ByteArray(4_800) { 7 })
+                onTranslatedAudioSentenceEnd()
+            }
+        }
+        val remotePipe = RemoteTranslationPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            isHeadsetConnected = { true },
+            onDubbingUnavailable = { dubbingFallbackReasons.add(it) },
+            liveInterpret2Engine = ast2Once,
+            remotePlayerTrackFactory = { _, _, _ -> throw UnsupportedOperationException("speaker unavailable") },
+        )
+        val remoteCh = Channel<ByteArray>(capacity = 256)
+        remotePipe.start(remoteCh)
+        try {
+            repeat(5) { remoteCh.send(pcm16Frame(350)) }
+            repeat(35) { remoteCh.send(pcm16Frame(0)) }
+            withTimeout(3_000L) {
+                while (dubbingFallbackReasons.isEmpty()) delay(20L)
+            }
+            assertTrue("A03：配音播放建轨失败应触发原声恢复回调", dubbingFallbackReasons.isNotEmpty())
+            assertTrue(remotePipe.metrics.value.lastError.isNotBlank())
+        } finally {
+            remoteCh.close()
+            remotePipe.stop()
+            scope.cancel()
+        }
+    }
 }

@@ -140,6 +140,7 @@ class VoiceChangerPipeline(
     private val onClearQueue: () -> Unit,
     private val onStagedInjectComplete: () -> Unit = {},
     private val onMonitorUnsafeRoute: () -> Unit = {},
+    private val onMonitorPlaybackError: (String) -> Unit = {},
     private val translationEngine: TextTranslationEngine = VolcArkTranslationEngine { settingsFlow.value.arkTranslation },
     private val liveInterpret2Engine: RealtimeSpeechTranslationEngine = VolcLiveInterpret2Engine { settingsFlow.value.effectiveLiveInterpret2Config() },
     private val ttsStreamOverride: (suspend (com.phantomvoice.app.data.DoubaoEndpointConfig, String, String, suspend (ByteArray) -> Unit) -> Unit)? = null,
@@ -159,6 +160,7 @@ class VoiceChangerPipeline(
         isCommunicationMode = isCommunicationMode,
         requireHeadsetRoute = { settingsFlow.value.sceneMode != SceneMode.RECORD_SEND },
         onUnsafeRouteDetected = onMonitorUnsafeRoute,
+        onPlaybackError = onMonitorPlaybackError,
     )
     private val ttsPool = DoubaoTtsConnectionPool()
     private var mainJob: Job? = null
@@ -1204,8 +1206,16 @@ class VoiceChangerPipeline(
         restoreStableStagedState()
     }
 
-    /** 文字直转语音条（或对识别文本改字后重新合成），可直接用于微信语音条灌入，也供 MCP `speak_text` 复用。 */
-    fun synthesizeTextClip(text: String, requestToken: String = "") {
+    /**
+     * 文字直转语音条（或对识别文本改字后重新合成），可直接用于微信语音条灌入，也供 MCP `speak_text` 复用。
+     * A01：支持携带不可变 [speakerIdOverride] 直接绑定目标音色，彻底消除异步设置同步延迟导致错音色提交 READY 的竞态。
+     * @return 是否已被管线正式受理进入 SYNTHESIZING（供文字浮卡 B04 判断能否安全清空草稿）。
+     */
+    fun synthesizeTextClip(
+        text: String,
+        requestToken: String = "",
+        speakerIdOverride: String? = null,
+    ): Boolean {
         val reqSeq = stagedRequestSeqCounter.incrementAndGet()
         val normToken = requestToken.trim()
         // 接受替换意图即先同步解除旧语音条 READY 自动发送态，杜绝校验早退或启动窗口内误发旧稿（修复 A01）
@@ -1213,16 +1223,19 @@ class VoiceChangerPipeline(
         val cleaned = text.trim()
         if (cleaned.isEmpty()) {
             settleStagedFailure(reqSeq, "请输入要合成的文字")
-            return
+            return false
         }
-        val ttsConfig = settingsFlow.value.effectiveTtsConfig()
+        val baseSettings = settingsFlow.value
+        val normSpeaker = speakerIdOverride?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveSettings = if (normSpeaker != null) baseSettings.copy(speakerId = normSpeaker) else baseSettings
+        val ttsConfig = effectiveSettings.effectiveTtsConfig()
         if (!ttsConfig.isConfigured() && ttsStreamOverride == null) {
             settleStagedFailure(reqSeq, "请先在「设置 → 豆包语音服务」填入火山引擎 API Key")
-            return
+            return false
         }
         val synthJob: Job
         synchronized(stagedLock) {
-            if (activeStagedOwnerSeq != reqSeq) return
+            if (activeStagedOwnerSeq != reqSeq) return false
             _metrics.update {
                 it.copy(
                     stagedState = StagedClipState.SYNTHESIZING,
@@ -1236,22 +1249,24 @@ class VoiceChangerPipeline(
                 )
             }
             synthJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                synthesizeAndStageLocked(cleaned, reqSeq)
+                synthesizeAndStageLocked(cleaned, reqSeq, normSpeaker)
             }
             stagedJob = synthJob
         }
         synthJob.start()
+        return true
     }
 
-    /** 仅在本地耳机/扬声器平滑试听当前缓存好的变声片段，不向目标 App 灌入（录音或灌入期间禁止试听防串音自激）。 */
-    fun previewStagedClip() {
+    /** 仅在本地耳机/扬声器平滑试听当前缓存好的变声片段，不向目标 App 灌入（仅 READY/DONE 允许试听，防录制/灌入串音或合成中错播旧稿）。 */
+    fun previewStagedClip(): Boolean {
         val clip: StagedClip
         val player: SmoothPreviewPlayer
         val previewJob: Job
         synchronized(stagedLock) {
             val curState = _metrics.value.stagedState
-            if (curState == StagedClipState.RECORDING || curState == StagedClipState.INJECTING) return
-            clip = stagedClip ?: return
+            val existing = stagedClip
+            if (!canPreviewStagedClip(curState, existing != null)) return false
+            clip = existing ?: return false
             stagedPreviewPlayer?.stopImmediately()
             stagedPreviewPlayer = null
             stagedPreviewJob?.cancel()
@@ -1273,11 +1288,15 @@ class VoiceChangerPipeline(
             stagedPreviewJob = previewJob
         }
         previewJob.start()
+        return true
     }
 
-    /** 将已保留/灌完（DONE）的缓存片段重新置为 READY；若无片段或正处于录制/合成/灌入则拒绝并返回 false（修复 A03/E01）。 */
+    /** 将已保留/灌完（DONE）的缓存片段重新置为 READY；仅在 RECORD_SEND + AI_CHANGE 且空闲（非录制/合成/灌入）时允许（修复 B03）。 */
     fun rearmStagedClip(): Boolean {
         synchronized(stagedLock) {
+            if (settingsFlow.value.sceneMode != SceneMode.RECORD_SEND || modeFlow.value != VoiceMode.AI_CHANGE) {
+                return false
+            }
             val clip = stagedClip ?: return false
             val curState = _metrics.value.stagedState
             if (curState == StagedClipState.RECORDING ||
@@ -1453,7 +1472,8 @@ class VoiceChangerPipeline(
                     }
                     onStagedInjectComplete()
                 } catch (ce: CancellationException) {
-                    onClearQueue()
+                    // A06：取消发起方（stopInjectStagedClip / clearStagedClip / disarm）已同步发出 CLEAR 屏障，
+                    // 此处不再重复异步清队，防止迟到 CLEAR 误清紧随其后的下一条语音首帧
                     monitorPlayer.flush()
                     throw ce
                 } finally {
@@ -1577,10 +1597,19 @@ class VoiceChangerPipeline(
         }
     }
 
-    private suspend fun synthesizeAndStageLocked(text: String, reqSeq: Long) {
-        val settings = settingsFlow.value
-        val ttsConfig = settings.effectiveTtsConfig()
-        val speakerId = settings.speakerId
+    private suspend fun synthesizeAndStageLocked(
+        text: String,
+        reqSeq: Long,
+        speakerIdOverride: String? = null,
+    ) {
+        val baseSettings = settingsFlow.value
+        val effectiveSettings = if (!speakerIdOverride.isNullOrBlank()) {
+            baseSettings.copy(speakerId = speakerIdOverride.trim())
+        } else {
+            baseSettings
+        }
+        val ttsConfig = effectiveSettings.effectiveTtsConfig()
+        val speakerId = effectiveSettings.speakerId
         val startAt = System.currentTimeMillis()
         var firstChunkMs = 0L
         var overflowed = false
@@ -1627,6 +1656,10 @@ class VoiceChangerPipeline(
             val pcm = buffer.toByteArray()
             if (pcm.isEmpty()) {
                 settleStagedFailure(reqSeq, "豆包未返回音频，请核对音色 ID")
+                return
+            }
+            if (pcm.size < 2 || (pcm.size and 1) != 0) {
+                settleStagedFailure(reqSeq, "豆包返回音频分片不完整（字节未对齐），请重试")
                 return
             }
             val durationMs = (pcm.size.toLong() * 1000L / PCM_24K_BYTES_PER_SEC).toInt().coerceAtLeast(100)
@@ -2206,5 +2239,9 @@ class VoiceChangerPipeline(
         /** R06/B01：后句已在排队时，对卡死不完整旧流每 250ms 轮询并最多等待 2.5s，避免旧流卡死阻塞新句播放。 */
         private const val LIVE_STALL_POLL_STEP_MS = 250L
         private const val LIVE_STALLED_TURN_TIMEOUT_MS = 2_500L
+
+        /** C01：统一试听许可——仅当有缓存且处于 READY / DONE 稳定态时允许试听（防录制/灌入串音或合成中误播旧稿）。 */
+        fun canPreviewStagedClip(state: StagedClipState, hasClip: Boolean): Boolean =
+            hasClip && (state == StagedClipState.READY || state == StagedClipState.DONE)
     }
 }

@@ -147,7 +147,7 @@ object TranslationLanguages {
 
     /**
      * 解析独立「听对方字幕」的生效语种对（与「我说给对方」完全解耦，互不乱反转）：
-     * - [TranslationEngineType.ARK_SEED_TRANSLATION]：完整支持 `auto` 多语自动识别（英/日/韩/俄混排全译为所选目标语），也支持手动指定具体语种；
+     * - [TranslationEngineType.ARK_SEED_TRANSLATION]：支持 `auto` 自动识别（中英流式直识；日/韩/俄等其他外语推荐手动选择以走定向多语识别），也支持手动指定全部 14 语种；
      * - [TranslationEngineType.LIVE_INTERPRET_2]：官方有限支持 `auto -> zh/en`，其他目标语自动回落具体源语种，且至少一侧为中文或英语。
      */
     fun resolveRemotePair(

@@ -38,6 +38,7 @@ import com.phantomvoice.app.data.SettingsStore
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.engine.HeadsetAudioGuard
 import com.phantomvoice.app.engine.HostMicCapture
+import com.phantomvoice.app.engine.PipelineMetrics
 import com.phantomvoice.app.engine.RemoteTranslationPipeline
 import com.phantomvoice.app.engine.StagedClipState
 import com.phantomvoice.app.engine.VoiceChangerPipeline
@@ -118,6 +119,9 @@ class VoiceChangerService : Service() {
 
     @Volatile
     private var activeMuteOriginalRemote: Boolean = false
+
+    @Volatile
+    private var pendingRemotePolicyRev: Long = 0L
 
     @Volatile
     private var lastNotificationKey: String = ""
@@ -290,9 +294,9 @@ class VoiceChangerService : Service() {
             val tracks = latest.effectiveRemoteCaptureTracks()
             val wantMute = HeadsetAudioGuard.shouldMuteOriginalRemote(latest, refreshHeadsetStateNow())
             if (tracks == activeRemoteCaptureTracks && wantMute == activeMuteOriginalRemote) return@launch
-            val ok = withContext(Dispatchers.IO) {
-                host.reconfigureRemotePolicy(tracks.map { it.audioUsage }, wantMute)
-            }
+            // A02：递增策略版本号并经单写者零阻塞入队（无 IO 取消漏发撤销帧、无旧去重缓存吞重试）
+            val nextRev = ++pendingRemotePolicyRev
+            val ok = host.reconfigureRemotePolicy(tracks.map { it.audioUsage }, wantMute, policyRev = nextRev)
             if (ok && myGen == launchGeneration && bridgeHost === host) {
                 activeRemoteCaptureTracks = tracks
                 activeMuteOriginalRemote = wantMute
@@ -318,6 +322,10 @@ class VoiceChangerService : Service() {
             return START_NOT_STICKY
         }
         if (action != null && action != ACTION_START && !foregroundActive) {
+            if (action == ACTION_SYNTHESIZE_TEXT) {
+                val reqToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
+                PhantomRuntimeHub.reportSynthesizeTokenResult(reqToken, accepted = false)
+            }
             cancelNotification()
             stopSelf()
             return START_NOT_STICKY
@@ -354,12 +362,20 @@ class VoiceChangerService : Service() {
             ACTION_SYNTHESIZE_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 val reqToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
-                if (text.isNotBlank() &&
+                val speakerOverride = intent.getStringExtra(EXTRA_SPEAKER_ID)
+                val accepted = if (text.isNotBlank() &&
                     settingsState.value.sceneMode == SceneMode.RECORD_SEND &&
                     modeState.value == VoiceMode.AI_CHANGE
                 ) {
-                    pipeline?.synthesizeTextClip(text, reqToken)
+                    pipeline?.synthesizeTextClip(
+                        text = text,
+                        requestToken = reqToken,
+                        speakerIdOverride = speakerOverride,
+                    ) == true
+                } else {
+                    false
                 }
+                PhantomRuntimeHub.reportSynthesizeTokenResult(reqToken, accepted)
                 return START_STICKY
             }
             ACTION_PREVIEW_STAGED -> {
@@ -673,11 +689,16 @@ class VoiceChangerService : Service() {
     }
 
     private fun handleOverlayRecordSecondary() {
+        val snap = PhantomRuntimeHub.snapshot.value
         val pipe = pipeline ?: return
-        when (PhantomRuntimeHub.snapshot.value.metrics.stagedState) {
+        when (snap.metrics.stagedState) {
             StagedClipState.RECORDING -> pipe.cancelRecordOrInject()
             StagedClipState.READY -> pipe.startRecordClip()
-            StagedClipState.DONE -> pipe.rearmStagedClip()
+            StagedClipState.DONE -> {
+                if (snap.sceneMode == SceneMode.RECORD_SEND && snap.mode == VoiceMode.AI_CHANGE) {
+                    pipe.rearmStagedClip()
+                }
+            }
             else -> pipe.clearStagedClip()
         }
     }
@@ -912,6 +933,18 @@ class VoiceChangerService : Service() {
             }
 
             bridgeHost = host
+            pendingRemotePolicyRev = 0L
+            if (!host.isAlive) {
+                teardownBridgeAndPipeline(keepYieldState = false)
+                PhantomRuntimeHub.update {
+                    it.copy(
+                        runState = EngineRunState.ERROR,
+                        statusMessage = "音频桥子进程启动后意外退出，请重试",
+                    )
+                }
+                stopSelfSafely(keepErrorState = true)
+                return@launch
+            }
             runCatching { wakeLock?.acquire(4 * 60 * 60 * 1000L) }
 
             // Root 模式：等待子进程应用并发录音白名单（a11y + OPLUS）并注册 Mix 1 后再启动宿主物理麦，消除抢跑首帧静音竞态；
@@ -922,8 +955,20 @@ class VoiceChangerService : Service() {
                 withTimeoutOrNull(2_000L) {
                     host.telemetry.first { it.state == "running" || !host.isAlive }
                 }
-                if (myGen != launchGeneration || !userWantsRunning || yieldedForCall || !host.isAlive) {
+                if (myGen != launchGeneration || !userWantsRunning || yieldedForCall) {
                     teardownBridgeAndPipeline(keepYieldState = yieldedForCall)
+                    return@launch
+                }
+                // V3.4：子进程在等待就绪期间意外早退时明确进入 ERROR 并停服，杜绝永久卡死在 STARTING
+                if (!host.isAlive) {
+                    teardownBridgeAndPipeline(keepYieldState = false)
+                    PhantomRuntimeHub.update {
+                        it.copy(
+                            runState = EngineRunState.ERROR,
+                            statusMessage = "音频桥子进程启动后意外退出，请检查 Root 权限后重试",
+                        )
+                    }
+                    stopSelfSafely(keepErrorState = true)
                     return@launch
                 }
                 lateinit var localMicRef: HostMicCapture
@@ -993,7 +1038,7 @@ class VoiceChangerService : Service() {
                     updateNotification()
                 }
             }
-            val handleRemoteUnsafeActualRoute: () -> Unit = {
+            val disableRemoteDubbingAndRestoreOriginal: (String, String?) -> Unit = { statusNotice, remoteErrNotice ->
                 mainHandler.post {
                     if (myGen != launchGeneration) return@post
                     val cur = settingsState.value
@@ -1017,9 +1062,39 @@ class VoiceChangerService : Service() {
                         }
                     }
                     PhantomRuntimeHub.update {
-                        it.copy(statusMessage = "检测到实际音频路由切至外放，已自动关闭翻译对方声音并恢复原声")
+                        it.copy(
+                            statusMessage = statusNotice,
+                            remoteLastError = remoteErrNotice ?: it.remoteLastError,
+                        )
                     }
                     updateNotification()
+                }
+            }
+            val handleRemoteUnsafeActualRoute: () -> Unit = {
+                disableRemoteDubbingAndRestoreOriginal(
+                    "检测到实际音频路由切至外放，已自动关闭翻译对方声音并恢复原声",
+                    null,
+                )
+            }
+            val handleRemoteDubbingUnavailable: (String) -> Unit = { errMsg ->
+                disableRemoteDubbingAndRestoreOriginal(
+                    "译文播报持续异常，已自动关闭翻译对方声音并恢复对方原声",
+                    "译文播报失败（$errMsg），已恢复对方原声",
+                )
+            }
+            val handleMonitorPlaybackError: (String) -> Unit = { errMsg ->
+                mainHandler.post {
+                    if (myGen != launchGeneration) return@post
+                    val cur = settingsState.value
+                    if (cur.sceneMode != SceneMode.RECORD_SEND && cur.localMonitorEnabled) {
+                        scope.launch {
+                            settingsStore.update { latest -> latest.copy(localMonitorEnabled = false) }
+                        }
+                        PhantomRuntimeHub.update {
+                            it.copy(statusMessage = "实时耳返音轨异常（$errMsg），已自动关闭耳返")
+                        }
+                        updateNotification()
+                    }
                 }
             }
             val remotePipe = RemoteTranslationPipeline(
@@ -1035,6 +1110,7 @@ class VoiceChangerService : Service() {
                         }
                     }
                 },
+                onDubbingUnavailable = handleRemoteDubbingUnavailable,
             )
             remotePipeline = remotePipe
 
@@ -1050,6 +1126,7 @@ class VoiceChangerService : Service() {
                 onClearQueue = { host.clearInjectQueue() },
                 onStagedInjectComplete = { mainHandler.post { triggerInjectDoneHaptic() } },
                 onMonitorUnsafeRoute = handleMonitorUnsafeActualRoute,
+                onMonitorPlaybackError = handleMonitorPlaybackError,
             )
             pipeline = pipe
             lastTargetRecording = false
@@ -1182,10 +1259,13 @@ class VoiceChangerService : Service() {
                             targetUid = t.recordingTargetUid,
                         )
                     }
-                    // P0 防静音黑洞与防重音：若宿主期望 LOOP_BACK 静音原声，但子进程回环不可用或已自动回退为非静音（muteOriginalActive=false），
-                    // 立刻同步关闭「翻译对方声音」（并按需恢复悬浮字幕防空烧），绝不出现原声+译文重音或无声黑洞！
-                    if (t.state == "running" && (!t.remoteCaptureReady || !t.muteOriginalActive) &&
-                        activeMuteOriginalRemote && settingsState.value.remoteVoiceDubbingEnabled
+                    // A02/P0 防静音黑洞与防重音：仅核对已追平当前策略版本（t.policyRev >= pendingRemotePolicyRev）的遥测，
+                    // 既防止在途旧遥测误关用户刚开的配音，又确保子进程真实降级回退时立刻同步关闭并恢复字幕
+                    if (t.state == "running" &&
+                        t.policyRev >= pendingRemotePolicyRev &&
+                        (!t.remoteCaptureReady || !t.muteOriginalActive) &&
+                        activeMuteOriginalRemote &&
+                        settingsState.value.remoteVoiceDubbingEnabled
                     ) {
                         activeMuteOriginalRemote = t.muteOriginalActive
                         remotePipeline?.flushPlayback()
@@ -1229,6 +1309,8 @@ class VoiceChangerService : Service() {
                                 activeTargetRecCount = t.activeTargetRecCount,
                                 targetRecDevice = t.targetRecDevice,
                                 remoteCaptureReady = t.remoteCaptureReady,
+                                muteOriginalActive = t.muteOriginalActive,
+                                policyRev = t.policyRev,
                                 bridgeUid = t.bridgeUid,
                                 error = t.error,
                             ),
@@ -1325,6 +1407,7 @@ class VoiceChangerService : Service() {
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
         teardownBridgeAndPipeline(keepYieldState = true)
+        // B05：退让时清空已失效的管线缓存指标与音频桥遥测，避免 UI 与 MCP 误报残留 READY 语音条
         PhantomRuntimeHub.update {
             it.copy(
                 runState = EngineRunState.YIELDED_FOR_CELLULAR_CALL,
@@ -1332,13 +1415,8 @@ class VoiceChangerService : Service() {
                 remoteSourceSubtitle = "",
                 remoteTranslatedSubtitle = "",
                 remoteLastError = "",
-                metrics = it.metrics.copy(
-                    liveSubtitle = "",
-                    lastTranslatedText = "",
-                    asrActive = false,
-                    translatingActive = false,
-                    ttsActive = false,
-                ),
+                telemetry = BridgeTelemetry(),
+                metrics = PipelineMetrics(),
                 statusMessage = "检测到蜂窝通话，已自动暂停并彻底释放音频通道",
             )
         }
@@ -1571,9 +1649,11 @@ class VoiceChangerService : Service() {
             }
         }
         if (!keepErrorState) {
+            val tearingDown = isTeardownInProgress()
             PhantomRuntimeHub.update {
                 RuntimeSnapshot(
                     runState = EngineRunState.STOPPED,
+                    teardownPending = tearingDown,
                     sceneMode = settingsState.value.sceneMode,
                     mode = settingsState.value.voiceMode,
                     speakerId = settingsState.value.speakerId,
@@ -1591,7 +1671,7 @@ class VoiceChangerService : Service() {
                     overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
                     headsetConnected = currentHeadset,
                     bridgeBackendMode = settingsState.value.bridgeBackendMode,
-                    statusMessage = "已停止（AudioPolicy 已注销）",
+                    statusMessage = if (tearingDown) "正在注销通道并停止…" else "已停止（AudioPolicy 已注销）",
                 )
             }
         }
@@ -1720,6 +1800,9 @@ class VoiceChangerService : Service() {
         @Volatile
         private var pendingTeardownJob: Job? = null
 
+        private fun isTeardownInProgress(): Boolean =
+            synchronized(teardownLock) { pendingTeardownJob?.isActive == true }
+
         private fun enqueueAsyncTeardown(
             pipe: VoiceChangerPipeline?,
             remotePipe: RemoteTranslationPipeline?,
@@ -1728,23 +1811,49 @@ class VoiceChangerService : Service() {
         ) {
             synchronized(teardownLock) {
                 val prev = pendingTeardownJob
-                pendingTeardownJob = teardownScope.launch {
-                    prev?.join()
-                    coroutineScope {
-                        if (host != null) {
-                            launch { runCatching { host.close() } }
+                PhantomRuntimeHub.update { it.copy(teardownPending = true) }
+                lateinit var currentJob: Job
+                currentJob = teardownScope.launch {
+                    try {
+                        prev?.join()
+                        coroutineScope {
+                            if (host != null) {
+                                launch { runCatching { host.close() } }
+                            }
+                            if (mic != null) {
+                                launch { runCatching { mic.close() } }
+                            }
+                            if (pipe != null) {
+                                launch { runCatching { pipe.stop() } }
+                            }
+                            if (remotePipe != null) {
+                                launch { runCatching { remotePipe.stop() } }
+                            }
                         }
-                        if (mic != null) {
-                            launch { runCatching { mic.close() } }
+                    } finally {
+                        val isLatest = synchronized(teardownLock) {
+                            if (pendingTeardownJob === currentJob) {
+                                pendingTeardownJob = null
+                                true
+                            } else {
+                                false
+                            }
                         }
-                        if (pipe != null) {
-                            launch { runCatching { pipe.stop() } }
-                        }
-                        if (remotePipe != null) {
-                            launch { runCatching { remotePipe.stop() } }
+                        if (isLatest) {
+                            PhantomRuntimeHub.update { snap ->
+                                snap.copy(
+                                    teardownPending = false,
+                                    statusMessage = if (snap.runState == EngineRunState.STOPPED) {
+                                        "已停止（AudioPolicy 已注销）"
+                                    } else {
+                                        snap.statusMessage
+                                    },
+                                )
+                            }
                         }
                     }
                 }
+                pendingTeardownJob = currentJob
             }
         }
 
@@ -1774,6 +1883,7 @@ class VoiceChangerService : Service() {
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_EXPECTED_REQ_SEQ = "extra_expected_req_seq"
         const val EXTRA_REQUEST_TOKEN = "extra_request_token"
+        const val EXTRA_SPEAKER_ID = "extra_speaker_id"
 
         fun start(context: Context) {
             val intent = Intent(context, VoiceChangerService::class.java).setAction(ACTION_START)
@@ -1819,12 +1929,20 @@ class VoiceChangerService : Service() {
             runCatching { context.startService(intent) }
         }
 
-        fun synthesizeTextClip(context: Context, text: String, requestToken: String = "") {
+        fun synthesizeTextClip(
+            context: Context,
+            text: String,
+            requestToken: String = "",
+            speakerId: String? = null,
+        ) {
             val intent = Intent(context, VoiceChangerService::class.java)
                 .setAction(ACTION_SYNTHESIZE_TEXT)
                 .putExtra(EXTRA_TEXT, text)
             if (requestToken.isNotBlank()) {
                 intent.putExtra(EXTRA_REQUEST_TOKEN, requestToken)
+            }
+            if (!speakerId.isNullOrBlank()) {
+                intent.putExtra(EXTRA_SPEAKER_ID, speakerId.trim())
             }
             runCatching { context.startService(intent) }
         }

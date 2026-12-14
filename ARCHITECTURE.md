@@ -6,7 +6,7 @@
 
 </div>
 
-> 本文档严格对应 **v2.2.9** 最新代码实现，面向希望理解零 Hook 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
+> 本文档严格对应 **v2.3.4** 最新代码实现，面向希望理解零 Hook 双独立 AudioPolicy 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
 
 ---
 
@@ -25,7 +25,7 @@ com.phantomvoice.app
 │   └── PcmResampler.kt                        # 16k/24k ↔ 48kHz 线性插值重采样与下抽取
 ├── engine/                                    # 音频处理核心流水线与声学安全保护
 │   ├── VoiceChangerPipeline.kt                # 三场景状态机（实时对话 / 实时翻译 / 录音发送）
-│   ├── RemoteTranslationPipeline.kt           # 白名单下行只读内录 → 外语实时翻译 → 悬浮双语字幕
+│   ├── RemoteTranslationPipeline.kt           # 白名单下行内录 → 外语实时翻译 → 悬浮双语字幕 / 耳机译文播报
 │   ├── HostMicCapture.kt                      # Root 模式宿主物理麦克风 16kHz 采集
 │   ├── LocalAudioPlayers.kt                   # SmoothPreviewPlayer（试听）与 LocalMonitorPlayer（耳返）
 │   └── HeadsetAudioGuard.kt                   # 耳机连接感知与外放防回声硬保护
@@ -78,7 +78,7 @@ com.phantomvoice.app
 
 1. **独立上行虚拟麦克风 `AudioPolicy`（Mix 1：`MIX_ROLE_INJECTOR` + `ROUTE_FLAG_LOOP_BACK`）**：
    - 规则限定 `RULE_MATCH_UID` 仅匹配用户勾选的第三方应用 UID（硬排除 `< 10000` 系统进程、本应用与隔离应用）；
-   - 整桥生命周期内只注册一次、永不因切换场景或开关译文播报而注销，确保通话中切场景 0ms 零打断；
+   - 整桥生命周期内只注册一次、不因切换场景或开关译文播报而注销，避免通话中切场景打断上行虚拟麦；
    - 当目标 App 打开麦克风录音时，系统 AudioFlinger 自动将其输入路由到本虚拟轨，子进程持续将合成的 48kHz 立体声 PCM16（空闲期输出 -78 dBFS 舒适底噪）注入其中。
 2. **独立下行白名单播放内录 `AudioPolicy`（Mix 2：`MIX_ROLE_PLAYERS`，`LOOP_BACK_AND_RENDER` / `LOOP_BACK` 双态原地热切换）**：
    - 仅在「实时翻译」且开启「听对方」时激活采音线程；

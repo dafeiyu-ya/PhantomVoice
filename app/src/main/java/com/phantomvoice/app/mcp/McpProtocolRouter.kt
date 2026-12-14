@@ -141,6 +141,25 @@ class McpProtocolRouter(
             )
         }
 
+        // C02：遵循 MCP 2025-11-25 规范——除 initialize 外，若客户端显式传递了 MCP-Protocol-Version 头，
+        // 必须校验为受支持版本，非法或空值返回 400 且绝不原样回显；缺省该头仍放行以兼容无头本地发现。
+        val explicitVersionHeader = request.headers.entries
+            .firstOrNull { it.key.equals(HEADER_PROTOCOL_VERSION, ignoreCase = true) }
+        val validatedHeaderVersion = explicitVersionHeader?.value?.trim()
+        if (rpcMethod != "initialize" && explicitVersionHeader != null) {
+            if (validatedHeaderVersion.isNullOrEmpty() || validatedHeaderVersion !in SUPPORTED_PROTOCOL_VERSIONS) {
+                return jsonResponse(
+                    400,
+                    "Bad Request",
+                    jsonRpcError(
+                        id,
+                        -32600,
+                        "Unsupported MCP-Protocol-Version header (supported: ${SUPPORTED_PROTOCOL_VERSIONS.joinToString(", ")})",
+                    ).toString(),
+                )
+            }
+        }
+
         // JSON-RPC Notification（例如 notifications/initialized）返回 202 Accepted
         if (!hasId || rpcMethod.startsWith("notifications/")) {
             return McpHttpResponse(202, "Accepted")
@@ -149,7 +168,7 @@ class McpProtocolRouter(
         return when (rpcMethod) {
             "initialize" -> handleInitialize(id, params)
             "ping" -> jsonResponse(200, "OK", jsonRpcResult(id, JSONObject()).toString())
-            "tools/list" -> handleToolsList(id, request.headers)
+            "tools/list" -> handleToolsList(id, validatedHeaderVersion)
             "tools/call" -> handleToolsCall(id, params)
             else -> jsonResponse(
                 200,
@@ -196,14 +215,13 @@ class McpProtocolRouter(
         )
     }
 
-    private fun handleToolsList(id: Any?, headers: Map<String, String>): McpHttpResponse {
-        val reqVersion = headerValue(headers, HEADER_PROTOCOL_VERSION).orEmpty()
+    private fun handleToolsList(id: Any?, validatedVersion: String?): McpHttpResponse {
         val result = JSONObject()
             .put("tools", buildToolCatalog())
             .put("resultType", "complete")
             .put("ttlMs", 60_000L)
-        val extra = if (reqVersion.isNotBlank()) {
-            mapOf(HEADER_PROTOCOL_VERSION to reqVersion)
+        val extra = if (!validatedVersion.isNullOrBlank() && validatedVersion in SUPPORTED_PROTOCOL_VERSIONS) {
+            mapOf(HEADER_PROTOCOL_VERSION to validatedVersion)
         } else {
             emptyMap()
         }

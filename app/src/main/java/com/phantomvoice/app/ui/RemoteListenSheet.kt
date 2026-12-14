@@ -280,14 +280,18 @@ internal fun RemoteListenSheetOverlay(
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
                         )
+                        val isEngineRunning = runtime.runState == EngineRunState.RUNNING
+                        val muteConfirmed = isEngineRunning && runtime.telemetry.muteOriginalActive
                         Text(
                             text = when {
                                 !remoteOn && dubbingOn -> "开启上方「听对方」后生效 · 静音所选轨原声并播报译文"
-                                dubbingOn -> "已静音所选拾音轨原声，直接听译文（游戏音效默认保留）"
+                                dubbingOn && muteConfirmed -> "已静音所选拾音轨原声，直接听译文（游戏音效默认保留）"
+                                dubbingOn && isEngineRunning -> "正在切换下行静音策略，生效后直接播报译文（游戏音效保留）"
+                                dubbingOn -> "已开启偏好 · 启动引擎后将静音所选拾音轨原声并播报译文"
                                 !canEnableDubbing -> "佩戴耳机后可开启 · 彻底静音对方原声并播报译文"
                                 else -> "彻底静音对方原声，直接听译文（游戏音效默认保留）"
                             },
-                            color = InkFaint,
+                            color = InkSub,
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
                             maxLines = 2,

@@ -30,11 +30,15 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.service.EngineRunState
 import com.phantomvoice.app.service.PhantomRuntimeHub
 import com.phantomvoice.app.service.VoiceChangerService
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.max
 import kotlin.math.min
 
@@ -60,6 +64,7 @@ class OverlayTextInputActivity : ComponentActivity() {
 
     private var engineRunning = true
     private var dismissing = false
+    private var submitting = false
     private var statusTopPx = 0
     private var navBottomPx = 0
     private var cutoutLeftPx = 0
@@ -488,6 +493,7 @@ class OverlayTextInputActivity : ComponentActivity() {
     }
 
     private fun submitSynthesis() {
+        if (submitting || dismissing) return
         val rawText = editText.text?.toString()?.trim().orEmpty()
         if (rawText.isBlank()) {
             editText.hint = "请先输入或粘贴需要变声的文字…"
@@ -522,19 +528,43 @@ class OverlayTextInputActivity : ComponentActivity() {
             }
             return
         }
+        // B04：携带唯一 requestToken 等待服务/管线真实受理回执后再清草稿，防止 startService!=null 但业务拒单导致丢稿
+        val reqToken = "overlay-${System.nanoTime()}"
+        savedDraft = rawText
+        submitting = true
+        synthBtn.isEnabled = false
         val intent = Intent(this, VoiceChangerService::class.java).apply {
             action = VoiceChangerService.ACTION_SYNTHESIZE_TEXT
             putExtra(VoiceChangerService.EXTRA_TEXT, rawText)
+            putExtra(VoiceChangerService.EXTRA_REQUEST_TOKEN, reqToken)
+            if (snap.speakerId.isNotBlank()) {
+                putExtra(VoiceChangerService.EXTRA_SPEAKER_ID, snap.speakerId)
+            }
         }
         val startedComponent = runCatching { startService(intent) }.getOrNull()
         if (startedComponent == null) {
-            savedDraft = rawText
+            submitting = false
+            synthBtn.isEnabled = true
             titleView.text = "提交未受理 · 草稿已保留，请重试"
             return
         }
-        // 仅确认服务已受理后再清空草稿并收起浮卡
-        savedDraft = ""
-        dismissSmoothly()
+        lifecycleScope.launch {
+            val result = withTimeoutOrNull(800L) {
+                PhantomRuntimeHub.synthesizeTokenResult.first { it != null && it.first == reqToken }
+            }
+            submitting = false
+            if (!isFinishing && !isDestroyed) {
+                if (result?.second == true) {
+                    if (savedDraft == rawText) {
+                        savedDraft = ""
+                    }
+                    dismissSmoothly()
+                } else {
+                    synthBtn.isEnabled = true
+                    titleView.text = "引擎未受理 · 草稿已保留，请检查设置或重试"
+                }
+            }
+        }
     }
 
     private fun dismissSmoothly() {

@@ -20,7 +20,9 @@ import java.util.ArrayDeque
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -59,19 +61,28 @@ class RemoteTranslationPipeline(
     private val isCommunicationMode: () -> Boolean = { false },
     private val onUnsafePlaybackRoute: () -> Unit = {},
     private val onRemoteTtsPlaybackError: (String) -> Unit = {},
+    private val onDubbingUnavailable: (String) -> Unit = {},
     private val textEngine: TextTranslationEngine = VolcArkTranslationEngine { settingsFlow.value.arkTranslation },
     private val liveInterpret2Engine: RealtimeSpeechTranslationEngine = VolcLiveInterpret2Engine { settingsFlow.value.effectiveLiveInterpret2Config() },
     private val ttsStreamOverride: (suspend (DoubaoEndpointConfig, String, String, suspend (ByteArray) -> Unit) -> Unit)? = null,
+    private val remotePlayerTrackFactory: ((usage: Int, sampleRate: Int, bufferBytes: Int) -> android.media.AudioTrack?)? = null,
 ) {
     private val _metrics = MutableStateFlow(RemoteTranslationMetrics())
     val metrics: StateFlow<RemoteTranslationMetrics> = _metrics.asStateFlow()
 
+    private val consecutiveDubbingFailures = AtomicInteger(0)
+    private val dubbingFallbackEpoch = AtomicLong(-1L)
     private val remoteTtsPool = DoubaoTtsConnectionPool()
     private val remotePlayer = LocalMonitorPlayer(
         isCommunicationMode = isCommunicationMode,
         requireHeadsetRoute = { true },
         onUnsafeRouteDetected = onUnsafePlaybackRoute,
-        onPlaybackError = onRemoteTtsPlaybackError,
+        onPlaybackSuccess = { consecutiveDubbingFailures.set(0) },
+        onPlaybackError = { errMsg ->
+            onRemoteTtsPlaybackError(errMsg)
+            recordDubbingFailure(configEpoch.get(), errMsg, fatal = true)
+        },
+        trackFactory = remotePlayerTrackFactory,
     )
     private data class RemoteTtsTask(
         val epoch: Long,
@@ -103,6 +114,32 @@ class RemoteTranslationPipeline(
             if (turnSeq < cur) return false
             if (turnSeq == cur) return true
             if (highestCommittedTurnSeq.compareAndSet(cur, turnSeq)) return true
+        }
+    }
+
+    /**
+     * A03：配音开启期间若输出通道持续不可用（致命错误立即降级，瞬时云端异常连续 3 次降级），
+     * 立刻清空播报缓冲并回调服务关闭配音恢复对方原声，杜绝「原声被静音、译声又出不来」的双哑黑洞。
+     */
+    private fun recordDubbingFailure(epoch: Long, reason: String, fatal: Boolean) {
+        if (epoch != configEpoch.get()) return
+        val cur = settingsFlow.value
+        val dubbingOn = cur.sceneMode == SceneMode.TRANSLATE &&
+            cur.remoteListenEnabled &&
+            cur.remoteVoiceDubbingEnabled &&
+            isHeadsetConnected()
+        _metrics.update {
+            it.copy(
+                lastError = reason,
+                subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+            )
+        }
+        if (!dubbingOn) return
+        val hits = if (fatal) DUBBING_CONSECUTIVE_FAILURE_THRESHOLD else consecutiveDubbingFailures.incrementAndGet()
+        if (hits >= DUBBING_CONSECUTIVE_FAILURE_THRESHOLD && dubbingFallbackEpoch.getAndSet(epoch) != epoch) {
+            consecutiveDubbingFailures.set(0)
+            remotePlayer.flush()
+            runCatching { onDubbingUnavailable(reason) }
         }
     }
 
@@ -157,12 +194,11 @@ class RemoteTranslationPipeline(
                 val speakerId = curSettings.speakerId
                 if (!ttsCfg.isConfigured() && ttsStreamOverride == null) {
                     if (task.epoch == configEpoch.get()) {
-                        _metrics.update {
-                            it.copy(
-                                lastError = "请先在「设置 → 豆包语音服务」填入火山引擎 API Key",
-                                subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
-                            )
-                        }
+                        recordDubbingFailure(
+                            epoch = task.epoch,
+                            reason = "请先在「设置 → 豆包语音服务」填入火山引擎 API Key",
+                            fatal = true,
+                        )
                     }
                     continue
                 }
@@ -222,12 +258,11 @@ class RemoteTranslationPipeline(
                     } catch (t: Throwable) {
                         Log.w(TAG, "REMOTE_TTS_ERR: ${t.message}")
                         if (task.epoch == configEpoch.get()) {
-                            _metrics.update {
-                                it.copy(
-                                    lastError = t.message ?: "对方译文语音合成失败",
-                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
-                                )
-                            }
+                            recordDubbingFailure(
+                                epoch = task.epoch,
+                                reason = t.message ?: "对方译文语音合成失败",
+                                fatal = false,
+                            )
                         }
                     }
                 }
@@ -439,11 +474,16 @@ class RemoteTranslationPipeline(
                 liveInterpret2Engine is VolcLiveInterpret2Engine
             ) {
                 myTurnDone.countDown()
-                _metrics.update {
-                    it.copy(
-                        lastError = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填入火山引擎 API Key",
-                        subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
-                    )
+                val err = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填入火山引擎 API Key"
+                if (dubbingActive) {
+                    recordDubbingFailure(turnEpoch, err, fatal = true)
+                } else {
+                    _metrics.update {
+                        it.copy(
+                            lastError = err,
+                            subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                        )
+                    }
                 }
                 audioCh.close()
                 activeTurnCh = null
@@ -456,7 +496,6 @@ class RemoteTranslationPipeline(
                     return@launch
                 }
                 var orderAwaited = false
-                var audioOrderAwaited = false
                 var latestSrcForTurn = ""
                 var sentenceEndedInTurn = false
                 fun ensureRemoteOrderReady(): Boolean {
@@ -508,23 +547,21 @@ class RemoteTranslationPipeline(
                             }
                         },
                         onTranslatedAudio24k = { pcm24k ->
-                            // 音频流先等待上一回合尾段播完防两句交错撕裂，但不被下一句早期原文预览掐断半句
+                            // A05：与字幕共用单次有界保序等待并做轮次校验，防止第 2 轮输出后第 1 轮迟到译声倒播或两轮交错
                             if (!dubbingActive || pcm24k.isEmpty() || turnEpoch != configEpoch.get()) return@runSession
                             if (!settingsFlow.value.remoteVoiceDubbingEnabled || !isHeadsetConnected()) return@runSession
-                            if (!audioOrderAwaited) {
-                                audioOrderAwaited = true
-                                if (prevTurnDone != null && prevTurnDone.count > 0L) {
-                                    runCatching { prevTurnDone.await(REMOTE_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
-                                }
+                            if (!ensureRemoteOrderReady()) return@runSession
+                            synchronized(turnOrderLock) {
                                 if (turnEpoch != configEpoch.get() ||
                                     !settingsFlow.value.remoteVoiceDubbingEnabled ||
-                                    !isHeadsetConnected()
+                                    !isHeadsetConnected() ||
+                                    !claimOrCheckRemoteTurnOrder(turnSeq)
                                 ) {
                                     return@runSession
                                 }
+                                lastRemoteSpeechAtMs = System.currentTimeMillis()
+                                remotePlayer.write24kMono(pcm24k)
                             }
-                            lastRemoteSpeechAtMs = System.currentTimeMillis()
-                            remotePlayer.write24kMono(pcm24k)
                         },
                         onTranslatedAudioSentenceEnd = {
                             sentenceEndedInTurn = true
@@ -541,19 +578,26 @@ class RemoteTranslationPipeline(
                                 subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                             )
                         }
+                        if (dubbingActive) {
+                            recordDubbingFailure(turnEpoch, "对方语音同传超时，请稍后重试", fatal = false)
+                        }
                     }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
+                        val err = t.message ?: "对方语音同传失败"
                         _metrics.update {
                             it.copy(
                                 sourceSubtitle = "",
                                 translatedSubtitle = "",
-                                lastError = t.message ?: "对方语音同传失败",
+                                lastError = err,
                                 subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                             )
+                        }
+                        if (dubbingActive) {
+                            recordDubbingFailure(turnEpoch, err, fatal = false)
                         }
                     }
                 } finally {
@@ -580,11 +624,16 @@ class RemoteTranslationPipeline(
         val asrConfig = settings.effectiveAsrConfig()
         if (!asrConfig.isConfigured()) {
             myTurnDone.countDown()
-            _metrics.update {
-                it.copy(
-                    lastError = "请先在「设置 → 豆包语音服务」填入 API Key",
-                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
-                )
+            val err = "请先在「设置 → 豆包语音服务」填入 API Key"
+            if (dubbingActive) {
+                recordDubbingFailure(turnEpoch, err, fatal = true)
+            } else {
+                _metrics.update {
+                    it.copy(
+                        lastError = err,
+                        subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                    )
+                }
             }
             audioCh.close()
             activeTurnCh = null
@@ -592,11 +641,16 @@ class RemoteTranslationPipeline(
         }
         if (!settings.arkTranslation.isConfigured() && textEngine is VolcArkTranslationEngine) {
             myTurnDone.countDown()
-            _metrics.update {
-                it.copy(
-                    lastError = "请先在「设置 → 翻译引擎」填入火山方舟 API Key",
-                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
-                )
+            val err = "请先在「设置 → 翻译引擎」填入火山方舟 API Key"
+            if (dubbingActive) {
+                recordDubbingFailure(turnEpoch, err, fatal = true)
+            } else {
+                _metrics.update {
+                    it.copy(
+                        lastError = err,
+                        subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                    )
+                }
             }
             audioCh.close()
             activeTurnCh = null
@@ -610,6 +664,7 @@ class RemoteTranslationPipeline(
                 return@launch
             }
             _metrics.update { it.copy(listeningActive = true, lastError = "") }
+            val lastCommittedSource = AtomicReference("")
             val orderedQueue = Channel<Pair<String, Deferred<Result<String>>>>(capacity = 16)
             val orderedConsumer = launch(Dispatchers.IO) {
                 var orderAwaited = false
@@ -629,6 +684,7 @@ class RemoteTranslationPipeline(
                     res.onSuccess { trText ->
                         if (trText.isNotEmpty() && turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                             lastSubtitleSourceTurnSeq.set(turnSeq)
+                            lastCommittedSource.set(srcClause)
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = srcClause,
@@ -653,13 +709,15 @@ class RemoteTranslationPipeline(
                     }.onFailure { t ->
                         if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                             Log.w(TAG, "REMOTE_ARK_ERR: ${t.message}")
+                            val err = t.message ?: "对方字幕翻译失败"
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = srcClause,
-                                    lastError = t.message ?: "对方字幕翻译失败",
+                                    lastError = err,
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
+                            recordDubbingFailure(turnEpoch, err, fatal = false)
                         }
                     }
                 }
@@ -675,10 +733,14 @@ class RemoteTranslationPipeline(
                         val cleaned = text.trim()
                         if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get() && cleaned.isNotEmpty()) {
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
+                            val committed = lastCommittedSource.get()
+                            // B01：同回合内已提交过前一句译文，若新预览实质变化（非仅标点微调）立刻清空旧译文避免跨句错配
+                            val clearOldTranslation = isNewSubtitleTurn ||
+                                (committed.isNotEmpty() && !isTrivialPunctuationVariant(cleaned, committed))
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = cleaned,
-                                    translatedSubtitle = if (isNewSubtitleTurn) "" else it.translatedSubtitle,
+                                    translatedSubtitle = if (clearOldTranslation) "" else it.translatedSubtitle,
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
@@ -689,10 +751,13 @@ class RemoteTranslationPipeline(
                         if (cleaned.isEmpty() || turnEpoch != configEpoch.get()) return@runAsrStream
                         if (turnSeq >= highestCommittedTurnSeq.get()) {
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
+                            val committed = lastCommittedSource.get()
+                            val clearOldTranslation = isNewSubtitleTurn ||
+                                (committed.isNotEmpty() && cleaned != committed)
                             _metrics.update {
                                 it.copy(
                                     sourceSubtitle = cleaned,
-                                    translatedSubtitle = if (isNewSubtitleTurn) "" else it.translatedSubtitle,
+                                    translatedSubtitle = if (clearOldTranslation) "" else it.translatedSubtitle,
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
@@ -731,6 +796,7 @@ class RemoteTranslationPipeline(
                             subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                         )
                     }
+                    recordDubbingFailure(turnEpoch, "对方语音识别超时", fatal = false)
                 }
             } catch (ce: CancellationException) {
                 orderedConsumer.cancel()
@@ -738,14 +804,16 @@ class RemoteTranslationPipeline(
             } catch (t: Throwable) {
                 if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                     Log.w(TAG, "REMOTE_ASR_ERR: ${t.message}")
+                    val err = t.message ?: "对方语音识别失败"
                     _metrics.update {
                         it.copy(
                             sourceSubtitle = "",
                             translatedSubtitle = "",
-                            lastError = t.message ?: "对方语音识别失败",
+                            lastError = err,
                             subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                         )
                     }
+                    recordDubbingFailure(turnEpoch, err, fatal = false)
                 }
             } finally {
                 orderedQueue.close()
@@ -775,6 +843,7 @@ class RemoteTranslationPipeline(
 
     private fun invalidateAllTurns() {
         configEpoch.incrementAndGet()
+        consecutiveDubbingFailures.set(0)
         highestCommittedTurnSeq.set(0L)
         lastSubtitleSourceTurnSeq.set(0L)
         synchronized(turnOrderLock) {
@@ -833,5 +902,14 @@ class RemoteTranslationPipeline(
         internal const val REMOTE_ORDER_WAIT_MS = 1_800L
         // 与上行一致的豆包 TTS 3.0 450ms 起播防抖水位（24kHz MONO PCM16 = 48,000 B/s）
         private const val REMOTE_TTS3_PREBUFFER_BYTES = 24_000 * 2 * 450 / 1000
+        private const val DUBBING_CONSECUTIVE_FAILURE_THRESHOLD = 3
+
+        internal fun isTrivialPunctuationVariant(a: String, b: String): Boolean {
+            fun normalize(s: String): String = s.trim().trimEnd(
+                '.', ',', '!', '?', ';', ':', ' ',
+                '。', '，', '！', '？', '；', '：', '、', '…',
+            )
+            return normalize(a) == normalize(b)
+        }
     }
 }

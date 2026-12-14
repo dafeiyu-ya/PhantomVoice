@@ -9,6 +9,7 @@ import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -123,6 +124,7 @@ class LocalMonitorPlayer(
     private val onUnsafeRouteDetected: () -> Unit = {},
     private val onPlaybackSuccess: () -> Unit = {},
     private val onPlaybackError: (String) -> Unit = {},
+    internal val trackFactory: ((usage: Int, sampleRate: Int, bufferBytes: Int) -> AudioTrack?)? = null,
 ) {
     private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
     private val running = AtomicBoolean(false)
@@ -130,6 +132,8 @@ class LocalMonitorPlayer(
     private val lifecycleLock = Any()
     private val trackLock = Any()
     private val unsafeRouteHits = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lastErrorCallbackAtMs = AtomicLong(0L)
+    private val lastErrorCallbackGen = AtomicLong(-1L)
     private val upsampler = PcmUpsamplerTo48kStereo()
     @Volatile
     private var worker: Thread? = null
@@ -139,6 +143,17 @@ class LocalMonitorPlayer(
     private var activeRoutingListener: AudioRouting.OnRoutingChangedListener? = null
     @Volatile
     private var trackForCommunication: Boolean? = null
+
+    private fun reportPlaybackErrorDeduped(generation: Long, message: String) {
+        if (!running.get() || generation != queue.currentGeneration()) return
+        val now = System.currentTimeMillis()
+        val prevGen = lastErrorCallbackGen.get()
+        val prevAt = lastErrorCallbackAtMs.get()
+        if (prevGen == generation && (now - prevAt) < ERROR_CALLBACK_COOLDOWN_MS) return
+        lastErrorCallbackGen.set(generation)
+        lastErrorCallbackAtMs.set(now)
+        runCatching { onPlaybackError(message) }
+    }
 
     fun isCurrentlyPlaying(): Boolean = isPlaying.get() || queue.isNotEmpty()
 
@@ -319,11 +334,17 @@ class LocalMonitorPlayer(
                     idleSilenceElapsedMs = 0L
                     val track = ensureTrack()
                     if (track == null) {
-                        // B03：真实 Android 环境下 AudioTrack 初始化失败不再静默吞掉，明确回调通知上层（纯 JVM 单测桩环境除外）
-                        if (android.os.Build.VERSION.SDK_INT == 0) {
+                        // A04：真实 Android 环境下 AudioTrack 初始化失败（含 Builder 抛异常）不再逃逸崩线程，
+                        // 退避防空转并去重回调通知上层（仅未注入测试工厂的纯 JVM 默认桩返回成功）
+                        if (trackFactory == null && android.os.Build.VERSION.SDK_INT == 0) {
                             runCatching { onPlaybackSuccess() }
                         } else if (running.get() && item.generation == queue.currentGeneration()) {
-                            runCatching { onPlaybackError("本地音频轨初始化失败") }
+                            reportPlaybackErrorDeduped(item.generation, "本地音频轨初始化失败")
+                            try {
+                                Thread.sleep(150L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
                         }
                         continue
                     }
@@ -381,14 +402,15 @@ class LocalMonitorPlayer(
                             upsampler.reset()
                             continue
                         }
-                        // 先向缓冲区预灌前导静音与首帧再 play()，消除起播欠载
+                        // V1：耳机硬保护开启时起播仅预灌前导静音，等 play() 建立真实路由并校验后再写有效人声，避免首帧试探外放
                         var leadWritten = 0
                         runCatching {
                             leadWritten = track.write(leadSilence, 0, leadSilence.size, AudioTrack.WRITE_NON_BLOCKING)
                                 .coerceAtLeast(0)
                         }
                         var firstWritten = 0
-                        if (leadWritten == leadSilence.size && stereo48k.isNotEmpty() && item.generation == queue.currentGeneration()) {
+                        val prefillUserPcm = !requireHeadsetRoute()
+                        if (prefillUserPcm && leadWritten == leadSilence.size && stereo48k.isNotEmpty() && item.generation == queue.currentGeneration()) {
                             runCatching {
                                 firstWritten = track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_NON_BLOCKING)
                                     .coerceAtLeast(0)
@@ -421,10 +443,22 @@ class LocalMonitorPlayer(
                             releaseTrack()
                             playing = false
                             isPlaying.set(false)
-                            if (running.get() && item.generation == queue.currentGeneration()) {
-                                runCatching { onPlaybackError("本地音频轨启动失败") }
-                            }
+                            reportPlaybackErrorDeduped(item.generation, "本地音频轨启动失败")
                             continue
+                        }
+                        if (requireHeadsetRoute()) {
+                            val postPlayDev = runCatching { track.routedDevice }.getOrNull()
+                            if (!HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(postPlayDev)) {
+                                unsafeRouteHits.set(0)
+                                flush()
+                                seenFlushGen = queue.currentGeneration()
+                                playing = false
+                                isPlaying.set(false)
+                                idleSilenceElapsedMs = 0L
+                                upsampler.reset()
+                                runCatching { onUnsafeRouteDetected() }
+                                continue
+                            }
                         }
                         playing = true
                         isPlaying.set(true)
@@ -445,7 +479,7 @@ class LocalMonitorPlayer(
                             releaseTrack()
                             playing = false
                             isPlaying.set(false)
-                            runCatching { onPlaybackError("本地音频轨写入异常") }
+                            reportPlaybackErrorDeduped(item.generation, "本地音频轨写入异常")
                         } else if (totalAudioWritten > 0) {
                             runCatching { onPlaybackSuccess() }
                         }
@@ -457,7 +491,7 @@ class LocalMonitorPlayer(
                             releaseTrack()
                             playing = false
                             isPlaying.set(false)
-                            runCatching { onPlaybackError("本地音频轨写入异常") }
+                            reportPlaybackErrorDeduped(item.generation, "本地音频轨写入异常")
                         }
                     }
                 }
@@ -483,50 +517,69 @@ class LocalMonitorPlayer(
             releaseTrack()
         }
         val rate = 48_000
-        val minBuf = AudioTrack.getMinBufferSize(
-            rate,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        if (minBuf <= 0) return null
         val usage = if (wantComm) {
             AudioAttributes.USAGE_VOICE_COMMUNICATION
         } else {
             AudioAttributes.USAGE_ASSISTANT
         }
-        val created = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(usage)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(rate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build(),
-            )
-            // 320ms @ 48kHz 立体声 16-bit + PERFORMANCE_MODE_NONE，避免蓝牙 A2DP/SCO FastTrack 欠载
-            .setBufferSizeInBytes(maxOf(minBuf * 2, MONITOR_HW_BUFFER_BYTES))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
-            .build()
+        val factory = trackFactory
+        val created = if (factory != null) {
+            try {
+                factory(usage, rate, MONITOR_HW_BUFFER_BYTES)
+            } catch (_: RuntimeException) {
+                null
+            }
+        } else {
+            val minBuf = try {
+                AudioTrack.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_OUT_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+            } catch (_: RuntimeException) {
+                -1
+            }
+            if (minBuf <= 0) return null
+            try {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(usage)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build(),
+                    )
+                    // 320ms @ 48kHz 立体声 16-bit + PERFORMANCE_MODE_NONE，避免蓝牙 A2DP/SCO FastTrack 欠载
+                    .setBufferSizeInBytes(maxOf(minBuf * 2, MONITOR_HW_BUFFER_BYTES))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                    .build()
+            } catch (_: RuntimeException) {
+                null
+            }
+        } ?: return null
         return if (created.state == AudioTrack.STATE_INITIALIZED) {
             val routeConfirmInFlight = AtomicBoolean(false)
+            val lastObservedUnsafeBuiltIn = AtomicBoolean(false)
             val listener = AudioRouting.OnRoutingChangedListener { routing ->
                 if (!requireHeadsetRoute()) return@OnRoutingChangedListener
                 val dev = routing?.routedDevice
-                if (HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(dev)) {
+                if (dev != null && HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(dev)) {
+                    lastObservedUnsafeBuiltIn.set(false)
                     unsafeRouteHits.set(0)
-                } else {
-                    val immediateUnsafe = dev != null && (
-                        dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
-                            dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                        )
+                } else if (dev != null) {
+                    val immediateUnsafe = dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+                        dev.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                     if (immediateUnsafe) {
-                        // 0ms 立即静音止血防外放泄音，延迟 100ms 复核避开蓝牙 A2DP↔SCO 瞬态切轨误关用户开关
+                        // 0ms 立即静音止血防外放泄音，延迟 100ms 复核避开蓝牙 A2DP↔SCO 瞬态切轨误关用户开关；
+                        // V1：flush() 会 pause AudioTrack 导致 routedDevice 可能返回 null，若 100ms 内未收到安全路由回调仍视为外放确认
+                        lastObservedUnsafeBuiltIn.set(true)
                         flush()
                         if (routeConfirmInFlight.compareAndSet(false, true)) {
                             Thread({
@@ -539,10 +592,15 @@ class LocalMonitorPlayer(
                                             false
                                         } else {
                                             val latestDev = runCatching { curTrack.routedDevice }.getOrNull()
-                                            latestDev != null && !HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(latestDev)
+                                            if (latestDev != null) {
+                                                !HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(latestDev)
+                                            } else {
+                                                lastObservedUnsafeBuiltIn.get()
+                                            }
                                         }
                                     }
                                     if (stillBuiltIn) {
+                                        lastObservedUnsafeBuiltIn.set(false)
                                         unsafeRouteHits.set(0)
                                         flush()
                                         runCatching { onUnsafeRouteDetected() }
@@ -612,6 +670,7 @@ class LocalMonitorPlayer(
         // 24kHz 单声道 16-bit PCM = 48,000 bytes/s
         private const val WRITE_STALL_TIMEOUT_MS = 600L
         private const val ROUTE_CONFIRM_DELAY_MS = 100L
+        private const val ERROR_CALLBACK_COOLDOWN_MS = 1_000L
         private const val PCM_24K_BYTES_PER_SEC = 24_000 * 2
         private const val MAX_QUEUE_24K_BYTES = PCM_24K_BYTES_PER_SEC * 15 // 最多容纳 15 秒缓冲，绝不因分片过多丢字
         private const val DEFAULT_LEAD_SILENCE_MS = 60
@@ -662,32 +721,40 @@ class SmoothPreviewPlayer {
     fun playPcm24kMono(pcm24k: ByteArray) {
         if (pcm24k.isEmpty() || stopped.get()) return
         val rate = 48_000
-        val minBuf = AudioTrack.getMinBufferSize(
-            rate,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
+        val minBuf = try {
+            AudioTrack.getMinBufferSize(
+                rate,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+        } catch (_: RuntimeException) {
+            return
+        }
         if (minBuf <= 0) return
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(rate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build(),
-            )
-            // 500ms @ 48kHz 立体声 16-bit（96,000 字节），外放与蓝牙耳机均 100% 丝滑无欠载
-            .setBufferSizeInBytes(maxOf(minBuf * 2, PREVIEW_HW_BUFFER_BYTES))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
-            .build()
+        val track = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build(),
+                )
+                // 500ms @ 48kHz 立体声 16-bit（96,000 字节），外放与蓝牙耳机均 100% 丝滑无欠载
+                .setBufferSizeInBytes(maxOf(minBuf * 2, PREVIEW_HW_BUFFER_BYTES))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                .build()
+        } catch (_: RuntimeException) {
+            return
+        }
 
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             runCatching { track.release() }

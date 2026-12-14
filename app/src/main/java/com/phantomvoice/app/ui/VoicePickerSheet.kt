@@ -516,6 +516,7 @@ internal fun VoicePickerSheetOverlay(
         ) {
             CustomVoiceEditorOverlay(
                 initial = editingVoice,
+                existingCustomVoices = customVoices,
                 onDismiss = {
                     showCustomEditor = false
                     editingVoice = null
@@ -632,6 +633,7 @@ private fun CustomVoiceManageRow(
 @Composable
 private fun CustomVoiceEditorOverlay(
     initial: CustomVoicePreset?,
+    existingCustomVoices: List<CustomVoicePreset>,
     onDismiss: () -> Unit,
     onSave: (name: String, speakerId: String, resourceId: String) -> Unit,
 ) {
@@ -641,6 +643,21 @@ private fun CustomVoiceEditorOverlay(
     var speakerId by remember(initial) { mutableStateOf(initial?.id.orEmpty()) }
     var isClone by remember(initial) {
         mutableStateOf(DoubaoVoicePresets.isV3Clone(initial?.resourceId.orEmpty()))
+    }
+    val trimmedId = speakerId.trim()
+    val originalId = initial?.id?.trim()
+    val conflictHint = remember(trimmedId, originalId, existingCustomVoices) {
+        when {
+            trimmedId.isEmpty() -> null
+            DoubaoVoicePresets.all.any { it.id.equals(trimmedId, ignoreCase = true) } ->
+                "该 ID 与内置豆包 3.0 音色冲突，请勿覆盖内置声线"
+            existingCustomVoices.any { item ->
+                val itemId = item.id.trim()
+                itemId.equals(trimmedId, ignoreCase = true) &&
+                    (originalId == null || !itemId.equals(originalId, ignoreCase = true))
+            } -> "已存在相同 ID 的其他自定义音色，请先修改或删除旧项"
+            else -> null
+        }
     }
 
     Box(
@@ -760,6 +777,14 @@ private fun CustomVoiceEditorOverlay(
                         modifier = Modifier.padding(start = 2.dp),
                     )
                 }
+                AnimatedVisibility(visible = conflictHint != null) {
+                    Text(
+                        text = conflictHint.orEmpty(),
+                        color = Rust,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(start = 2.dp),
+                    )
+                }
             }
 
             Row(
@@ -784,7 +809,7 @@ private fun CustomVoiceEditorOverlay(
                 ) {
                     Text("取消", color = InkSub, fontSize = 13.sp)
                 }
-                val canSave = speakerId.trim().isNotEmpty()
+                val canSave = trimmedId.isNotEmpty() && conflictHint == null
                 Box(
                     modifier = Modifier
                         .weight(1.4f)

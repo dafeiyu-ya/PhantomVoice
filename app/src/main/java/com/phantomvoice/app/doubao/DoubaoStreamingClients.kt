@@ -449,14 +449,24 @@ class DoubaoTtsConnectionPool : Closeable {
                 "audio" -> {
                     val b64 = obj.optString("audio", "")
                     if (b64.isNotEmpty()) {
-                        val pcm = runCatching { Base64.getDecoder().decode(b64) }.getOrNull()
-                        if (pcm != null && pcm.isNotEmpty()) {
+                        val pcm = try {
+                            Base64.getDecoder().decode(b64)
+                        } catch (_: IllegalArgumentException) {
+                            throw DoubaoApiException("TTS3_BAD_AUDIO", "豆包 3.0 返回损坏音频分片，请重试")
+                        }
+                        if (pcm.isNotEmpty()) {
                             receivedAudio = true
                             onAudio24k(pcm)
                         }
                     }
                 }
-                "final" -> return@withTimeout isFinalEventReusable(obj, receivedAudio)
+                "final" -> {
+                    val errReason = extractFinalErrorReason(obj)
+                    if (errReason != null) {
+                        throw DoubaoApiException("TTS3_FINAL_ERROR", "豆包 3.0 合成异常结束（$errReason）")
+                    }
+                    return@withTimeout isFinalEventReusable(obj, receivedAudio)
+                }
                 "error" -> {
                     val errObj = obj.optJSONObject("error")
                     val code = errObj?.optString("code", "ERR").orEmpty()
@@ -504,6 +514,27 @@ class DoubaoTtsConnectionPool : Closeable {
             is DoubaoApiException -> t.code in setOf("NETWORK", "SEND_BACKPRESSURE", "BACKPRESSURE", "TTS3_EOF")
             is java.io.IOException -> true
             else -> false
+        }
+
+        /** 提取 `final` 事件中的异常结束原因（如 ERROR / FAIL / TIMEOUT / ABORT）；正常 FLUSHED/CLOSED 返回 null。 */
+        internal fun extractFinalErrorReason(finalObj: JSONObject): String? {
+            val reason = (
+                finalObj.optString("reason", "").ifBlank {
+                    finalObj.optString("finish_reason", "").ifBlank {
+                        finalObj.optString("status", "")
+                    }
+                }
+                ).trim().uppercase()
+            if (reason.isEmpty() || reason == "FLUSHED" || reason == "OK" || reason == "COMPLETED" || reason.contains("CLOSE")) {
+                return null
+            }
+            return if (reason.contains("ERROR") || reason.contains("FAIL") ||
+                reason.contains("TIMEOUT") || reason.contains("ABORT")
+            ) {
+                reason
+            } else {
+                null
+            }
         }
 
         /**

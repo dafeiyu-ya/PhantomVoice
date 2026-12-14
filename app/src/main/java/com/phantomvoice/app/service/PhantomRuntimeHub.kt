@@ -44,6 +44,7 @@ data class RuntimeSnapshot(
     val remoteLastError: String = "",
     val remoteSubtitleEventSeq: Long = 0L,
     val statusMessage: String = "未启动",
+    val teardownPending: Boolean = false,
     val headsetConnected: Boolean = false,
     val bridgeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
     val telemetry: BridgeTelemetry = BridgeTelemetry(),
@@ -57,8 +58,18 @@ object PhantomRuntimeHub {
     private val _appInForeground = MutableStateFlow(false)
     val appInForeground: StateFlow<Boolean> = _appInForeground.asStateFlow()
 
+    /** B04：同进程文字浮卡提交受理回执（requestToken -> accepted），未确认受理前绝不清空草稿。 */
+    private val _synthesizeTokenResult = MutableStateFlow<Pair<String, Boolean>?>(null)
+    val synthesizeTokenResult: StateFlow<Pair<String, Boolean>?> = _synthesizeTokenResult.asStateFlow()
+
     fun setAppInForeground(foreground: Boolean) {
         _appInForeground.value = foreground
+    }
+
+    internal fun reportSynthesizeTokenResult(token: String, accepted: Boolean) {
+        if (token.isNotBlank()) {
+            _synthesizeTokenResult.value = token to accepted
+        }
     }
 
     internal fun update(transform: (RuntimeSnapshot) -> RuntimeSnapshot) {

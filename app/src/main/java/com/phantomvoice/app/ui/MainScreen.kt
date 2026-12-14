@@ -147,6 +147,7 @@ import com.phantomvoice.app.service.StartBlockerAction
 import com.phantomvoice.app.translation.TranslationEngineType
 import com.phantomvoice.app.translation.TranslationLanguages
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.cos
@@ -191,6 +192,7 @@ fun PhantomMainScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val settings by viewModel.settings.collectAsState()
+    val settingsCorrupted by viewModel.settingsCorrupted.collectAsState()
     val runtime by viewModel.runtime.collectAsState()
     val headsetConnected by viewModel.headsetConnected.collectAsState()
     val shizukuStatus by viewModel.shizukuStatus.collectAsState()
@@ -210,6 +212,10 @@ fun PhantomMainScreen(
     var showVoicePicker by remember { mutableStateOf(false) }
     var showRemoteListenSheet by remember { mutableStateOf(false) }
     var languagePickerKind by remember { mutableStateOf<LanguagePickerKind?>(null) }
+    var lastLanguagePickerKind by remember { mutableStateOf(LanguagePickerKind.MY_SOURCE) }
+    if (languagePickerKind != null) {
+        lastLanguagePickerKind = languagePickerKind!!
+    }
     var openDiagnosticsInSettings by remember { mutableStateOf(false) }
     var hasOverlayPerm by remember { mutableStateOf(viewModel.hasOverlayPermission()) }
     var hasBatteryWhitelist by remember { mutableStateOf(viewModel.isIgnoringBatteryOptimizations()) }
@@ -401,6 +407,8 @@ fun PhantomMainScreen(
                     Box(modifier = Modifier.tabLayerMotion(2)) {
                         SettingsTab(
                             settings = settings,
+                            settingsCorrupted = settingsCorrupted,
+                            isTabVisible = selectedTab == 2,
                             runtime = runtime,
                             shizukuStatus = shizukuStatus,
                             mcpRuntime = mcpRuntime,
@@ -414,6 +422,10 @@ fun PhantomMainScreen(
                             hasBatteryWhitelist = hasBatteryWhitelist,
                             initialExpandDiagnostics = openDiagnosticsInSettings,
                             onUpdate = { viewModel.updateSettings(it) },
+                            onResetCorruptedSettings = {
+                                viewModel.resetCorruptedSettings()
+                                showTransientTip("已恢复默认干净配置，可重新填写设置")
+                            },
                             onSwitchBackendMode = { mode ->
                                 viewModel.switchBridgeBackendMode(mode) { tip -> showTransientTip(tip) }
                             },
@@ -427,9 +439,16 @@ fun PhantomMainScreen(
                             onToggleMcp = { viewModel.setMcpServerEnabled(it) },
                             onRegenerateMcpToken = { viewModel.regenerateMcpToken() },
                             onUpdateMcpPort = { viewModel.updateMcpPort(it) },
-                            onTestPreview = { viewModel.testTtsPreview() },
-                            onTestTranslation = { viewModel.testTranslationConnection() },
-                            onTestLiveInterpret2 = { viewModel.testLiveInterpret2Connection() },
+                            onTestPreview = { key -> viewModel.testTtsPreview(apiKeyOverride = key) },
+                            onTestTranslation = { key, model ->
+                                viewModel.testTranslationConnection(apiKeyOverride = key, modelOverride = model)
+                            },
+                            onTestLiveInterpret2 = { astKey, asrKey ->
+                                viewModel.testLiveInterpret2Connection(
+                                    apiKeyOverride = astKey,
+                                    asrApiKeyOverride = asrKey,
+                                )
+                            },
                             onOpenManual = {
                                 dismissInputFocus()
                                 showManual = true
@@ -453,7 +472,10 @@ fun PhantomMainScreen(
             },
             onSaveCustomVoice = { origId, name, speakerId, resourceId ->
                 viewModel.stopTtsPreview()
-                viewModel.saveCustomVoice(origId, name, speakerId, resourceId)
+                val conflictErr = viewModel.saveCustomVoice(origId, name, speakerId, resourceId)
+                if (conflictErr != null) {
+                    showTransientTip(conflictErr)
+                }
             },
             onDeleteCustomVoice = { id ->
                 viewModel.deleteCustomVoice(id)
@@ -480,8 +502,8 @@ fun PhantomMainScreen(
             onDismiss = { showRemoteListenSheet = false },
         )
 
-        // 底部暖纸语种选择抽屉（明确区分「我说 / 发给对方 / 对方说 / 译给我看」四类语种）
-        val activeKind = languagePickerKind ?: LanguagePickerKind.MY_SOURCE
+        // 底部暖纸语种选择抽屉（U01：缓存最后一个非空 kind，退场 200ms 动画全程不闪回「我说出的语种」且禁用误触）
+        val activeKind = languagePickerKind ?: lastLanguagePickerKind
         val activeSelectedCode = when (activeKind) {
             LanguagePickerKind.MY_SOURCE -> if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
                 TranslationLanguages.resolveAst2Source(settings.translationSourceLang, settings.translationTargetLang)
@@ -508,7 +530,8 @@ fun PhantomMainScreen(
             pairedTargetCode = activeTargetForAutoCheck,
             selectedCode = activeSelectedCode,
             onSelect = { code ->
-                when (activeKind) {
+                val curKind = languagePickerKind ?: return@LanguagePickerSheetOverlay
+                when (curKind) {
                     LanguagePickerKind.MY_SOURCE -> viewModel.setTranslationSourceLang(code)
                     LanguagePickerKind.MY_TARGET -> viewModel.setTranslationTargetLang(code)
                     LanguagePickerKind.REMOTE_SOURCE -> viewModel.setRemoteSourceLang(code)
@@ -1176,13 +1199,17 @@ private fun ConsoleTab(
     )
     val pagerScope = rememberCoroutineScope()
 
-    // 外部状态（如悬浮球或 MCP）切模式时，同步平滑滚动工作台卡片（含滚动结束后的补齐同步，避免与程序化动画互咬）
+    // V4.2：仅以 targetSettingPage 为 key，通过 snapshotFlow 等待当前手势滚动结束后再执行平滑翻页，
+    // 彻底消除把 pagerState.isScrollInProgress 放入 LaunchedEffect key 导致 animateScrollToPage 下一帧自取消的循环！
     var lastSyncedExternalPage by remember { mutableIntStateOf(targetSettingPage) }
-    LaunchedEffect(targetSettingPage, pagerState.isScrollInProgress) {
-        if (!pagerState.isScrollInProgress && pagerState.currentPage != targetSettingPage) {
+    LaunchedEffect(targetSettingPage) {
+        if (pagerState.isScrollInProgress) {
+            androidx.compose.runtime.snapshotFlow { pagerState.isScrollInProgress }.first { !it }
+        }
+        if (pagerState.currentPage != targetSettingPage) {
             lastSyncedExternalPage = targetSettingPage
             pagerState.animateScrollToPage(targetSettingPage)
-        } else if (pagerState.currentPage == targetSettingPage) {
+        } else {
             lastSyncedExternalPage = targetSettingPage
         }
     }
@@ -1321,8 +1348,10 @@ private fun ConsoleTab(
         else -> "流式识别与合成 · ${if (m.firstAudioLatencyMs > 0) "最近首包 ${m.firstAudioLatencyMs}ms" else "待机中"}"
     }
 
-    // 供固定锚点区域（Hero / 空白处）转发水平滑动至中间工作台 Pager，实现全屏顺手左右切 3 场景
+    // U04：按屏幕密度将水平拖动与快甩阈值换算为 dp，消除高分屏裸像素过于敏感的问题
     val anchoredSwipeModifier = Modifier.pointerInput(pagerState) {
+        val distanceThresholdPx = 42.dp.toPx()
+        val flickDeltaThresholdPx = 8.dp.toPx()
         var totalDrag = 0f
         var lastDelta = 0f
         var startPage = 0
@@ -1340,8 +1369,8 @@ private fun ConsoleTab(
             onDragEnd = {
                 val curFrac = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 2f)
                 val target = when {
-                    lastDelta < -12f || totalDrag < -90f -> (startPage + 1).coerceAtMost(2)
-                    lastDelta > 12f || totalDrag > 90f -> (startPage - 1).coerceAtLeast(0)
+                    lastDelta < -flickDeltaThresholdPx || totalDrag < -distanceThresholdPx -> (startPage + 1).coerceAtMost(2)
+                    lastDelta > flickDeltaThresholdPx || totalDrag > distanceThresholdPx -> (startPage - 1).coerceAtLeast(0)
                     else -> curFrac.roundToInt().coerceIn(0, 2)
                 }
                 pagerScope.launch { pagerState.animateScrollToPage(target) }
@@ -1797,30 +1826,36 @@ private fun ConsoleTab(
                                         )
                                     }
                                     if (cardIsRecord && m.stagedHasClip) {
+                                        val canPreviewNow = isRunning &&
+                                            com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(
+                                                m.stagedState,
+                                                m.stagedHasClip,
+                                            )
                                         Text(
                                             text = "试听",
-                                            color = InkSub,
+                                            color = if (canPreviewNow) InkSub else InkFaint,
                                             fontSize = 12.sp,
                                             modifier = Modifier.warmTapClickable(
-                                                enabled = isRunning,
+                                                enabled = canPreviewNow,
                                                 onClick = onPreviewStagedClip,
                                             ),
                                         )
                                         if (m.stagedState == StagedClipState.DONE) {
+                                            val canRearmNow = isRunning && settings.voiceMode == VoiceMode.AI_CHANGE
                                             Text(
                                                 text = "再备",
-                                                color = Sage,
+                                                color = if (canRearmNow) Sage else InkFaint,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 modifier = Modifier.warmTapClickable(
-                                                    enabled = isRunning,
+                                                    enabled = canRearmNow,
                                                     onClick = onRearmStagedClip,
                                                 ),
                                             )
                                         }
                                         Text(
                                             text = "清空",
-                                            color = InkFaint,
+                                            color = InkSub,
                                             fontSize = 12.sp,
                                             modifier = Modifier.warmTapClickable(
                                                 enabled = isRunning,

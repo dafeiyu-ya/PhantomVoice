@@ -277,6 +277,7 @@ object AudioBridgeChildMain {
             targetRecDevice: String = "-",
             remoteCaptureReady: Boolean = false,
             muteOriginalActive: Boolean = false,
+            policyRev: Long = 0L,
             error: String = "",
         ) {
             runCatching {
@@ -293,6 +294,7 @@ object AudioBridgeChildMain {
                     .put("targetRecDevice", targetRecDevice)
                     .put("remoteCaptureReady", remoteCaptureReady)
                     .put("muteOriginalActive", muteOriginalActive)
+                    .put("policyRev", policyRev)
                     .put("bridgeUid", myUid)
                     .put("error", error)
                 sendFrame(AudioBridgeProtocol.TYPE_TELEMETRY, obj.toString().toByteArray(Charsets.UTF_8))
@@ -352,6 +354,8 @@ object AudioBridgeChildMain {
         val remoteRecGeneration = AtomicLong(0L)
         val remoteCaptureReadyFlag = AtomicBoolean(false)
         val muteOriginalActiveFlag = AtomicBoolean(false)
+        val appliedPolicyRev = AtomicLong(0L)
+        val injectClearGen = AtomicLong(0L)
         val activeRemoteUsagesRef = AtomicReference(remoteCaptureUsages)
         val bridgeReadyFlag = AtomicBoolean(false)
         var recCallback: AudioManager.AudioRecordingCallback? = null
@@ -375,6 +379,7 @@ object AudioBridgeChildMain {
                 targetRecDevice = activeTargetRecDev.get(),
                 remoteCaptureReady = remoteCaptureReadyFlag.get(),
                 muteOriginalActive = muteOriginalActiveFlag.get(),
+                policyRev = appliedPolicyRev.get(),
                 error = error,
             )
         }
@@ -383,7 +388,12 @@ object AudioBridgeChildMain {
          * 原地重建/热切换 Mix 2 独立 AudioPolicy（下行白名单播放内录/静音），全程零触碰 Mix 1 虚拟麦！
          * P0 防黑洞兜底：若请求 muteOriginal=true 但回环 AudioRecord 创建失败，立刻注销静音策略并回退 LOOP_BACK_AND_RENDER 恢复原声。
          */
-        fun reconfigureRemotePolicy(usages: List<Int>, wantMuteOriginal: Boolean, notifyTelemetry: Boolean) {
+        fun reconfigureRemotePolicy(
+            usages: List<Int>,
+            wantMuteOriginal: Boolean,
+            notifyTelemetry: Boolean,
+            policyRev: Long? = null,
+        ) {
             val sanitizedUsages = usages.distinct().ifEmpty {
                 listOf(
                     AudioAttributes.USAGE_VOICE_COMMUNICATION,
@@ -459,6 +469,9 @@ object AudioBridgeChildMain {
                     }
                     remoteCaptureReadyFlag.set(false)
                     muteOriginalActiveFlag.set(false)
+                }
+                if (policyRev != null) {
+                    appliedPolicyRev.set(policyRev)
                 }
             }
             if (notifyTelemetry && running.get()) {
@@ -769,6 +782,7 @@ object AudioBridgeChildMain {
                     val want = remoteCaptureActive.get()
                     if (!want) {
                         consecutiveReadErrs = 0
+                        downsampler.reset()
                         if (recordingNow && currentRec != null) {
                             synchronized(remoteRecLock) {
                                 if (remoteRecGeneration.get() == currentGen && remoteRecordRef.get() === currentRec) {
@@ -806,6 +820,7 @@ object AudioBridgeChildMain {
                         currentGen = gen
                         recordingNow = false
                         consecutiveReadErrs = 0
+                        downsampler.reset()
                     }
 
                     if (!recordingNow) {
@@ -879,6 +894,13 @@ object AudioBridgeChildMain {
                         continue
                     }
                     consecutiveReadErrs = 0
+                    if (running.get() && remoteCaptureActive.get() &&
+                        remoteRecGeneration.get() == currentGen && remoteRecordRef.get() === rec
+                    ) {
+                        if (remoteCaptureReadyFlag.compareAndSet(false, true)) {
+                            pushTelemetryNow(error = "")
+                        }
+                    }
                     val pcm16k = downsampler.stereo48kToMono16kLe(readBuf, readShorts)
                     if (pcm16k.isNotEmpty() && remoteCaptureActive.get() && remoteRecGeneration.get() == currentGen) {
                         runCatching {
@@ -904,27 +926,41 @@ object AudioBridgeChildMain {
                 val chunk = ShortArray(INJECT_CHUNK_FRAMES * INJECT_CHANNELS)
                 var consecutiveZeroWrites = 0
                 while (running.get()) {
+                    val clearGenAtRead = injectClearGen.get()
                     ringBuffer.readOrSilence(chunk, useComfortNoise = true)
-                    val written = track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING)
-                    if (written < 0) {
-                        requestStop("track_write_err_$written")
-                        break
-                    }
-                    if (written == 0) {
-                        if (!running.get()) break
-                        consecutiveZeroWrites++
-                        if (consecutiveZeroWrites >= 25) {
-                            requestStop("track_write_zero")
+                    var offset = 0
+                    var fatalWrite = false
+                    while (offset < chunk.size && running.get()) {
+                        if (injectClearGen.get() != clearGenAtRead) {
+                            // 收到清队指令，立刻放弃旧帧剩余尾部防止旧声反灌
                             break
                         }
-                        try {
-                            Thread.sleep(10)
-                        } catch (_: InterruptedException) {
+                        val written = track.write(chunk, offset, chunk.size - offset, AudioTrack.WRITE_BLOCKING)
+                        if (written < 0) {
+                            requestStop("track_write_err_$written")
+                            fatalWrite = true
                             break
                         }
-                    } else {
-                        consecutiveZeroWrites = 0
+                        if (written == 0) {
+                            if (!running.get()) break
+                            consecutiveZeroWrites++
+                            if (consecutiveZeroWrites >= 25) {
+                                requestStop("track_write_zero")
+                                fatalWrite = true
+                                break
+                            }
+                            try {
+                                Thread.sleep(10)
+                            } catch (_: InterruptedException) {
+                                fatalWrite = true
+                                break
+                            }
+                        } else {
+                            consecutiveZeroWrites = 0
+                            offset += written
+                        }
                     }
+                    if (fatalWrite) break
                 }
             }, "pv-inject-writer").apply { start() }
 
@@ -949,6 +985,7 @@ object AudioBridgeChildMain {
                         ringBuffer.write(stereo48k)
                     }
                     AudioBridgeProtocol.TYPE_CLEAR_QUEUE -> {
+                        injectClearGen.incrementAndGet()
                         ringBuffer.clear()
                         upsampler.reset()
                     }
@@ -975,7 +1012,13 @@ object AudioBridgeChildMain {
                                 }
                             }
                             val newMute = cfg.optBoolean("muteOriginal", false)
-                            reconfigureRemotePolicy(newUsages, newMute, notifyTelemetry = true)
+                            val newPolicyRev = if (cfg.has("policyRev")) cfg.optLong("policyRev", 0L) else null
+                            reconfigureRemotePolicy(
+                                usages = newUsages,
+                                wantMuteOriginal = newMute,
+                                notifyTelemetry = true,
+                                policyRev = newPolicyRev,
+                            )
                         }
                     }
                     AudioBridgeProtocol.TYPE_CLOSE -> {

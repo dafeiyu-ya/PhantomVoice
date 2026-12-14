@@ -409,14 +409,16 @@ class PhantomMcpToolExecutor(
         VoiceChangerService.stop(context)
         val deadline = System.currentTimeMillis() + 2_500L
         while (System.currentTimeMillis() < deadline) {
-            if (PhantomRuntimeHub.snapshot.value.runState == EngineRunState.STOPPED) break
+            val snap = PhantomRuntimeHub.snapshot.value
+            if (snap.runState == EngineRunState.STOPPED && !snap.teardownPending) break
             delay(100)
         }
-        val finalState = PhantomRuntimeHub.snapshot.value.runState
+        val finalSnap = PhantomRuntimeHub.snapshot.value
         val status = handleGetStatus()
-        if (finalState != EngineRunState.STOPPED) {
+        if (finalSnap.runState != EngineRunState.STOPPED || finalSnap.teardownPending) {
+            val detail = if (finalSnap.teardownPending) "正在注销通道" else finalSnap.runState.name.lowercase()
             return McpToolCallResult(
-                text = "已发出停止指令，但引擎尚未确认完全退出（当前状态：${finalState.name.lowercase()}），请稍后调用 get_status 复核。",
+                text = "已发出停止指令，但引擎尚未确认完全退出（当前状态：$detail），请稍后调用 get_status 复核。",
                 structuredContent = status.structuredContent,
                 isError = true,
             )
@@ -542,6 +544,12 @@ class PhantomMcpToolExecutor(
                 if (snap.sceneMode != SceneMode.RECORD_SEND) {
                     return McpToolCallResult(text = "当前未处于「录音发送」场景，无法重备语音条。", isError = true)
                 }
+                if (snap.mode != VoiceMode.AI_CHANGE) {
+                    return McpToolCallResult(
+                        text = "当前处于 ${snap.mode.name.lowercase()} 模式，请先切回 ai_change 后再重备语音条。",
+                        isError = true,
+                    )
+                }
                 if (!snap.metrics.stagedHasClip) {
                     return McpToolCallResult(text = "当前没有可重备的已缓存语音条。", isError = true)
                 }
@@ -571,11 +579,24 @@ class PhantomMcpToolExecutor(
                 return McpToolCallResult(text = "已重新备好当前语音条，切到目标应用按住录音即可自动灌入。")
             }
             "preview" -> {
-                if (!running || !PhantomRuntimeHub.snapshot.value.metrics.stagedHasClip) {
+                val snap = PhantomRuntimeHub.snapshot.value
+                val m = snap.metrics
+                if (!running || !m.stagedHasClip) {
                     return McpToolCallResult(text = "当前没有可试听的已备语音条。", isError = true)
                 }
+                if (!com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(m.stagedState, m.stagedHasClip)) {
+                    return McpToolCallResult(
+                        text = "当前语音条正处于 ${m.stagedState.name.lowercase()} 状态，暂不可试听。",
+                        isError = true,
+                    )
+                }
                 VoiceChangerService.previewStagedClip(context)
-                return McpToolCallResult(text = "正在本机播放试听当前已备变声语音条。")
+                return McpToolCallResult(
+                    text = "已向本机试听通道提交播放请求（当前语音条：${m.stagedState.name.lowercase()}）。",
+                    structuredContent = JSONObject()
+                        .put("preview_requested", true)
+                        .put("clip_id", m.stagedClipId),
+                )
             }
         }
 
@@ -634,9 +655,13 @@ class PhantomMcpToolExecutor(
                 delay(30)
             }
             val syncedSnap = PhantomRuntimeHub.snapshot.value
-            if (syncedSnap.mode != VoiceMode.AI_CHANGE || syncedSnap.sceneMode != SceneMode.RECORD_SEND) {
+            if (syncedSnap.runState != EngineRunState.RUNNING ||
+                syncedSnap.mode != VoiceMode.AI_CHANGE ||
+                syncedSnap.sceneMode != SceneMode.RECORD_SEND ||
+                syncedSnap.speakerId != settings.speakerId
+            ) {
                 return McpToolCallResult(
-                    text = "引擎未处于「录音发送 + AI 变声」就绪态，已拒绝发起合成。",
+                    text = "引擎未在规定时间内同步到「录音发送 + AI 变声 + 目标音色（$voiceName）」，已拒绝发起合成。",
                     isError = true,
                 )
             }
@@ -647,7 +672,13 @@ class PhantomMcpToolExecutor(
             val reqToken = "mcp-${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
 
             val synthStartedAt = System.currentTimeMillis()
-            VoiceChangerService.synthesizeTextClip(context, text, requestToken = reqToken)
+            // A01：将已核验的目标 speakerId 作为不可变参数直传服务与管线，杜绝异步设置漂移导致错音色提交 READY
+            VoiceChangerService.synthesizeTextClip(
+                context = context,
+                text = text,
+                requestToken = reqToken,
+                speakerId = settings.speakerId,
+            )
             val deadline = synthStartedAt + SYNTHESIZE_WAIT_TIMEOUT_MS
             delay(80)
             var assignedReqSeq = 0L
@@ -665,7 +696,9 @@ class PhantomMcpToolExecutor(
                         p.stagedText.trim() == text &&
                         p.stagedSpeakerId == settings.speakerId
                     if (isFreshReady) {
-                        if (previewLocally) {
+                        val previewRequested = previewLocally &&
+                            com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(p.stagedState, p.stagedHasClip)
+                        if (previewRequested) {
                             VoiceChangerService.previewStagedClip(context)
                         }
                         val durSec = String.format(java.util.Locale.US, "%.1f", p.stagedDurationMs / 1000.0)
@@ -676,7 +709,8 @@ class PhantomMcpToolExecutor(
                             .put("speaker_name", voiceName)
                             .put("duration_ms", p.stagedDurationMs)
                             .put("text", text)
-                            .put("preview_started", previewLocally)
+                            .put("preview_requested", previewRequested)
+                            .put("preview_started", previewRequested)
                         return McpToolCallResult(
                             text = "已用「$voiceName」合成变声语音条（${durSec}s）并备好！现在切到目标应用按住说话即可自动灌入。",
                             structuredContent = data,
@@ -747,7 +781,13 @@ class PhantomMcpToolExecutor(
     ): McpToolCallResult {
         val (result, patchTransform) = prepareSettingsPatch(args, allowEarMonitorWhenStopped)
         if (!result.isError && patchTransform != null) {
-            settingsStore.update(patchTransform)
+            val saved = settingsStore.update(patchTransform)
+            if (!saved) {
+                return McpToolCallResult(
+                    text = "配置保存失败：本地持久化配置文件损坏不可读，已保护原数据未覆写，请在幻声AI 设置页确认恢复默认配置后重试。",
+                    isError = true,
+                )
+            }
         }
         return result
     }

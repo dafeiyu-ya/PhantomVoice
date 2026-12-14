@@ -39,6 +39,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // U03：麦克风系统授权弹窗期间若 Activity 因配置变化/内存回收重建，恢复待启动意图，避免授权后无反应
+        pendingStartAfterPermission = savedInstanceState?.getBoolean(KEY_PENDING_START_AFTER_PERM, false) ?: false
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
@@ -51,6 +53,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_PENDING_START_AFTER_PERM, pendingStartAfterPermission)
     }
 
     override fun onStart() {
@@ -90,5 +97,9 @@ class MainActivity : ComponentActivity() {
             }
             viewModel.startEngine()
         }
+    }
+
+    private companion object {
+        const val KEY_PENDING_START_AFTER_PERM = "pending_start_after_permission"
     }
 }

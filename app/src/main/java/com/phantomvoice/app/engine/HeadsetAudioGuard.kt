@@ -18,7 +18,7 @@ object HeadsetAudioGuard {
     const val TIP_MONITOR_NEEDS_HEADSET = "变声发给对方不受影响 · 仅监听耳返需佩戴耳机防啸叫"
     const val TIP_MONITOR_OPENED = "耳返已开 · 监听你发出的声音"
     const val TIP_REMOTE_DUBBING_NEEDS_HEADSET = "「翻译对方声音」需佩戴耳机防回声"
-    const val TIP_REMOTE_DUBBING_ENABLED = "已开启翻译对方声音 · 已选拾音轨原声已静音，直接播报译文"
+    const val TIP_REMOTE_DUBBING_ENABLED = "已开启翻译对方声音 · 正在切换所选拾音轨静音并播报译文"
     const val TIP_REMOTE_DUBBING_DISABLED = "已关闭翻译对方声音 · 恢复对方原声并仅显示双语字幕"
 
     fun isHeadsetDeviceType(deviceType: Int): Boolean = when (deviceType) {

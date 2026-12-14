@@ -111,7 +111,7 @@ class SubtitleOverlayController(
             engineType = snapshot.translationEngine,
         )
         val pairLabel = if (remoteSrc == TranslationLanguages.AUTO) {
-            "多语自动→${TranslationLanguages.shortName(remoteTgt)}"
+            "自动→${TranslationLanguages.shortName(remoteTgt)}"
         } else {
             TranslationLanguages.shortPairLabel(remoteSrc, remoteTgt)
         }

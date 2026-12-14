@@ -1593,4 +1593,159 @@ class PhantomVoiceUnitTest {
         assertFalse(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(com.phantomvoice.app.doubao.DoubaoApiException("RATE_LIMIT", "429")))
         assertFalse(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isRetryableTtsError(com.phantomvoice.app.doubao.DoubaoApiException("TTS3_4001", "bad speaker")))
     }
+
+    @Test
+    fun audit5_bridgeOutboundWriterPolicyRetryAndNonBlockingClear() {
+        val rawFrames = java.util.concurrent.CopyOnWriteArrayList<com.phantomvoice.app.bridge.AudioBridgeProtocol.Frame>()
+        val stallFirstWrite = java.util.concurrent.atomic.AtomicBoolean(false)
+        val stallEntered = java.util.concurrent.CountDownLatch(1)
+        val pipeOut = object : java.io.OutputStream() {
+            private val buf = java.io.ByteArrayOutputStream()
+            override fun write(b: Int) {
+                buf.write(b)
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                buf.write(b, off, len)
+            }
+            override fun flush() {
+                if (stallFirstWrite.compareAndSet(true, false)) {
+                    stallEntered.countDown()
+                    Thread.sleep(220L)
+                }
+                val bytes = buf.toByteArray()
+                buf.reset()
+                if (bytes.isNotEmpty()) {
+                    val din = java.io.DataInputStream(java.io.ByteArrayInputStream(bytes))
+                    while (din.available() > 0) {
+                        val f = com.phantomvoice.app.bridge.AudioBridgeProtocol.readFrame(din) ?: break
+                        rawFrames.add(f)
+                    }
+                }
+            }
+        }
+        val writer = com.phantomvoice.app.bridge.BridgeOutboundWriter(
+            output = java.io.DataOutputStream(pipeOut),
+            onWriteFailure = {},
+        )
+        try {
+            // A02：相同轨道与静音策略两次重试（不同 policyRev）均必须真实落盘，不被静默吞掉
+            assertTrue(writer.enqueueRemotePolicy(listOf(1, 2), true, policyRev = 1L))
+            val deadline1 = System.currentTimeMillis() + 1_000L
+            while (rawFrames.size < 1 && System.currentTimeMillis() < deadline1) Thread.sleep(10L)
+            assertTrue(writer.enqueueRemotePolicy(listOf(1, 2), true, policyRev = 2L))
+            val deadline2 = System.currentTimeMillis() + 1_000L
+            while (rawFrames.size < 2 && System.currentTimeMillis() < deadline2) Thread.sleep(10L)
+
+            assertEquals(2, rawFrames.size)
+            val rev1 = org.json.JSONObject(rawFrames[0].payload.toString(Charsets.UTF_8)).getLong("policyRev")
+            val rev2 = org.json.JSONObject(rawFrames[1].payload.toString(Charsets.UTF_8)).getLong("policyRev")
+            assertEquals(1L, rev1)
+            assertEquals(2L, rev2)
+
+            // A06：底层写流阻塞 220ms 时调用 enqueueClear 绝不阻塞调用线程（< 60ms 返回），且丢弃旧代排队 PCM
+            rawFrames.clear()
+            stallFirstWrite.set(true)
+            writer.enqueuePcm(com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K, byteArrayOf(1, 2, 3, 4))
+            assertTrue(stallEntered.await(1_000L, java.util.concurrent.TimeUnit.MILLISECONDS))
+            writer.enqueuePcm(com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K, byteArrayOf(9, 9, 9, 9))
+            val t0 = System.nanoTime()
+            writer.enqueueClear()
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("A06：清队不得在调用线程等待写锁，实际耗时=${elapsedMs}ms", elapsedMs < 60L)
+            writer.enqueuePcm(com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K, byteArrayOf(7, 7, 7, 7))
+
+            val deadline3 = System.currentTimeMillis() + 1_500L
+            while (rawFrames.none { it.type == com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K && it.payload.contentEquals(byteArrayOf(7, 7, 7, 7)) } &&
+                System.currentTimeMillis() < deadline3
+            ) {
+                Thread.sleep(15L)
+            }
+            val clearIdx = rawFrames.indexOfFirst { it.type == com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_CLEAR_QUEUE }
+            val newPcmIdx = rawFrames.indexOfLast { it.type == com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K && it.payload.contentEquals(byteArrayOf(7, 7, 7, 7)) }
+            assertTrue("A06：CLEAR 屏障必须先于新代首帧落盘", clearIdx >= 0 && newPcmIdx > clearIdx)
+            assertTrue("A06：清队前排队的旧帧 (9,9,9,9) 必须被丢弃", rawFrames.none { it.payload.contentEquals(byteArrayOf(9, 9, 9, 9)) })
+        } finally {
+            writer.closeGracefully(100L)
+        }
+    }
+
+    @Test
+    fun audit5_downsamplerSplitCarryAndMcpProtocolVersionAndTtsFinalErrors() {
+        // B07：任意拆块（4+8、1+2+3+6 等）降采样结果与整块逐字节一致
+        val whole = ShortArray(24) { idx -> ((idx + 1) * 120).toShort() }
+        val expected = com.phantomvoice.app.bridge.PcmDownsamplerTo16kMono().stereo48kToMono16kLe(whole)
+        val splitDs = com.phantomvoice.app.bridge.PcmDownsamplerTo16kMono()
+        val out = java.io.ByteArrayOutputStream()
+        for (range in listOf(0 until 4, 4 until 12, 12 until 13, 13 until 15, 15 until 24)) {
+            val part = whole.copyOfRange(range.first, range.last + 1)
+            out.write(splitDs.stereo48kToMono16kLe(part))
+        }
+        assertTrue("B07：拆块降采样应与整块完全一致", expected.contentEquals(out.toByteArray()))
+        splitDs.reset()
+        assertEquals(0, splitDs.stereo48kToMono16kLe(ShortArray(4)).size)
+        splitDs.reset()
+        assertEquals(0, splitDs.stereo48kToMono16kLe(ShortArray(2)).size)
+
+        // B02：final 事件区分正常 FLUSHED/CLOSED 与 FAILED/ERROR/TIMEOUT/ABORT
+        assertNull(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.extractFinalErrorReason(org.json.JSONObject("""{"reason":"FLUSHED"}""")))
+        assertNull(com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.extractFinalErrorReason(org.json.JSONObject("""{"reason":"CLOSED"}""")))
+        assertEquals("FAILED", com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.extractFinalErrorReason(org.json.JSONObject("""{"reason":"FAILED"}""")))
+        assertEquals("TIMEOUT", com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.extractFinalErrorReason(org.json.JSONObject("""{"status":"TIMEOUT"}""")))
+
+        // B01：区分标点微调与新分句变化
+        assertTrue(com.phantomvoice.app.engine.RemoteTranslationPipeline.isTrivialPunctuationVariant("Please go.", "Please go"))
+        assertFalse(com.phantomvoice.app.engine.RemoteTranslationPipeline.isTrivialPunctuationVariant("Please go. No, please wait.", "Please go."))
+
+        // C01：统一试听许可
+        assertTrue(com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(com.phantomvoice.app.engine.StagedClipState.READY, true))
+        assertTrue(com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(com.phantomvoice.app.engine.StagedClipState.DONE, true))
+        assertFalse(com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(com.phantomvoice.app.engine.StagedClipState.SYNTHESIZING, true))
+        assertFalse(com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(com.phantomvoice.app.engine.StagedClipState.INJECTING, true))
+        assertFalse(com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(com.phantomvoice.app.engine.StagedClipState.READY, false))
+
+        // C02：MCP 显式传递不支持或空 MCP-Protocol-Version 返回 400 且不执行工具/不回显
+        val executed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val router = com.phantomvoice.app.mcp.McpProtocolRouter(
+            serverVersion = "2.3.3",
+            bearerTokenProvider = { "test-tok" },
+            executor = object : com.phantomvoice.app.mcp.McpToolExecutor {
+                override suspend fun execute(name: String, arguments: org.json.JSONObject): com.phantomvoice.app.mcp.McpToolCallResult {
+                    executed.set(true)
+                    return com.phantomvoice.app.mcp.McpToolCallResult(text = "ok")
+                }
+            },
+        )
+        val badResp = kotlinx.coroutines.runBlocking {
+            router.handle(
+                com.phantomvoice.app.mcp.McpHttpRequest(
+                    method = "POST",
+                    path = "/mcp",
+                    headers = mapOf(
+                        "Authorization" to "Bearer test-tok",
+                        "mcp-protocol-version" to "unsupported-9999",
+                    ),
+                    body = """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""",
+                ),
+            )
+        }
+        assertEquals(400, badResp.statusCode)
+        assertNull(badResp.headers["MCP-Protocol-Version"])
+        assertFalse(executed.get())
+
+        val okResp = kotlinx.coroutines.runBlocking {
+            router.handle(
+                com.phantomvoice.app.mcp.McpHttpRequest(
+                    method = "POST",
+                    path = "/mcp",
+                    headers = mapOf(
+                        "Authorization" to "Bearer test-tok",
+                        "MCP-Protocol-Version" to "2025-11-25",
+                    ),
+                    body = """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""",
+                ),
+            )
+        }
+        assertEquals(200, okResp.statusCode)
+        assertEquals("2025-11-25", okResp.headers["MCP-Protocol-Version"])
+    }
 }

@@ -87,6 +87,8 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         initialValue = PhantomSettings(),
     )
 
+    val settingsCorrupted: StateFlow<Boolean> = store.decodeCorrupted
+
     val runtime: StateFlow<RuntimeSnapshot> = PhantomRuntimeHub.snapshot
     val mcpRuntime: StateFlow<McpRuntimeSnapshot> = McpRuntimeHub.snapshot
 
@@ -355,33 +357,66 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** 新增或编辑自定义音色（支持专属 Resource ID），保存后自动选中方便立即试听。 */
+    fun resetCorruptedSettings() {
+        viewModelScope.launch {
+            store.resetCorruptedSettings()
+        }
+    }
+
+    /** 新增或编辑自定义音色（支持专属 Resource ID），保存前拦截内置或重复 ID 冲突，保存后自动选中方便立即试听。 */
     fun saveCustomVoice(
         originalId: String?,
         name: String,
         speakerId: String,
         resourceId: String,
-    ) {
+    ): String? {
         val cleanId = speakerId.trim()
-        if (cleanId.isEmpty()) return
+        if (cleanId.isEmpty()) return "请填写 Speaker ID"
+        if (DoubaoVoicePresets.all.any { it.id.equals(cleanId, ignoreCase = true) }) {
+            return "与内置音色 ID 冲突，请勿使用内置声线 ID"
+        }
+        val matchKey = originalId?.trim()?.takeIf { it.isNotEmpty() }
+        val existingVoices = settings.value.customVoices
+        val duplicateOther = existingVoices.any { item ->
+            val itemId = item.id.trim()
+            itemId.equals(cleanId, ignoreCase = true) &&
+                (matchKey == null || !itemId.equals(matchKey, ignoreCase = true))
+        }
+        if (duplicateOther) {
+            return "已存在相同 ID 的自定义音色，请先修改或删除旧项"
+        }
         val cleanName = name.trim().ifEmpty { cleanId }
         val cleanRes = resourceId.trim()
         updateSettings { cur ->
             val updated = cur.customVoices.toMutableList()
-            val matchKey = originalId?.trim()?.takeIf { it.isNotEmpty() } ?: cleanId
-            val existingIdx = updated.indexOfFirst { it.id.trim() == matchKey }
+            val existingIdx = if (matchKey != null) {
+                updated.indexOfFirst { it.id.trim().equals(matchKey, ignoreCase = true) }
+            } else {
+                -1
+            }
             val entry = CustomVoicePreset(id = cleanId, name = cleanName, resourceId = cleanRes)
             if (existingIdx >= 0) {
+                if (updated.anyIndexed { idx, item -> idx != existingIdx && item.id.trim().equals(cleanId, ignoreCase = true) }) {
+                    return@updateSettings cur
+                }
                 updated[existingIdx] = entry
-                // 若修改了 ID，顺便移除同 ID 的其他重复项
-                val dedup = updated.filterIndexed { idx, item -> idx == existingIdx || item.id.trim() != cleanId }
-                cur.copy(customVoices = dedup, speakerId = cleanId)
+                cur.copy(customVoices = updated, speakerId = cleanId)
             } else {
-                updated.removeAll { it.id.trim() == cleanId }
+                if (updated.any { it.id.trim().equals(cleanId, ignoreCase = true) }) {
+                    return@updateSettings cur
+                }
                 updated.add(0, entry)
                 cur.copy(customVoices = updated, speakerId = cleanId)
             }
         }
+        return null
+    }
+
+    private inline fun <T> List<T>.anyIndexed(predicate: (index: Int, T) -> Boolean): Boolean {
+        for (i in indices) {
+            if (predicate(i, this[i])) return true
+        }
+        return false
     }
 
     fun deleteCustomVoice(id: String) {
@@ -514,7 +549,8 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         return when {
-            wantOn -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_ENABLED
+            wantOn && runtime.value.runState == EngineRunState.RUNNING -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_ENABLED
+            wantOn -> "已开启翻译对方声音 · 启动引擎后将自动静音所选轨原声并播报译文"
             cur.remoteSubtitleOverlayEnabled -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_DISABLED
             else -> "已关闭翻译对方声音 · 已恢复对方原声（悬浮字幕当前已关）"
         }
@@ -581,15 +617,20 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         return null
     }
 
-    /** 测试火山引擎豆包同声传译 2.0 WebSocket 建连与鉴权握手（零音频计费，支持自动复用 03 密钥）。 */
-    fun testLiveInterpret2Connection() {
+    /** 测试火山引擎豆包同声传译 2.0 WebSocket 建连与鉴权握手（零音频计费，支持自动复用 03 密钥与即时输入覆盖）。 */
+    fun testLiveInterpret2Connection(apiKeyOverride: String? = null, asrApiKeyOverride: String? = null) {
         liveInterpret2TestJob?.cancel()
-        val cfg = settings.value.effectiveLiveInterpret2Config()
+        val cur = settings.value
+        val effectiveSettings = cur.copy(
+            doubaoAsr = if (asrApiKeyOverride != null) cur.doubaoAsr.copy(apiKey = asrApiKeyOverride.trim()) else cur.doubaoAsr,
+            liveInterpret2 = if (apiKeyOverride != null) cur.liveInterpret2.copy(apiKey = apiKeyOverride.trim()) else cur.liveInterpret2,
+        )
+        val cfg = effectiveSettings.effectiveLiveInterpret2Config()
         if (!cfg.isConfigured()) {
             _liveInterpret2TestStatus.value = "请先在「03 · 豆包语音服务」或此处填写火山引擎 API Key"
             return
         }
-        val engine = VolcLiveInterpret2Engine { settings.value.effectiveLiveInterpret2Config() }
+        val engine = VolcLiveInterpret2Engine { cfg }
         liveInterpret2TestJob = viewModelScope.launch(Dispatchers.IO) {
             _liveInterpret2TestBusy.value = true
             _liveInterpret2TestStatus.value = "正在握手同声传译 2.0 服务…"
@@ -606,15 +647,19 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** 测试火山方舟翻译模型连通性与延迟。 */
-    fun testTranslationConnection() {
+    /** 测试火山方舟翻译模型连通性与延迟（支持传入未落盘的即时编辑值防旧快照竞态）。 */
+    fun testTranslationConnection(apiKeyOverride: String? = null, modelOverride: String? = null) {
         translationTestJob?.cancel()
         val cur = settings.value
-        if (!cur.arkTranslation.isConfigured()) {
+        val arkCfg = cur.arkTranslation.copy(
+            apiKey = apiKeyOverride?.trim() ?: cur.arkTranslation.apiKey,
+            model = modelOverride?.trim() ?: cur.arkTranslation.model,
+        )
+        if (!arkCfg.isConfigured()) {
             _translationTestStatus.value = "请先填写火山方舟 API Key 与模型 ID"
             return
         }
-        val engine = VolcArkTranslationEngine { settings.value.arkTranslation }
+        val engine = VolcArkTranslationEngine { arkCfg }
         val testReq = resolveArkConnectivityTestRequest(
             sourceLang = cur.translationSourceLang,
             targetLang = cur.translationTargetLang,
@@ -652,12 +697,16 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun previewStagedClip() {
-        if (runtime.value.runState != EngineRunState.RUNNING) return
+        val snap = runtime.value
+        if (snap.runState != EngineRunState.RUNNING) return
+        if (!com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(snap.metrics.stagedState, snap.metrics.stagedHasClip)) return
         VoiceChangerService.previewStagedClip(getApplication())
     }
 
     fun rearmStagedClip() {
-        if (runtime.value.runState != EngineRunState.RUNNING) return
+        val snap = runtime.value
+        if (snap.runState != EngineRunState.RUNNING) return
+        if (snap.sceneMode != SceneMode.RECORD_SEND || snap.mode != VoiceMode.AI_CHANGE) return
         VoiceChangerService.rearmStagedClip(getApplication())
     }
 
@@ -674,10 +723,10 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         VoiceChangerService.stop(getApplication())
     }
 
-    /** 开关本机回环 MCP 服务（首次开启自动生成随机 Bearer Token）。 */
+    /** 开关本机回环 MCP 服务（首次开启自动生成随机 Bearer Token；配置损坏拒写时不启动服务）。 */
     fun setMcpServerEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            store.update { cur ->
+            val saved = store.update { cur ->
                 val token = if (enabled && cur.mcpBearerToken.isBlank()) {
                     McpRuntimeHub.generateBearerToken()
                 } else {
@@ -685,6 +734,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                 }
                 cur.copy(mcpServerEnabled = enabled, mcpBearerToken = token)
             }
+            if (!saved && enabled) return@launch
             if (enabled) {
                 McpServerService.start(getApplication())
             } else {
@@ -726,11 +776,16 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         ContextCompat.checkSelfPermission(getApplication(), android.Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    /** 试听当前豆包 3.0 音色：先完整缓冲整句 PCM 再经平滑媒体轨播放，彻底杜绝网络抖动卡顿与切音色重叠。 */
-    fun testTtsPreview() {
+    /** 试听当前豆包 3.0 音色：先完整缓冲整句 PCM 再经平滑媒体轨播放，支持传入即时编辑的 API Key。 */
+    fun testTtsPreview(apiKeyOverride: String? = null) {
         stopTtsPreview()
         val cur = settings.value
-        val ttsCfg = cur.effectiveTtsConfig()
+        val effective = if (apiKeyOverride != null) {
+            cur.copy(doubaoAsr = cur.doubaoAsr.copy(apiKey = apiKeyOverride.trim()))
+        } else {
+            cur
+        }
+        val ttsCfg = effective.effectiveTtsConfig()
         if (!ttsCfg.isConfigured()) {
             _previewStatus.value = "请先在「设置 → 豆包语音服务」填写火山引擎 API Key"
             return
