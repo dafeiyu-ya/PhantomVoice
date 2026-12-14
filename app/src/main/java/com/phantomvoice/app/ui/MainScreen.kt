@@ -423,8 +423,11 @@ fun PhantomMainScreen(
                             initialExpandDiagnostics = openDiagnosticsInSettings,
                             onUpdate = { viewModel.updateSettings(it) },
                             onResetCorruptedSettings = {
-                                viewModel.resetCorruptedSettings()
-                                showTransientTip("已恢复默认干净配置，可重新填写设置")
+                                viewModel.resetCorruptedSettings { ok ->
+                                    showTransientTip(
+                                        if (ok) "已恢复默认干净配置，可重新填写设置" else "恢复默认配置失败，请重试",
+                                    )
+                                }
                             },
                             onSwitchBackendMode = { mode ->
                                 viewModel.switchBridgeBackendMode(mode) { tip -> showTransientTip(tip) }
@@ -1300,52 +1303,52 @@ private fun ConsoleTab(
     }
 
     val heroTitle = when {
-        runtime.runState == EngineRunState.STARTING -> "正在启动声控引擎…"
-        runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "通话优先 · 已自动退让"
-        runtime.runState == EngineRunState.ERROR -> "启动受阻"
-        !isRunning -> "轻触启动声控引擎"
-        settings.voiceMode == VoiceMode.MUTE -> "当前处于闭麦静音"
-        !isRecord && settings.voiceMode == VoiceMode.PASSTHROUGH -> "原声直通模式"
+        runtime.runState == EngineRunState.STARTING -> "正在启动…"
+        runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "系统通话中 · 已暂停"
+        runtime.runState == EngineRunState.ERROR -> "启动失败"
+        !isRunning -> "轻触启动"
+        settings.voiceMode == VoiceMode.MUTE -> "已闭麦静音"
+        !isRecord && settings.voiceMode == VoiceMode.PASSTHROUGH -> "原声透传中"
         isRecord -> when (m.stagedState) {
-            StagedClipState.IDLE -> "录音发送 · 准备就绪"
-            StagedClipState.RECORDING -> "正在聆听 · ${formatSeconds(m.stagedRecordingMs)}"
-            StagedClipState.SYNTHESIZING -> "豆包正在合成声线…"
+            StagedClipState.IDLE -> "准备就绪"
+            StagedClipState.RECORDING -> "正在录音 · ${formatSeconds(m.stagedRecordingMs)}"
+            StagedClipState.SYNTHESIZING -> "正在合成声线…"
             StagedClipState.READY -> "已备好 · ${formatSeconds(m.stagedDurationMs)}"
             StagedClipState.INJECTING -> "正在灌入 · 剩 ${formatSeconds(m.stagedRemainingMs)}"
-            StagedClipState.DONE -> if (m.stagedCompletedNaturally) "已完整灌入 · 可松手" else "上次语音已保留（未待发）"
+            StagedClipState.DONE -> if (m.stagedCompletedNaturally) "灌入完成 · 可松手" else "上次语音已保留"
         }
         isTranslate -> when {
-            m.ttsActive || runtime.telemetry.queueMs > 40 -> "同传外语播报中"
-            m.translatingActive -> "豆包翻译大模型转译中…"
-            m.asrActive -> "实时聆听识别中…"
-            else -> "实时翻译 · 开口即同传"
+            m.ttsActive || runtime.telemetry.queueMs > 40 -> "译文播报中"
+            m.translatingActive -> "正在翻译…"
+            m.asrActive -> "正在聆听…"
+            else -> "实时翻译"
         }
-        m.ttsActive || runtime.telemetry.queueMs > 40 -> "实时变声播报中"
-        m.asrActive -> "实时识别人声中…"
-        else -> "实时对话 · 开口即变声"
+        m.ttsActive || runtime.telemetry.queueMs > 40 -> "变声播报中"
+        m.asrActive -> "正在聆听…"
+        else -> "实时对话"
     }
 
     val heroSub = when {
         runtime.runState == EngineRunState.ERROR -> runtime.statusMessage
         !isRunning -> when {
-            isRecord -> "先预录或文字合成，再在目标应用中 0ms 无空白灌入"
-            isTranslate && isAst2 -> "豆包同声传译 2.0 端到端同传 · 零样本复刻原声"
-            isTranslate -> "国际游戏与网络通话同传 · 保留全部豆包 3.0 声线"
-            else -> "支持语音通话与游戏实时变声 · 系统通话硬隔离"
+            isRecord -> "先预录或文字合成，开录时自动灌入"
+            isTranslate && isAst2 -> "同声传译 2.0 · 原声复刻"
+            isTranslate -> "实时双向翻译 · 支持 3.0 声线"
+            else -> "实时语音变声 · 自动隔离系统通话"
         }
         isRecord && m.stagedState == StagedClipState.READY ->
-            if (runtime.telemetry.targetRecording) "已感知目标应用开录" else "在目标应用中开始录音即 0ms 自动灌入"
-        isRecord -> "先预录或输入文字合成，再无空白灌入目标应用"
+            if (runtime.telemetry.targetRecording) "已检测到目标应用录音" else "到目标应用按住录音即可自动灌入"
+        isRecord -> "支持预录人声或文字合成"
         isTranslate -> {
             val pair = TranslationLanguages.shortPairLabel(effectiveOutSourceCode, effectiveOutTargetCode)
             if (isAst2) {
-                "$pair 实时同传 · 同传 2.0 原声复刻"
+                "$pair · 同传 2.0"
             } else {
-                val lat = if (m.lastTranslationLatencyMs > 0) "译文 ${m.lastTranslationLatencyMs}ms" else "方舟翻译待机中"
-                "$pair 实时注入目标麦 · $lat"
+                val lat = if (m.lastTranslationLatencyMs > 0) "${m.lastTranslationLatencyMs}ms" else "待机中"
+                "$pair · 方舟翻译 · $lat"
             }
         }
-        else -> "流式识别与合成 · ${if (m.firstAudioLatencyMs > 0) "最近首包 ${m.firstAudioLatencyMs}ms" else "待机中"}"
+        else -> if (m.firstAudioLatencyMs > 0) "开口即变声 · 首包 ${m.firstAudioLatencyMs}ms" else "开口即变声 · 待机中"
     }
 
     // U04：按屏幕密度将水平拖动与快甩阈值换算为 dp，消除高分屏裸像素过于敏感的问题
@@ -1544,7 +1547,7 @@ private fun ConsoleTab(
                                 colors = ButtonDefaults.buttonColors(containerColor = Terracotta, contentColor = PaperSheet),
                             ) {
                                 Text(
-                                    text = if (isTranslate) "启动同传引擎" else "启动变声引擎",
+                                    text = if (isTranslate) "启动同传" else "启动变声",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                     letterSpacing = 0.5.sp,
@@ -1557,7 +1560,7 @@ private fun ConsoleTab(
                                 border = BorderStroke(0.85.dp, Rust.copy(alpha = 0.5f)),
                                 contentPadding = PaddingValues(horizontal = 24.dp, vertical = 10.dp),
                             ) {
-                                Text("结束并释放引擎", color = Rust, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text("停止引擎", color = Rust, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                             }
                         } else if (key == "record_muted") {
                             Button(
@@ -1566,7 +1569,7 @@ private fun ConsoleTab(
                                 contentPadding = PaddingValues(horizontal = 22.dp, vertical = 10.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = Terracotta, contentColor = PaperSheet),
                             ) {
-                                Text("解除闭麦以录制", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Text("解除闭麦", fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                             }
                             OutlinedButton(
                                 onClick = onStop,
@@ -1574,14 +1577,14 @@ private fun ConsoleTab(
                                 border = BorderStroke(0.75.dp, Hairline),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                             ) {
-                                Text("停止引擎", color = InkSub, fontSize = 12.5.sp)
+                                Text("停止", color = InkSub, fontSize = 12.5.sp)
                             }
                         } else if (key.startsWith("record_")) {
                             val (btnLabel, btnColor, btnAction) = when (m.stagedState) {
                                 StagedClipState.IDLE, StagedClipState.DONE -> Triple("开始预录", Terracotta, onStartRecordClip)
-                                StagedClipState.RECORDING -> Triple("完成并合成", Rust, onFinishRecordClip)
-                                StagedClipState.SYNTHESIZING -> Triple("取消合成", InkSub, onCancelRecordClip)
-                                StagedClipState.READY -> Triple("试听变声", Sage, onPreviewStagedClip)
+                                StagedClipState.RECORDING -> Triple("完成合成", Rust, onFinishRecordClip)
+                                StagedClipState.SYNTHESIZING -> Triple("取消", InkSub, onCancelRecordClip)
+                                StagedClipState.READY -> Triple("试听", Sage, onPreviewStagedClip)
                                 StagedClipState.INJECTING -> Triple("停止灌入", Rust, onCancelRecordClip)
                             }
                             Button(
@@ -1616,7 +1619,7 @@ private fun ConsoleTab(
                                     border = BorderStroke(0.75.dp, Hairline),
                                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                                 ) {
-                                    Text("停止引擎", color = InkSub, fontSize = 12.5.sp)
+                                    Text("停止", color = InkSub, fontSize = 12.5.sp)
                                 }
                             }
                         } else {
@@ -1627,7 +1630,7 @@ private fun ConsoleTab(
                                 contentPadding = PaddingValues(horizontal = 26.dp, vertical = 10.dp),
                             ) {
                                 Text(
-                                    text = if (isTranslate) "停止同传并释放通道" else "停止变声并释放通道",
+                                    text = if (isTranslate) "停止同传" else "停止变声",
                                     color = Rust,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
@@ -1644,7 +1647,7 @@ private fun ConsoleTab(
                     ) {
                         if (needsKey) {
                             Text(
-                                "前往填写豆包 Key →",
+                                "去填豆包 Key →",
                                 color = Terracotta,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1652,7 +1655,7 @@ private fun ConsoleTab(
                             )
                         } else if (needsTranslationKey) {
                             Text(
-                                if (isAst2) "前往配置同声传译 2.0 →" else "前往填写方舟翻译 Key →",
+                                if (isAst2) "去配同传 2.0 →" else "去填方舟 Key →",
                                 color = Terracotta,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1661,7 +1664,7 @@ private fun ConsoleTab(
                         }
                         if (needsApps) {
                             Text(
-                                "前往选择目标应用 →",
+                                "去选目标应用 →",
                                 color = Terracotta,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1909,8 +1912,8 @@ private fun ConsoleTab(
                                         Text(
                                             text = when {
                                                 m.lastTranslatedText.isNotBlank() -> m.lastTranslatedText
-                                                m.translatingActive -> "正在翻译为${tgtLangLabel}…"
-                                                else -> "等待语句收尾后输出${tgtLangLabel}译文…"
+                                                m.translatingActive -> "正在译为${tgtLangLabel}…"
+                                                else -> "等待输出${tgtLangLabel}译文…"
                                             },
                                             color = if (m.lastTranslatedText.isNotBlank()) InkMain else InkFaint,
                                             fontSize = 14.sp,
@@ -1939,26 +1942,26 @@ private fun ConsoleTab(
                                     !cardIsRecord && !cardIsTranslate && m.liveSubtitle.isNotBlank() -> m.liveSubtitle
                                     cardIsTranslate && !settings.isActiveTranslationConfigured() ->
                                         if (isAst2) {
-                                            "请先在「设置 → 03 豆包语音服务」或「04 翻译引擎 → 同声传译 2.0」填入火山引擎 API Key，即可启用端到端原声复刻同传。"
+                                            "请先在「设置 → 豆包语音 / 翻译引擎」填入火山引擎 API Key。"
                                         } else {
-                                            "请先在「设置 → 04 翻译引擎」填入火山方舟 API Key，即可在游戏与语音通话中实时译出${tgtLangLabel}。"
+                                            "请先在「设置 → 翻译引擎」填入火山方舟 API Key。"
                                         }
                                     cardIsTranslate && !isRunning ->
                                         if (isAst2) {
-                                            "启动引擎后直接说出${srcLangLabel}，将通过同声传译 2.0 复刻原声译为${tgtLangLabel}并注入目标应用。"
+                                            "启动后开口说${srcLangLabel}，将原声复刻为${tgtLangLabel}发给对方。"
                                         } else {
-                                            "启动引擎后直接说出${srcLangLabel}，将实时译为${tgtLangLabel}并以当前 AI 声线注入目标应用麦克风。"
+                                            "启动后开口说${srcLangLabel}，将实时译为${tgtLangLabel}发给对方。"
                                         }
                                     cardIsTranslate ->
-                                        "直接开口说出${srcLangLabel}，这里将实时呈现双语对照字幕并向对方播报${tgtLangLabel}。"
+                                        "开口说${srcLangLabel}，这里会显示实时双语字幕。"
                                     cardIsRecord && !isRunning ->
-                                        "请先点击上方「启动变声引擎」，启动后即可预录人声或输入文字合成，备好后在目标应用中开录即可 0ms 灌入。"
+                                        "先启动变声，再预录或文字合成，去目标应用按住录音即可灌入。"
                                     cardIsRecord ->
-                                        "点击上方「开始预录」或右上角「文字合成」，备好后在目标应用中开录即可 0ms 灌入。"
+                                        "点「开始预录」或「文字合成」，备好后去目标应用按住录音即可灌入。"
                                     !isRunning ->
-                                        "请先点击上方「启动变声引擎」，随后直接开口说话，这里将实时呈现识别字幕。"
+                                        "先启动变声，开口说话后这里会显示实时识别字幕。"
                                     else ->
-                                        "直接开口说话即可实时变声，这里将实时呈现识别字幕。"
+                                        "直接开口说话即可实时变声。"
                                 }
                                 SelectionContainer(
                                     modifier = Modifier
@@ -2134,7 +2137,7 @@ private fun ConsoleTab(
                                     verticalArrangement = Arrangement.spacedBy(1.dp),
                                 ) {
                                     Text(
-                                        text = if (ast2VoiceCloneActive) "零样本原声复刻" else currentVoiceName,
+                                        text = if (ast2VoiceCloneActive) "原声复刻" else currentVoiceName,
                                         fontFamily = FontFamily.Serif,
                                         color = InkMain,
                                         fontSize = 14.sp,
@@ -2144,7 +2147,7 @@ private fun ConsoleTab(
                                     )
                                     Text(
                                         text = if (ast2VoiceCloneActive) {
-                                            "同声传译 2.0 · 切方舟可用 69 款 3.0 声线"
+                                            "同传 2.0 · 点击切换引擎"
                                         } else {
                                             "豆包 3.0 · $currentVoiceTag"
                                         },
@@ -2187,9 +2190,9 @@ private fun ConsoleTab(
                         )
                         Spacer(Modifier.width(6.dp))
                         val alertText = if (runtime.telemetry.silenced) {
-                            "检测到录音被静音 · 点此查看链路诊断"
+                            "录音被静音 · 查看诊断"
                         } else {
-                            "引擎状态异常 · 点此查看链路诊断"
+                            "引擎异常 · 查看诊断"
                         }
                         Text(
                             text = alertText,
@@ -2471,12 +2474,12 @@ private fun RemoteListenSummaryRow(
                 )
                 Text(
                     text = when {
-                        hasRemoteErr -> "下行异常 · 点此查看"
-                        !remoteOn -> "字幕或翻译声音 · 点此开启"
-                        settings.remoteVoiceDubbingEnabled && settings.remoteSubtitleOverlayEnabled -> "翻译声音 · 悬浮字幕"
+                        hasRemoteErr -> "异常 · 点击查看"
+                        !remoteOn -> "点击开启字幕或译文播报"
+                        settings.remoteVoiceDubbingEnabled && settings.remoteSubtitleOverlayEnabled -> "翻译声音 · 开字幕"
                         settings.remoteVoiceDubbingEnabled -> "翻译声音 · 纯语音"
-                        !settings.remoteSubtitleOverlayEnabled -> "原声直出 · 字幕已关"
-                        else -> "原声直出 · 悬浮字幕"
+                        !settings.remoteSubtitleOverlayEnabled -> "对方原声 · 字幕已关"
+                        else -> "对方原声 · 开字幕"
                     },
                     color = if (hasRemoteErr) Rust else InkFaint,
                     fontSize = 11.sp,

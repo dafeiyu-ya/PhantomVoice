@@ -36,7 +36,6 @@ import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.service.EngineRunState
 import com.phantomvoice.app.service.PhantomRuntimeHub
 import com.phantomvoice.app.service.VoiceChangerService
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.max
@@ -528,11 +527,12 @@ class OverlayTextInputActivity : ComponentActivity() {
             }
             return
         }
-        // B04：携带唯一 requestToken 等待服务/管线真实受理回执后再清草稿，防止 startService!=null 但业务拒单导致丢稿
+        // B04/M06：派单前按唯一 requestToken 登记独立等待槽，防止与其他请求并发覆盖，并区分“明确拒绝”与“尚未确认”
         val reqToken = "overlay-${System.nanoTime()}"
         savedDraft = rawText
         submitting = true
         synthBtn.isEnabled = false
+        val waiter = PhantomRuntimeHub.registerSynthesizeWaiter(reqToken)
         val intent = Intent(this, VoiceChangerService::class.java).apply {
             action = VoiceChangerService.ACTION_SYNTHESIZE_TEXT
             putExtra(VoiceChangerService.EXTRA_TEXT, rawText)
@@ -543,25 +543,35 @@ class OverlayTextInputActivity : ComponentActivity() {
         }
         val startedComponent = runCatching { startService(intent) }.getOrNull()
         if (startedComponent == null) {
+            PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             submitting = false
             synthBtn.isEnabled = true
             titleView.text = "提交未受理 · 草稿已保留，请重试"
             return
         }
         lifecycleScope.launch {
-            val result = withTimeoutOrNull(800L) {
-                PhantomRuntimeHub.synthesizeTokenResult.first { it != null && it.first == reqToken }
+            val accepted: Boolean? = try {
+                withTimeoutOrNull(800L) { waiter.await() }
+            } finally {
+                PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             }
             submitting = false
             if (!isFinishing && !isDestroyed) {
-                if (result?.second == true) {
-                    if (savedDraft == rawText) {
-                        savedDraft = ""
+                when (accepted) {
+                    true -> {
+                        if (savedDraft == rawText) {
+                            savedDraft = ""
+                        }
+                        dismissSmoothly()
                     }
-                    dismissSmoothly()
-                } else {
-                    synthBtn.isEnabled = true
-                    titleView.text = "引擎未受理 · 草稿已保留，请检查设置或重试"
+                    false -> {
+                        synthBtn.isEnabled = true
+                        titleView.text = "引擎已拒绝 · 草稿已保留，请检查设置或重试"
+                    }
+                    null -> {
+                        synthBtn.isEnabled = true
+                        titleView.text = "提交尚未确认 · 草稿已保留，请先查看状态再决定是否重试"
+                    }
                 }
             }
         }

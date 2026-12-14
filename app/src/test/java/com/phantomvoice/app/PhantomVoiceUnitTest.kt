@@ -1748,4 +1748,71 @@ class PhantomVoiceUnitTest {
         assertEquals(200, okResp.statusCode)
         assertEquals("2025-11-25", okResp.headers["MCP-Protocol-Version"])
     }
+
+    @Test
+    fun audit6_h01_h02_m06_leasedPcmDrainBarrierAndPerTokenSynthesizeWaiters() = kotlinx.coroutines.runBlocking {
+        // H01 + H02：租约 PCM 校验、排空屏障在写阻塞时不提前完成、清队取消屏障并拦截旧代迟到块
+        val rawFrames = java.util.concurrent.CopyOnWriteArrayList<com.phantomvoice.app.bridge.AudioBridgeProtocol.Frame>()
+        val holdFlush = java.util.concurrent.CountDownLatch(1)
+        val stallActive = java.util.concurrent.atomic.AtomicBoolean(true)
+        val enteredStall = java.util.concurrent.CountDownLatch(1)
+        val pipeOut = object : java.io.OutputStream() {
+            private val buf = java.io.ByteArrayOutputStream()
+            override fun write(b: Int) { buf.write(b) }
+            override fun write(b: ByteArray, off: Int, len: Int) { buf.write(b, off, len) }
+            override fun flush() {
+                if (stallActive.compareAndSet(true, false)) {
+                    enteredStall.countDown()
+                    holdFlush.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                val bytes = buf.toByteArray()
+                buf.reset()
+                if (bytes.isNotEmpty()) {
+                    val din = java.io.DataInputStream(java.io.ByteArrayInputStream(bytes))
+                    while (din.available() > 0) {
+                        val f = com.phantomvoice.app.bridge.AudioBridgeProtocol.readFrame(din) ?: break
+                        rawFrames.add(f)
+                    }
+                }
+            }
+        }
+        val writer = com.phantomvoice.app.bridge.BridgeOutboundWriter(
+            output = java.io.DataOutputStream(pipeOut),
+            onWriteFailure = {},
+        )
+        try {
+            val leaseA = writer.enqueueClear()
+            assertTrue(writer.enqueuePcm(com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K, byteArrayOf(11, 11), leaseA))
+            assertTrue(enteredStall.await(1, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(writer.enqueuePcm(com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K, byteArrayOf(11, 12), leaseA))
+            val barrierA = writer.enqueueDrainBarrier(leaseA)
+            kotlinx.coroutines.delay(60L)
+            assertFalse("H01：写端受阻时排空屏障绝不能提前完成", barrierA.isCompleted)
+
+            // 清队切换到租约 B：旧屏障立即返回 false，旧租约迟到块 (11,13) 必须被拒收！
+            val leaseB = writer.enqueueClear()
+            assertFalse("H01：清队后旧批次屏障必须返回 false", barrierA.await())
+            assertFalse(
+                "H02：过期租约 leaseA 的迟到 PCM 必须在队列锁内被拒收",
+                writer.enqueuePcm(com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K, byteArrayOf(11, 13), leaseA),
+            )
+            assertTrue(writer.enqueuePcm(com.phantomvoice.app.bridge.AudioBridgeProtocol.TYPE_INJECT_PCM_24K, byteArrayOf(22, 22), leaseB))
+            val barrierB = writer.enqueueDrainBarrier(leaseB)
+            holdFlush.countDown()
+            assertTrue("H01：新批次落盘后排空屏障必须返回 true", kotlinx.coroutines.withTimeout(2_000L) { barrierB.await() })
+            assertTrue("H02：已入队但未写的旧帧 (11,12) 与迟到帧 (11,13) 不得流出", rawFrames.none { it.payload.contentEquals(byteArrayOf(11, 12)) || it.payload.contentEquals(byteArrayOf(11, 13)) })
+            assertTrue("新批次帧 (22,22) 必须真实写出", rawFrames.any { it.payload.contentEquals(byteArrayOf(22, 22)) })
+        } finally {
+            holdFlush.countDown()
+            writer.closeGracefully(100L)
+        }
+
+        // M06：PhantomRuntimeHub 独立分槽回执不互相覆盖
+        val waiterA = com.phantomvoice.app.service.PhantomRuntimeHub.registerSynthesizeWaiter("tok-A")
+        val waiterB = com.phantomvoice.app.service.PhantomRuntimeHub.registerSynthesizeWaiter("tok-B")
+        com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult("tok-A", true)
+        com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult("tok-B", false)
+        assertTrue(waiterA.await())
+        assertFalse(waiterB.await())
+    }
 }

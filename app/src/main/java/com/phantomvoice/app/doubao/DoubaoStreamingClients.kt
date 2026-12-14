@@ -444,21 +444,29 @@ class DoubaoTtsConnectionPool : Closeable {
 
         var receivedAudio = false
         for (bytes in socket.messages) {
-            val obj = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: continue
+            val obj = try {
+                JSONObject(bytes.toString(Charsets.UTF_8))
+            } catch (_: Throwable) {
+                // M04：活跃批次内收到不可解析的非 JSON 协议帧，立即中止并隔离故障连接，防止残缺稿误升 READY
+                throw DoubaoApiException("TTS3_BAD_FRAME", "豆包 3.0 返回损坏协议帧，请重试")
+            }
             when (obj.optString("event", "")) {
                 "audio" -> {
-                    val b64 = obj.optString("audio", "")
-                    if (b64.isNotEmpty()) {
-                        val pcm = try {
-                            Base64.getDecoder().decode(b64)
-                        } catch (_: IllegalArgumentException) {
-                            throw DoubaoApiException("TTS3_BAD_AUDIO", "豆包 3.0 返回损坏音频分片，请重试")
-                        }
-                        if (pcm.isNotEmpty()) {
-                            receivedAudio = true
-                            onAudio24k(pcm)
-                        }
+                    val rawAudio = if (obj.has("audio") && !obj.isNull("audio")) obj.opt("audio") else null
+                    val b64 = (rawAudio as? String)?.trim().orEmpty()
+                    if (b64.isEmpty()) {
+                        throw DoubaoApiException("TTS3_BAD_AUDIO", "豆包 3.0 返回缺失音频内容的分片，请重试")
                     }
+                    val pcm = try {
+                        Base64.getDecoder().decode(b64)
+                    } catch (_: IllegalArgumentException) {
+                        throw DoubaoApiException("TTS3_BAD_AUDIO", "豆包 3.0 返回损坏音频分片，请重试")
+                    }
+                    if (pcm.isEmpty()) {
+                        throw DoubaoApiException("TTS3_BAD_AUDIO", "豆包 3.0 返回空音频分片，请重试")
+                    }
+                    receivedAudio = true
+                    onAudio24k(pcm)
                 }
                 "final" -> {
                     val errReason = extractFinalErrorReason(obj)

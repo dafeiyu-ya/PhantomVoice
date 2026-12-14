@@ -35,8 +35,8 @@ android {
         applicationId = "com.phantomvoice.app"
         minSdk = 34
         targetSdk = 37
-        versionCode = 99
-        versionName = "2.3.4"
+        versionCode = 100
+        versionName = "2.3.5"
 
         ndk {
             abiFilters += "arm64-v8a"

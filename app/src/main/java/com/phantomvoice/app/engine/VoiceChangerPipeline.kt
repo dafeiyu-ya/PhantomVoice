@@ -138,6 +138,9 @@ class VoiceChangerPipeline(
     private val onInject24k: (ByteArray) -> Unit,
     private val onInject16k: (ByteArray) -> Unit,
     private val onClearQueue: () -> Unit,
+    private val onInject24kWithLease: ((ByteArray, Long) -> Boolean)? = null,
+    private val onClearQueueForLease: (() -> Long)? = null,
+    private val onAwaitInjectDrain: (suspend (Long, Long) -> Boolean)? = null,
     private val onStagedInjectComplete: () -> Unit = {},
     private val onMonitorUnsafeRoute: () -> Unit = {},
     private val onMonitorPlaybackError: (String) -> Unit = {},
@@ -291,8 +294,13 @@ class VoiceChangerPipeline(
         }
     }
 
+    // M02：仅在实时翻译场景纳入翻译引擎/语种/降噪，避免录音发送灌入途中改无关翻译设置误清注入队列
     private fun liveConfigSignature(settings: PhantomSettings): String =
-        "${settings.sceneMode}|${settings.translationEngine}|${settings.translationSourceLang}|${settings.translationTargetLang}|${settings.liveInterpret2.denoise}"
+        if (settings.sceneMode == SceneMode.TRANSLATE) {
+            "${settings.sceneMode}|${settings.translationEngine}|${settings.translationSourceLang}|${settings.translationTargetLang}|${settings.liveInterpret2.denoise}"
+        } else {
+            "${settings.sceneMode}"
+        }
 
     /** 同代次回合单调水位校验：阻止慢到达的早回合倒序回写或补播（修复 B02）。 */
     private fun claimOrCheckTurnOrder(turnSeq: Long): Boolean {
@@ -324,8 +332,12 @@ class VoiceChangerPipeline(
         activePlaybackJob = null
         ttsQueue?.let(::drainClauseQueue)
         playbackQueue?.let(::drainPlaybackQueue)
-        onClearQueue()
-        monitorPlayer.flush()
+        val keepOngoingStagedInject = !clearStagedTransient &&
+            _metrics.value.stagedState == StagedClipState.INJECTING
+        if (!keepOngoingStagedInject) {
+            onClearQueue()
+            monitorPlayer.flush()
+        }
         if (clearStagedTransient) {
             synchronized(stagedLock) {
                 activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
@@ -1409,15 +1421,20 @@ class VoiceChangerPipeline(
                 )
             }
             val pcm = clip.pcm24k
+            val injectLeaseRef = java.util.concurrent.atomic.AtomicLong(0L)
             injectJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                val injectLease = injectLeaseRef.get()
                 try {
                     val startNs = System.nanoTime()
                     var offset = 0
                     var chunkIndex = 0
                     while (offset < pcm.size) {
+                        // H02：已被新 ownerSeq 取代时立刻静默退出，绝不调全局 onClearQueue/flush 误清新稿首帧！
+                        if (activeStagedOwnerSeq != injectOwnerSeq) {
+                            return@launch
+                        }
                         if (modeFlow.value != VoiceMode.AI_CHANGE ||
-                            settingsFlow.value.sceneMode != SceneMode.RECORD_SEND ||
-                            activeStagedOwnerSeq != injectOwnerSeq
+                            settingsFlow.value.sceneMode != SceneMode.RECORD_SEND
                         ) {
                             onClearQueue()
                             monitorPlayer.flush()
@@ -1428,7 +1445,21 @@ class VoiceChangerPipeline(
                         }
                         val end = minOf(offset + STAGED_CHUNK_BYTES_40MS, pcm.size)
                         val chunk = pcm.copyOfRange(offset, end)
-                        onInject24k(chunk)
+                        val accepted = if (onInject24kWithLease != null) {
+                            onInject24kWithLease.invoke(chunk, injectLease)
+                        } else {
+                            onInject24k(chunk)
+                            true
+                        }
+                        if (!accepted) {
+                            // 租约失效（已被清队/切换）或写队列溢出：不报自然完成
+                            if (activeStagedOwnerSeq == injectOwnerSeq) {
+                                onClearQueue()
+                                monitorPlayer.flush()
+                                restoreStableStagedState()
+                            }
+                            return@launch
+                        }
                         if (settingsFlow.value.localMonitorEnabled) {
                             monitorPlayer.write24kMono(chunk)
                         }
@@ -1452,6 +1483,24 @@ class VoiceChangerPipeline(
                         }
                     }
 
+                    // H01：等待单写者确认本批次末帧实际落盘到 IPC 后，再进入尾段排空与自然完成震动
+                    val drained = onAwaitInjectDrain?.invoke(injectLease, STAGED_DRAIN_WAIT_TIMEOUT_MS) ?: true
+                    if (!drained ||
+                        activeStagedOwnerSeq != injectOwnerSeq ||
+                        modeFlow.value != VoiceMode.AI_CHANGE ||
+                        settingsFlow.value.sceneMode != SceneMode.RECORD_SEND
+                    ) {
+                        if (activeStagedOwnerSeq == injectOwnerSeq) {
+                            onClearQueue()
+                            monitorPlayer.flush()
+                            restoreStableStagedState()
+                            _metrics.update {
+                                it.copy(lastError = "音频通道写入阻塞或中断，未完成本次灌入（草稿已保留）")
+                            }
+                        }
+                        return@launch
+                    }
+
                     // 等待子进程环形缓冲内残余 ~160ms 音频完全播完进目标 App
                     delay(STAGED_TAIL_DRAIN_MS)
                     Log.i(TAG, "STAGED_INJECT_DONE clipId=${clip.clipId} totalMs=$totalMs")
@@ -1472,9 +1521,10 @@ class VoiceChangerPipeline(
                     }
                     onStagedInjectComplete()
                 } catch (ce: CancellationException) {
-                    // A06：取消发起方（stopInjectStagedClip / clearStagedClip / disarm）已同步发出 CLEAR 屏障，
-                    // 此处不再重复异步清队，防止迟到 CLEAR 误清紧随其后的下一条语音首帧
-                    monitorPlayer.flush()
+                    // A06/H02：取消发起方已同步发出 CLEAR 屏障，此处仅在仍为原 owner 时冲刷耳返
+                    if (activeStagedOwnerSeq == injectOwnerSeq) {
+                        monitorPlayer.flush()
+                    }
                     throw ce
                 } finally {
                     synchronized(stagedLock) {
@@ -1485,9 +1535,13 @@ class VoiceChangerPipeline(
                 }
             }
             stagedInjectJob = injectJob
+            monitorPlayer.flush()
+            val lease = onClearQueueForLease?.invoke() ?: run {
+                onClearQueue()
+                0L
+            }
+            injectLeaseRef.set(lease)
         }
-        monitorPlayer.flush()
-        onClearQueue()
         Log.i(TAG, "STAGED_INJECT_START clipId=${clip.clipId} bytes=${clip.pcm24k.size} totalMs=$totalMs auto=$triggeredByTargetApp")
         injectJob.start()
     }
@@ -2232,6 +2286,7 @@ class VoiceChangerPipeline(
         private const val STAGED_CHUNK_BYTES_40MS = 1_920
         private const val STAGED_PREBUFFER_MS = 160L
         private const val STAGED_TAIL_DRAIN_MS = 240L
+        private const val STAGED_DRAIN_WAIT_TIMEOUT_MS = 3_000L
         private const val MAX_STAGED_RECORD_MS = 55_000
         private const val MAX_STAGED_PCM_BYTES = PCM_24K_BYTES_PER_SEC * 60 // 最长 60 秒语音条
         /** 同配置代次内相邻回合的有界等待上限：正常抖动严格 1->2 保序，超时自动跳过绝不倒播。 */

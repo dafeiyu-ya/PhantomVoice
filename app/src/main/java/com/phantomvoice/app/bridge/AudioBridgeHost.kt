@@ -17,11 +17,15 @@ import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -58,20 +62,31 @@ class AudioBridgeHost private constructor(
     val remotePlaybackFrames: ReceiveChannel<ByteArray> get() = _remotePlaybackFrames
     val isAlive: Boolean get() = !closed.get() && isProcessAliveSafe(process)
 
-    fun sendInjectPcm24k(pcm24kMonoLe: ByteArray) {
-        if (closed.get() || pcm24kMonoLe.isEmpty()) return
-        outboundWriter.enqueuePcm(AudioBridgeProtocol.TYPE_INJECT_PCM_24K, pcm24kMonoLe)
+    fun sendInjectPcm24k(pcm24kMonoLe: ByteArray, expectedGeneration: Long? = null): Boolean {
+        if (closed.get() || pcm24kMonoLe.isEmpty()) return false
+        return outboundWriter.enqueuePcm(AudioBridgeProtocol.TYPE_INJECT_PCM_24K, pcm24kMonoLe, expectedGeneration)
     }
 
-    fun sendInjectPcm16k(pcm16kMonoLe: ByteArray) {
-        if (closed.get() || pcm16kMonoLe.isEmpty()) return
-        outboundWriter.enqueuePcm(AudioBridgeProtocol.TYPE_INJECT_PCM_16K, pcm16kMonoLe)
+    fun sendInjectPcm16k(pcm16kMonoLe: ByteArray, expectedGeneration: Long? = null): Boolean {
+        if (closed.get() || pcm16kMonoLe.isEmpty()) return false
+        return outboundWriter.enqueuePcm(AudioBridgeProtocol.TYPE_INJECT_PCM_16K, pcm16kMonoLe, expectedGeneration)
     }
 
-    /** 零阻塞清队：在主线程安全调用，递增注入代次丢弃排队旧帧并高优派发 TYPE_CLEAR_QUEUE 屏障。 */
-    fun clearInjectQueue() {
-        if (closed.get()) return
-        outboundWriter.enqueueClear()
+    fun currentInjectGeneration(): Long = outboundWriter.currentInjectGeneration()
+
+    /** 零阻塞清队：在主线程安全调用，递增注入代次丢弃排队旧帧、唤醒等待排空的旧屏障并高优派发 TYPE_CLEAR_QUEUE，返回新代次租约。 */
+    fun clearInjectQueue(): Long {
+        if (closed.get()) return outboundWriter.currentInjectGeneration()
+        return outboundWriter.enqueueClear()
+    }
+
+    /** H01：等待单写者将 [expectedGeneration] 批次已入队的全部 PCM 实际写出到 IPC，不阻塞主线程。 */
+    suspend fun awaitInjectDrain(expectedGeneration: Long, timeoutMs: Long = 3_000L): Boolean {
+        if (closed.get()) return false
+        val barrier = outboundWriter.enqueueDrainBarrier(expectedGeneration)
+        return withTimeoutOrNull(timeoutMs.coerceAtLeast(50L)) {
+            barrier.await()
+        } == true
     }
 
     /** 按需开关白名单目标应用播放音轨回环内录（零阻塞入队，由单写者串行落盘）。 */
@@ -626,11 +641,18 @@ internal class BridgeOutboundWriter(
     private val onWriteFailure: (String) -> Unit,
     private val maxQueuedPcmFrames: Int = 96,
 ) {
-    private data class PcmItem(
-        val generation: Long,
-        val type: Byte,
-        val payload: ByteArray,
-    )
+    private sealed class QueuedPcmEntry {
+        data class Frame(
+            val generation: Long,
+            val type: Byte,
+            val payload: ByteArray,
+        ) : QueuedPcmEntry()
+
+        data class DrainBarrier(
+            val generation: Long,
+            val deferred: CompletableDeferred<Boolean>,
+        ) : QueuedPcmEntry()
+    }
 
     private data class PolicyItem(
         val usages: List<Int>,
@@ -643,13 +665,17 @@ internal class BridgeOutboundWriter(
         data object Clear : WorkItem()
         data class Policy(val item: PolicyItem) : WorkItem()
         data class RemoteCapture(val enabled: Boolean) : WorkItem()
-        data class Pcm(val item: PcmItem) : WorkItem()
+        data class Pcm(val item: QueuedPcmEntry.Frame) : WorkItem()
+        data class Drain(val barrier: QueuedPcmEntry.DrainBarrier) : WorkItem()
     }
 
-    private val queueLock = Object()
+    private val queueLock = ReentrantLock()
+    private val notEmpty = queueLock.newCondition()
     private val closed = AtomicBoolean(false)
     private val injectGeneration = AtomicLong(0L)
-    private val pcmQueue = ArrayDeque<PcmItem>()
+    private val pcmQueue = ArrayDeque<QueuedPcmEntry>()
+    private var queuedFrameCount = 0
+    private var leasedGenOverflowed = -1L
     private var pendingClear = false
     private var pendingPolicy: PolicyItem? = null
     private var pendingRemoteCapture: Boolean? = null
@@ -662,37 +688,82 @@ internal class BridgeOutboundWriter(
         start()
     }
 
-    fun enqueuePcm(type: Byte, payload: ByteArray) {
-        if (closed.get() || payload.isEmpty()) return
-        synchronized(queueLock) {
-            if (closed.get()) return
-            val gen = injectGeneration.get()
-            while (pcmQueue.size >= maxQueuedPcmFrames) {
-                pcmQueue.removeFirst()
+    fun currentInjectGeneration(): Long = injectGeneration.get()
+
+    /**
+     * 入队 PCM 帧。
+     * - 实时对话/翻译（[expectedGeneration] == null）：队列满时丢弃最旧帧保低延迟；
+     * - 录音发送租约批次（[expectedGeneration] != null）：锁内严格比对代次租约（H02），过期立即拒收；队列满时不静默截断而是标记溢出失败（H01）。
+     */
+    fun enqueuePcm(type: Byte, payload: ByteArray, expectedGeneration: Long? = null): Boolean {
+        if (closed.get() || payload.isEmpty()) return false
+        return queueLock.withLock {
+            if (closed.get()) return@withLock false
+            val curGen = injectGeneration.get()
+            if (expectedGeneration != null && expectedGeneration != curGen) {
+                return@withLock false
             }
-            pcmQueue.addLast(PcmItem(gen, type, payload))
-            queueLock.notifyAll()
+            if (expectedGeneration != null) {
+                if (leasedGenOverflowed == curGen || queuedFrameCount >= maxQueuedPcmFrames) {
+                    leasedGenOverflowed = curGen
+                    failAllBarriersLocked()
+                    return@withLock false
+                }
+            } else {
+                while (queuedFrameCount >= maxQueuedPcmFrames) {
+                    val idx = pcmQueue.indexOfFirst { it is QueuedPcmEntry.Frame }
+                    if (idx < 0) break
+                    pcmQueue.removeAt(idx)
+                    queuedFrameCount--
+                }
+            }
+            pcmQueue.addLast(QueuedPcmEntry.Frame(curGen, type, payload))
+            queuedFrameCount++
+            notEmpty.signalAll()
+            true
         }
     }
 
-    fun enqueueClear() {
-        if (closed.get()) return
-        synchronized(queueLock) {
-            if (closed.get()) return
-            injectGeneration.incrementAndGet()
+    fun enqueueDrainBarrier(expectedGeneration: Long): CompletableDeferred<Boolean> {
+        val d = CompletableDeferred<Boolean>()
+        if (closed.get()) {
+            d.complete(false)
+            return d
+        }
+        queueLock.withLock {
+            val curGen = injectGeneration.get()
+            if (closed.get() || expectedGeneration != curGen || leasedGenOverflowed == curGen) {
+                d.complete(false)
+                return@withLock
+            }
+            pcmQueue.addLast(QueuedPcmEntry.DrainBarrier(expectedGeneration, d))
+            notEmpty.signalAll()
+        }
+        return d
+    }
+
+    fun enqueueClear(): Long {
+        if (closed.get()) return injectGeneration.get()
+        return queueLock.withLock {
+            if (closed.get()) return@withLock injectGeneration.get()
+            val nextGen = injectGeneration.incrementAndGet()
+            failAllBarriersLocked()
             pcmQueue.clear()
+            queuedFrameCount = 0
+            leasedGenOverflowed = -1L
             pendingClear = true
-            queueLock.notifyAll()
+            notEmpty.signalAll()
+            nextGen
         }
     }
 
     fun enqueueRemoteCapture(enabled: Boolean): Boolean {
         if (closed.get()) return false
-        synchronized(queueLock) {
-            if (closed.get()) return false
+        return queueLock.withLock {
+            if (closed.get()) return@withLock false
             pendingRemoteCapture = enabled
-            queueLock.notifyAll()
-            return true
+            notEmpty.signalAll()
+            true
         }
     }
 
@@ -702,19 +773,21 @@ internal class BridgeOutboundWriter(
         policyRev: Long,
     ): Boolean {
         if (closed.get()) return false
-        synchronized(queueLock) {
-            if (closed.get()) return false
+        return queueLock.withLock {
+            if (closed.get()) return@withLock false
             pendingPolicy = PolicyItem(usages, muteOriginal, policyRev)
-            queueLock.notifyAll()
-            return true
+            notEmpty.signalAll()
+            true
         }
     }
 
     fun closeGracefully(waitMs: Long = 120L) {
         if (!closed.compareAndSet(false, true)) return
-        synchronized(queueLock) {
+        queueLock.withLock {
+            failAllBarriersLocked()
             pcmQueue.clear()
-            queueLock.notifyAll()
+            queuedFrameCount = 0
+            notEmpty.signalAll()
         }
         if (waitMs > 0L && Thread.currentThread() !== writerThread) {
             runCatching { writerThread.join(waitMs) }
@@ -725,8 +798,16 @@ internal class BridgeOutboundWriter(
         writerThread.interrupt()
     }
 
+    private fun failAllBarriersLocked() {
+        for (entry in pcmQueue) {
+            if (entry is QueuedPcmEntry.DrainBarrier) {
+                entry.deferred.complete(false)
+            }
+        }
+    }
+
     private fun nextWorkItem(): WorkItem? {
-        synchronized(queueLock) {
+        queueLock.withLock {
             while (true) {
                 if (closed.get()) return WorkItem.Close
                 if (pendingClear) {
@@ -748,13 +829,24 @@ internal class BridgeOutboundWriter(
                 }
                 val currentGen = injectGeneration.get()
                 while (pcmQueue.isNotEmpty()) {
-                    val pcm = pcmQueue.removeFirst()
-                    if (pcm.generation == currentGen) {
-                        return WorkItem.Pcm(pcm)
+                    when (val entry = pcmQueue.removeFirst()) {
+                        is QueuedPcmEntry.Frame -> {
+                            queuedFrameCount = (queuedFrameCount - 1).coerceAtLeast(0)
+                            if (entry.generation == currentGen) {
+                                return WorkItem.Pcm(entry)
+                            }
+                        }
+                        is QueuedPcmEntry.DrainBarrier -> {
+                            if (entry.generation == currentGen && leasedGenOverflowed != currentGen) {
+                                return WorkItem.Drain(entry)
+                            } else {
+                                entry.deferred.complete(false)
+                            }
+                        }
                     }
                 }
                 try {
-                    queueLock.wait()
+                    notEmpty.await()
                 } catch (_: InterruptedException) {
                     return if (closed.get()) WorkItem.Close else null
                 }
@@ -763,73 +855,89 @@ internal class BridgeOutboundWriter(
     }
 
     private fun runLoop() {
-        while (true) {
-            val work = nextWorkItem() ?: break
-            when (work) {
-                WorkItem.Close -> {
-                    runCatching { AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLOSE) }
-                    break
-                }
-                WorkItem.Clear -> {
-                    val ok = runCatching {
-                        AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLEAR_QUEUE)
-                    }.isSuccess
-                    if (!ok && !closed.get()) {
-                        onWriteFailure("write_clear_failed")
+        try {
+            while (true) {
+                val work = nextWorkItem() ?: break
+                when (work) {
+                    WorkItem.Close -> {
+                        runCatching { AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLOSE) }
                         break
                     }
-                }
-                is WorkItem.Policy -> {
-                    val payload = JSONObject()
-                        .put("usages", JSONArray(work.item.usages))
-                        .put("muteOriginal", work.item.muteOriginal)
-                        .put("policyRev", work.item.policyRev)
-                        .toString()
-                        .toByteArray(Charsets.UTF_8)
-                    val ok = runCatching {
-                        AudioBridgeProtocol.writeFrame(
-                            output,
-                            AudioBridgeProtocol.TYPE_RECONFIG_REMOTE_POLICY,
-                            payload,
-                        )
-                    }.isSuccess
-                    if (!ok && !closed.get()) {
-                        onWriteFailure("write_policy_failed")
-                        break
-                    }
-                }
-                is WorkItem.RemoteCapture -> {
-                    val ok = runCatching {
-                        AudioBridgeProtocol.writeFrame(
-                            output,
-                            AudioBridgeProtocol.TYPE_SET_REMOTE_CAPTURE,
-                            byteArrayOf(if (work.enabled) 1 else 0),
-                        )
-                    }.isSuccess
-                    if (ok) {
-                        synchronized(queueLock) {
-                            lastRemoteCaptureWritten = work.enabled
+                    WorkItem.Clear -> {
+                        val ok = runCatching {
+                            AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLEAR_QUEUE)
+                        }.isSuccess
+                        if (!ok && !closed.get()) {
+                            onWriteFailure("write_clear_failed")
+                            break
                         }
-                    } else if (!closed.get()) {
-                        onWriteFailure("write_remote_capture_failed")
-                        break
                     }
-                }
-                is WorkItem.Pcm -> {
-                    if (work.item.generation != injectGeneration.get()) continue
-                    val ok = runCatching {
-                        AudioBridgeProtocol.writeFrame(output, work.item.type, work.item.payload)
-                    }.isSuccess
-                    if (!ok && !closed.get()) {
-                        val tag = if (work.item.type == AudioBridgeProtocol.TYPE_INJECT_PCM_24K) {
-                            "write_24k_failed"
-                        } else {
-                            "write_16k_failed"
+                    is WorkItem.Policy -> {
+                        val payload = JSONObject()
+                            .put("usages", JSONArray(work.item.usages))
+                            .put("muteOriginal", work.item.muteOriginal)
+                            .put("policyRev", work.item.policyRev)
+                            .toString()
+                            .toByteArray(Charsets.UTF_8)
+                        val ok = runCatching {
+                            AudioBridgeProtocol.writeFrame(
+                                output,
+                                AudioBridgeProtocol.TYPE_RECONFIG_REMOTE_POLICY,
+                                payload,
+                            )
+                        }.isSuccess
+                        if (!ok && !closed.get()) {
+                            onWriteFailure("write_policy_failed")
+                            break
                         }
-                        onWriteFailure(tag)
-                        break
+                    }
+                    is WorkItem.RemoteCapture -> {
+                        val ok = runCatching {
+                            AudioBridgeProtocol.writeFrame(
+                                output,
+                                AudioBridgeProtocol.TYPE_SET_REMOTE_CAPTURE,
+                                byteArrayOf(if (work.enabled) 1 else 0),
+                            )
+                        }.isSuccess
+                        if (ok) {
+                            queueLock.withLock {
+                                lastRemoteCaptureWritten = work.enabled
+                            }
+                        } else if (!closed.get()) {
+                            onWriteFailure("write_remote_capture_failed")
+                            break
+                        }
+                    }
+                    is WorkItem.Pcm -> {
+                        if (work.item.generation != injectGeneration.get()) continue
+                        val ok = runCatching {
+                            AudioBridgeProtocol.writeFrame(output, work.item.type, work.item.payload)
+                        }.isSuccess
+                        if (!ok && !closed.get()) {
+                            val tag = if (work.item.type == AudioBridgeProtocol.TYPE_INJECT_PCM_24K) {
+                                "write_24k_failed"
+                            } else {
+                                "write_16k_failed"
+                            }
+                            onWriteFailure(tag)
+                            break
+                        }
+                    }
+                    is WorkItem.Drain -> {
+                        val valid = queueLock.withLock {
+                            !closed.get() &&
+                                work.barrier.generation == injectGeneration.get() &&
+                                leasedGenOverflowed != work.barrier.generation
+                        }
+                        work.barrier.deferred.complete(valid)
                     }
                 }
+            }
+        } finally {
+            queueLock.withLock {
+                failAllBarriersLocked()
+                pcmQueue.clear()
+                queuedFrameCount = 0
             }
         }
     }

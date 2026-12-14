@@ -284,12 +284,12 @@ internal fun RemoteListenSheetOverlay(
                         val muteConfirmed = isEngineRunning && runtime.telemetry.muteOriginalActive
                         Text(
                             text = when {
-                                !remoteOn && dubbingOn -> "开启上方「听对方」后生效 · 静音所选轨原声并播报译文"
-                                dubbingOn && muteConfirmed -> "已静音所选拾音轨原声，直接听译文（游戏音效默认保留）"
-                                dubbingOn && isEngineRunning -> "正在切换下行静音策略，生效后直接播报译文（游戏音效保留）"
-                                dubbingOn -> "已开启偏好 · 启动引擎后将静音所选拾音轨原声并播报译文"
-                                !canEnableDubbing -> "佩戴耳机后可开启 · 彻底静音对方原声并播报译文"
-                                else -> "彻底静音对方原声，直接听译文（游戏音效默认保留）"
+                                !remoteOn && dubbingOn -> "开启上方「听对方」后生效"
+                                dubbingOn && muteConfirmed -> "已静音对方原声，直接听译文"
+                                dubbingOn && isEngineRunning -> "正在切换，生效后播报译文"
+                                dubbingOn -> "启动引擎后静音原声听译文"
+                                !canEnableDubbing -> "佩戴耳机后可开启"
+                                else -> "静音对方原声，直接听译文"
                             },
                             color = InkSub,
                             fontSize = 11.sp,
@@ -332,10 +332,10 @@ internal fun RemoteListenSheetOverlay(
                         )
                         Text(
                             text = when {
-                                !subtitleOverlayOn && remoteOn && dubbingOn -> "已关闭，纯听译文语音（可在本页查看文字）"
-                                !subtitleOverlayOn -> "已关闭，保留对方原声（可在本页查看译文）"
-                                effectiveUnlocked -> "拖动屏幕字幕条，点锁定完成"
-                                else -> "屏幕上显示对方实时双语字幕"
+                                !subtitleOverlayOn && remoteOn && dubbingOn -> "已关闭，仅听译文语音"
+                                !subtitleOverlayOn -> "已关闭，可在本页查看译文"
+                                effectiveUnlocked -> "拖动字幕条调整，点锁定完成"
+                                else -> "屏幕显示对方双语字幕"
                             },
                             color = InkFaint,
                             fontSize = 11.sp,

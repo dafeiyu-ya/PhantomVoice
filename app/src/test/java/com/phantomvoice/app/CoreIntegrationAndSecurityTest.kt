@@ -2328,4 +2328,122 @@ class CoreIntegrationAndSecurityTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun audit6_h04_m01_m02_silentDubbingFallbackListenOffGateAndRecordSendLangChange() = runBlocking {
+        // 1. M02：录音发送灌入途中修改翻译目标语种，绝不额外调用 onClearQueue()
+        val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow1 = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                translationTargetLang = "en",
+                doubaoAsr = DoubaoEndpointConfig(apiKey = "fake-key"),
+            ),
+        )
+        val modeFlow1 = MutableStateFlow(VoiceMode.AI_CHANGE)
+        val clearCount = AtomicInteger(0)
+        val injectedCount = AtomicInteger(0)
+        val doneLatch = CompletableDeferred<Unit>()
+        val pipe = VoiceChangerPipeline(
+            scope = scope1,
+            settingsFlow = settingsFlow1,
+            modeFlow = modeFlow1,
+            onInject24k = {
+                val n = injectedCount.incrementAndGet()
+                if (n == 4) {
+                    settingsFlow1.value = settingsFlow1.value.copy(translationTargetLang = "ja")
+                }
+            },
+            onInject16k = {},
+            onClearQueue = { clearCount.incrementAndGet() },
+            onStagedInjectComplete = { doneLatch.complete(Unit) },
+            ttsStreamOverride = { _, _, _, onAudio24k -> onAudio24k(ByteArray(24_000) { 2 }) },
+        )
+        val micCh = Channel<ByteArray>(capacity = 16)
+        pipe.start(micCh)
+        try {
+            assertTrue(pipe.synthesizeTextClip("长一点的录音发送测试片段"))
+            withTimeout(2_000L) {
+                while (pipe.metrics.value.stagedState != StagedClipState.READY) delay(15L)
+            }
+            val clearsBeforeInject = clearCount.get()
+            pipe.onTargetRecordingChanged(recording = true, targetUid = 10901)
+            withTimeout(3_000L) { doneLatch.await() }
+            // 仅允许起播前的 1 次清队，改翻译语种不得产生额外中途 CLEAR
+            assertEquals("M02：录音发送灌入中修改翻译语种不得中途清队", clearsBeforeInject + 1, clearCount.get())
+        } finally {
+            micCh.close()
+            pipe.stop()
+            scope1.cancel()
+        }
+
+        // 2. H04 + M01：AST2 s2s 连续 3 次有译文无 PCM 触发原声降级；关闭听对方后迟到回调不得写字幕
+        val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow2 = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                remoteListenEnabled = true,
+                remoteVoiceDubbingEnabled = true,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2-key"),
+                endpointSilenceMs = 200,
+            ),
+        )
+        val fallbacks = CopyOnWriteArrayList<String>()
+        val turnFinished = AtomicInteger(0)
+        val silentAst2 = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                for (ignored in audioFrames16k) {}
+                onSourceSubtitle("hello")
+                onTranslatedSubtitle("你好")
+                // 故意不返回任何 PCM 音频
+                turnFinished.incrementAndGet()
+            }
+        }
+        val remotePipe = RemoteTranslationPipeline(
+            scope = scope2,
+            settingsFlow = settingsFlow2,
+            isHeadsetConnected = { true },
+            onDubbingUnavailable = { fallbacks.add(it) },
+            liveInterpret2Engine = silentAst2,
+        )
+        val remoteCh = Channel<ByteArray>(capacity = 256)
+        remotePipe.start(remoteCh)
+        try {
+            repeat(3) { idx ->
+                repeat(5) { remoteCh.send(pcm16Frame(350)) }
+                repeat(35) { remoteCh.send(pcm16Frame(0)) }
+                withTimeout(3_000L) {
+                    while (turnFinished.get() < idx + 1) delay(15L)
+                }
+            }
+            withTimeout(2_000L) {
+                while (fallbacks.isEmpty()) delay(15L)
+            }
+            assertEquals("H04：连续 3 次 s2s 有译文无音频必须触发一次原声恢复降级", 1, fallbacks.size)
+
+            // M01：同步调用 onListenConfigChanged(false) 后立即清空字幕与活跃态
+            settingsFlow2.value = settingsFlow2.value.copy(remoteListenEnabled = false)
+            remotePipe.onListenConfigChanged(false)
+            assertEquals("", remotePipe.metrics.value.sourceSubtitle)
+            assertEquals("", remotePipe.metrics.value.translatedSubtitle)
+            assertFalse(remotePipe.metrics.value.listeningActive)
+        } finally {
+            remoteCh.close()
+            remotePipe.stop()
+            scope2.cancel()
+        }
+    }
 }

@@ -34,25 +34,25 @@ enum class DownlinkAudioTrack(
     VOICE_COMMUNICATION(
         audioUsage = 2,
         label = "通话语音",
-        subtitle = "微信、QQ、Telegram、Discord 等常规语音通话",
+        subtitle = "微信、QQ、Telegram、Discord 等语音通话",
     ),
     /** Android AudioAttributes.USAGE_MEDIA (1) */
     MEDIA(
         audioUsage = 1,
         label = "媒体影音",
-        subtitle = "王者荣耀等游戏内置语音、语音条与视频音频",
+        subtitle = "游戏内置语音、语音条与视频音频",
     ),
     /** Android AudioAttributes.USAGE_GAME (14) */
     GAME(
         audioUsage = 14,
         label = "游戏音效",
-        subtitle = "游戏台词、播报与打斗声（默认过滤，小众游戏不出字幕时再开）",
+        subtitle = "游戏音效与播报（默认不选）",
     ),
     /** Android AudioAttributes.USAGE_UNKNOWN (0) */
     UNKNOWN(
         audioUsage = 0,
         label = "未分类音轨",
-        subtitle = "部分原生音频引擎未声明用途时的默认输出",
+        subtitle = "未声明用途的默认音频输出",
     ),
     ;
 

@@ -319,7 +319,13 @@ class PhantomMcpToolExecutor(
             )
         }
         if (curState == EngineRunState.RUNNING || curState == EngineRunState.STARTING) {
-            settingsStore.update(patchTransform)
+            val saved = settingsStore.update(patchTransform)
+            if (!saved) {
+                return McpToolCallResult(
+                    text = "配置保存失败：本地持久化配置文件损坏不可读，已保护原数据未覆写，请在幻声AI 设置页确认恢复默认配置后重试。",
+                    isError = true,
+                )
+            }
             if (args.has("scene_mode") && !args.isNull("scene_mode")) {
                 VoiceChangerService.switchSceneMode(context, updated.sceneMode)
             }
@@ -356,8 +362,14 @@ class PhantomMcpToolExecutor(
             }
         }
 
-        // 所有启动前检查通过后，再正式按增量补丁原子落盘本次参数变更
-        settingsStore.update(patchTransform)
+        // 所有启动前检查通过后，再正式按增量补丁原子落盘本次参数变更（L01：写失败不启动服务）
+        val savedBeforeStart = settingsStore.update(patchTransform)
+        if (!savedBeforeStart) {
+            return McpToolCallResult(
+                text = "配置保存失败：本地持久化配置文件损坏不可读，已保护原数据未覆写，请在幻声AI 设置页确认恢复默认配置后重试。",
+                isError = true,
+            )
+        }
 
         // 触发启动：若持有悬浮窗权限，使用透明无动画中转 Activity 兼容 Android 14+ 后台麦克风 FGS 限制
         val launchErr = try {
@@ -635,30 +647,45 @@ class PhantomMcpToolExecutor(
                 )
             }
         }
-        if (requestedVoice.isNotEmpty()) {
-            val voicePatch = applySettingsPatch(JSONObject().put("voice", requestedVoice), allowEarMonitorWhenStopped = false)
+        // H03：在入口一次解析并锁定不可变目标 speakerId，全流程仅使用该绑定值，杜绝并发切全局音色导致错绑另一音色
+        val targetSpeakerId = if (requestedVoice.isNotEmpty()) {
+            val resolved = resolveVoice(requestedVoice, currentSettings.customVoices)
+                ?: return McpToolCallResult(
+                    text = "未找到匹配的豆包 3.0 音色：「$requestedVoice」。请先调用 list_voices 查看可用音色。",
+                    isError = true,
+                )
+            val voicePatch = applySettingsPatch(JSONObject().put("voice", resolved.id), allowEarMonitorWhenStopped = false)
             if (voicePatch.isError) return voicePatch
+            resolved.id
+        } else {
+            currentSettings.speakerId
         }
         val settings = settingsStore.current()
-        val voiceName = DoubaoVoicePresets.displayName(settings.speakerId, settings.customVoices)
+        val voiceName = DoubaoVoicePresets.displayName(targetSpeakerId, settings.customVoices)
 
-        // 若引擎正在运行：切到「录音发送」并等待音色/场景同步到位后再合成，防止竞态复用旧音色或误判旧缓存
+        // 若引擎正在运行：切到「录音发送」并等待目标音色/场景同步到位后再合成，防止竞态复用旧音色或误判旧缓存
         if (running) {
             if (settings.sceneMode != SceneMode.RECORD_SEND) {
-                settingsStore.update { it.copy(sceneMode = SceneMode.RECORD_SEND) }
+                val sceneSaved = settingsStore.update { it.copy(sceneMode = SceneMode.RECORD_SEND) }
+                if (!sceneSaved) {
+                    return McpToolCallResult(
+                        text = "切入「录音发送」配置保存失败：本地配置文件异常，请先在设置页恢复后重试。",
+                        isError = true,
+                    )
+                }
                 VoiceChangerService.switchSceneMode(context, SceneMode.RECORD_SEND)
             }
             val syncDeadline = System.currentTimeMillis() + 450L
             while (System.currentTimeMillis() < syncDeadline) {
                 val snap = PhantomRuntimeHub.snapshot.value
-                if (snap.speakerId == settings.speakerId && snap.sceneMode == SceneMode.RECORD_SEND) break
+                if (snap.speakerId == targetSpeakerId && snap.sceneMode == SceneMode.RECORD_SEND) break
                 delay(30)
             }
             val syncedSnap = PhantomRuntimeHub.snapshot.value
             if (syncedSnap.runState != EngineRunState.RUNNING ||
                 syncedSnap.mode != VoiceMode.AI_CHANGE ||
                 syncedSnap.sceneMode != SceneMode.RECORD_SEND ||
-                syncedSnap.speakerId != settings.speakerId
+                syncedSnap.speakerId != targetSpeakerId
             ) {
                 return McpToolCallResult(
                     text = "引擎未在规定时间内同步到「录音发送 + AI 变声 + 目标音色（$voiceName）」，已拒绝发起合成。",
@@ -672,12 +699,12 @@ class PhantomMcpToolExecutor(
             val reqToken = "mcp-${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
 
             val synthStartedAt = System.currentTimeMillis()
-            // A01：将已核验的目标 speakerId 作为不可变参数直传服务与管线，杜绝异步设置漂移导致错音色提交 READY
+            // A01/H03：将已核验的不可变 targetSpeakerId 直传服务与管线，杜绝异步设置漂移或并发切音色导致错音色提交 READY
             VoiceChangerService.synthesizeTextClip(
                 context = context,
                 text = text,
                 requestToken = reqToken,
-                speakerId = settings.speakerId,
+                speakerId = targetSpeakerId,
             )
             val deadline = synthStartedAt + SYNTHESIZE_WAIT_TIMEOUT_MS
             delay(80)
@@ -694,7 +721,7 @@ class PhantomMcpToolExecutor(
                         p.stagedState == StagedClipState.READY &&
                         p.stagedClipId > prevClipId &&
                         p.stagedText.trim() == text &&
-                        p.stagedSpeakerId == settings.speakerId
+                        p.stagedSpeakerId == targetSpeakerId
                     if (isFreshReady) {
                         val previewRequested = previewLocally &&
                             com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(p.stagedState, p.stagedHasClip)
@@ -702,15 +729,15 @@ class PhantomMcpToolExecutor(
                             VoiceChangerService.previewStagedClip(context)
                         }
                         val durSec = String.format(java.util.Locale.US, "%.1f", p.stagedDurationMs / 1000.0)
+                        // M07：仅诚实报告 preview_requested（单向派单不伪造 preview_started=true）
                         val data = JSONObject()
                             .put("ready", true)
                             .put("clip_id", p.stagedClipId)
-                            .put("speaker_id", settings.speakerId)
+                            .put("speaker_id", targetSpeakerId)
                             .put("speaker_name", voiceName)
                             .put("duration_ms", p.stagedDurationMs)
                             .put("text", text)
                             .put("preview_requested", previewRequested)
-                            .put("preview_started", previewRequested)
                         return McpToolCallResult(
                             text = "已用「$voiceName」合成变声语音条（${durSec}s）并备好！现在切到目标应用按住说话即可自动灌入。",
                             structuredContent = data,
@@ -886,12 +913,38 @@ class PhantomMcpToolExecutor(
         fun parseStrictInt(key: String): Pair<Int?, McpToolCallResult?> {
             if (!args.has(key) || args.isNull(key)) return null to null
             val v = args.opt(key)
-            return if (v is Number && v !is Double && v !is Float) {
-                v.toInt() to null
-            } else if (v is Number && v.toDouble() == v.toInt().toDouble()) {
-                v.toInt() to null
-            } else {
-                null to McpToolCallResult(text = "参数 $key 类型错误：需要整数。", isError = true)
+            // L02：窄化为 Int 前先在宽类型上校验有限性、整数语义与 Int 边界，禁止 64 位超大数静默截断绕回合理值
+            return when (v) {
+                is Int -> v to null
+                is Short -> v.toInt() to null
+                is Byte -> v.toInt() to null
+                is Long -> {
+                    if (v in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+                        v.toInt() to null
+                    } else {
+                        null to McpToolCallResult(text = "参数 $key 超出整数范围（$v）。", isError = true)
+                    }
+                }
+                is Double -> {
+                    if (v.isFinite() && v == kotlin.math.floor(v) &&
+                        v >= Int.MIN_VALUE.toDouble() && v <= Int.MAX_VALUE.toDouble()
+                    ) {
+                        v.toInt() to null
+                    } else {
+                        null to McpToolCallResult(text = "参数 $key 类型或范围错误：需要合法 32 位整数。", isError = true)
+                    }
+                }
+                is Float -> {
+                    val d = v.toDouble()
+                    if (d.isFinite() && d == kotlin.math.floor(d) &&
+                        d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble()
+                    ) {
+                        d.toInt() to null
+                    } else {
+                        null to McpToolCallResult(text = "参数 $key 类型或范围错误：需要合法 32 位整数。", isError = true)
+                    }
+                }
+                else -> null to McpToolCallResult(text = "参数 $key 类型错误：需要整数。", isError = true)
             }
         }
 

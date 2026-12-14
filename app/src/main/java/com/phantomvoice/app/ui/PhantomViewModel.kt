@@ -357,9 +357,13 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun resetCorruptedSettings() {
+    fun resetCorruptedSettings(onResult: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
-            store.resetCorruptedSettings()
+            val ok = runCatching {
+                store.resetCorruptedSettings()
+                true
+            }.getOrDefault(false)
+            onResult(ok)
         }
     }
 

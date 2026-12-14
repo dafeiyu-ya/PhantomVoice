@@ -150,6 +150,37 @@ class RemoteTranslationPipeline(
         return ts > 0L && (System.currentTimeMillis() - ts) < tailGuardMs
     }
 
+    private fun isRemoteListenActiveNow(): Boolean {
+        val cur = settingsFlow.value
+        return cur.sceneMode == SceneMode.TRANSLATE && cur.remoteListenEnabled
+    }
+
+    private fun isRemoteDubbingAllowedNow(epoch: Long): Boolean {
+        if (epoch != configEpoch.get()) return false
+        val cur = settingsFlow.value
+        return cur.sceneMode == SceneMode.TRANSLATE &&
+            cur.remoteListenEnabled &&
+            cur.remoteVoiceDubbingEnabled &&
+            isHeadsetConnected()
+    }
+
+    /** M01：关闭听对方或切离实时翻译时同步失效在途回合与播报队列，不等 180ms 收帧轮询。 */
+    fun onListenConfigChanged(active: Boolean) {
+        if (!active) {
+            invalidateAllTurns()
+            remotePlayer.flush()
+            _metrics.update {
+                it.copy(
+                    listeningActive = false,
+                    sourceSubtitle = "",
+                    translatedSubtitle = "",
+                    lastError = "",
+                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                )
+            }
+        }
+    }
+
     /** 立即清空下行译文播报缓冲（如拔出耳机防啸叫或关闭播报时调用）。 */
     fun flushPlayback() {
         remotePlayer.flush()
@@ -184,7 +215,8 @@ class RemoteTranslationPipeline(
             for (task in ttsCh) {
                 if (task.epoch != configEpoch.get()) continue
                 val curSettings = settingsFlow.value
-                if (!curSettings.remoteListenEnabled ||
+                if (curSettings.sceneMode != SceneMode.TRANSLATE ||
+                    !curSettings.remoteListenEnabled ||
                     !curSettings.remoteVoiceDubbingEnabled ||
                     !isHeadsetConnected()
                 ) {
@@ -206,12 +238,10 @@ class RemoteTranslationPipeline(
                 val synthJob = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     val prebuf = ByteArrayOutputStream(REMOTE_TTS3_PREBUFFER_BYTES * 2)
                     var prebufFlushed = false
+                    var receivedAudioBytes = 0
                     fun flushPrebufIfAllowed() {
                         if (prebuf.size() <= 0) return
-                        val stillAllowed = task.epoch == configEpoch.get() &&
-                            settingsFlow.value.remoteVoiceDubbingEnabled &&
-                            isHeadsetConnected()
-                        if (stillAllowed) {
+                        if (isRemoteDubbingAllowedNow(task.epoch)) {
                             lastRemoteSpeechAtMs = System.currentTimeMillis()
                             remotePlayer.write24kMono(prebuf.toByteArray())
                         }
@@ -219,13 +249,11 @@ class RemoteTranslationPipeline(
                     }
                     try {
                         val emitChunk: suspend (ByteArray) -> Unit = { pcm24k ->
-                            val stillAllowed = task.epoch == configEpoch.get() &&
-                                settingsFlow.value.remoteVoiceDubbingEnabled &&
-                                isHeadsetConnected()
-                            if (!stillAllowed) {
+                            if (!isRemoteDubbingAllowedNow(task.epoch)) {
                                 throw CancellationException("stale remote tts")
                             }
                             if (pcm24k.isNotEmpty()) {
+                                receivedAudioBytes += pcm24k.size
                                 if (!prebufFlushed) {
                                     prebuf.write(pcm24k)
                                     if (prebuf.size() >= REMOTE_TTS3_PREBUFFER_BYTES) {
@@ -253,6 +281,25 @@ class RemoteTranslationPipeline(
                             prebufFlushed = true
                             flushPrebufIfAllowed()
                         }
+                        // H04：合成正常返回但 0 字节音频时计入无声失败，连续达阈值自动恢复对方原声
+                        if (receivedAudioBytes == 0 && isRemoteDubbingAllowedNow(task.epoch)) {
+                            recordDubbingFailure(
+                                epoch = task.epoch,
+                                reason = "对方译文语音未返回音频数据",
+                                fatal = false,
+                            )
+                        }
+                    } catch (te: TimeoutCancellationException) {
+                        // H04：TimeoutCancellationException 是 CancellationException 子类，必须在 ce 之前单独捕获，
+                        // 仅当当前配音仍有效且非外部取消时计入无声失败
+                        if (isRemoteDubbingAllowedNow(task.epoch)) {
+                            Log.w(TAG, "REMOTE_TTS_TIMEOUT: ${te.message}")
+                            recordDubbingFailure(
+                                epoch = task.epoch,
+                                reason = "对方译文语音合成超时",
+                                fatal = false,
+                            )
+                        }
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
@@ -267,10 +314,7 @@ class RemoteTranslationPipeline(
                     }
                 }
                 activeRemoteTtsTurnJob = synthJob
-                if (task.epoch != configEpoch.get() ||
-                    !settingsFlow.value.remoteVoiceDubbingEnabled ||
-                    !isHeadsetConnected()
-                ) {
+                if (!isRemoteDubbingAllowedNow(task.epoch)) {
                     synthJob.cancel()
                     if (activeRemoteTtsTurnJob === synthJob) activeRemoteTtsTurnJob = null
                     continue
@@ -498,6 +542,8 @@ class RemoteTranslationPipeline(
                 var orderAwaited = false
                 var latestSrcForTurn = ""
                 var sentenceEndedInTurn = false
+                var receivedTranslatedText = false
+                var receivedAudioBytes = 0
                 fun ensureRemoteOrderReady(): Boolean {
                     if (!orderAwaited) {
                         orderAwaited = true
@@ -505,7 +551,9 @@ class RemoteTranslationPipeline(
                             runCatching { prevTurnDone.await(REMOTE_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
                         }
                     }
-                    return turnEpoch == configEpoch.get() && claimOrCheckRemoteTurnOrder(turnSeq)
+                    return turnEpoch == configEpoch.get() &&
+                        isRemoteListenActiveNow() &&
+                        claimOrCheckRemoteTurnOrder(turnSeq)
                 }
                 _metrics.update { it.copy(listeningActive = true, lastError = "") }
                 try {
@@ -516,7 +564,7 @@ class RemoteTranslationPipeline(
                         mode = if (dubbingActive) "s2s" else "s2t",
                         streamAudioChunks = dubbingActive,
                         onSourceSubtitle = { src ->
-                            if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
+                            if (turnEpoch != configEpoch.get() || !isRemoteListenActiveNow() || src.isEmpty()) return@runSession
                             latestSrcForTurn = src
                             if (!ensureRemoteOrderReady()) return@runSession
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
@@ -533,8 +581,9 @@ class RemoteTranslationPipeline(
                             }
                         },
                         onTranslatedSubtitle = { tr ->
-                            if (turnEpoch != configEpoch.get() || tr.isEmpty()) return@runSession
+                            if (turnEpoch != configEpoch.get() || !isRemoteListenActiveNow() || tr.isEmpty()) return@runSession
                             if (!ensureRemoteOrderReady()) return@runSession
+                            receivedTranslatedText = true
                             sentenceEndedInTurn = false
                             lastSubtitleSourceTurnSeq.set(turnSeq)
                             _metrics.update {
@@ -547,18 +596,14 @@ class RemoteTranslationPipeline(
                             }
                         },
                         onTranslatedAudio24k = { pcm24k ->
-                            // A05：与字幕共用单次有界保序等待并做轮次校验，防止第 2 轮输出后第 1 轮迟到译声倒播或两轮交错
-                            if (!dubbingActive || pcm24k.isEmpty() || turnEpoch != configEpoch.get()) return@runSession
-                            if (!settingsFlow.value.remoteVoiceDubbingEnabled || !isHeadsetConnected()) return@runSession
+                            // A05/M01：统一核验场景、总监听、配音开关、耳机及轮次保序，关听译或切场景立即拒绝写入
+                            if (!dubbingActive || pcm24k.isEmpty() || !isRemoteDubbingAllowedNow(turnEpoch)) return@runSession
                             if (!ensureRemoteOrderReady()) return@runSession
                             synchronized(turnOrderLock) {
-                                if (turnEpoch != configEpoch.get() ||
-                                    !settingsFlow.value.remoteVoiceDubbingEnabled ||
-                                    !isHeadsetConnected() ||
-                                    !claimOrCheckRemoteTurnOrder(turnSeq)
-                                ) {
+                                if (!isRemoteDubbingAllowedNow(turnEpoch) || !claimOrCheckRemoteTurnOrder(turnSeq)) {
                                     return@runSession
                                 }
+                                receivedAudioBytes += pcm24k.size
                                 lastRemoteSpeechAtMs = System.currentTimeMillis()
                                 remotePlayer.write24kMono(pcm24k)
                             }
@@ -567,6 +612,10 @@ class RemoteTranslationPipeline(
                             sentenceEndedInTurn = true
                         },
                     )
+                    // H04：s2s 模式产出有效译文字幕却 0 字节音频（如提前断连或服务端未发音频）时计入无声失败
+                    if (dubbingActive && receivedTranslatedText && receivedAudioBytes == 0 && isRemoteDubbingAllowedNow(turnEpoch)) {
+                        recordDubbingFailure(turnEpoch, "对方同传未返回译文语音", fatal = false)
+                    }
                 } catch (te: TimeoutCancellationException) {
                     if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
                         Log.w(TAG, "REMOTE_AST2_TIMEOUT: ${te.message}")
@@ -680,9 +729,9 @@ class RemoteTranslationPipeline(
                             runCatching { prevTurnDone.await(REMOTE_ORDER_WAIT_MS, TimeUnit.MILLISECONDS) }
                         }
                     }
-                    if (turnEpoch != configEpoch.get() || !claimOrCheckRemoteTurnOrder(turnSeq)) continue
+                    if (turnEpoch != configEpoch.get() || !isRemoteListenActiveNow() || !claimOrCheckRemoteTurnOrder(turnSeq)) continue
                     res.onSuccess { trText ->
-                        if (trText.isNotEmpty() && turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
+                        if (trText.isNotEmpty() && turnEpoch == configEpoch.get() && isRemoteListenActiveNow() && turnSeq >= highestCommittedTurnSeq.get()) {
                             lastSubtitleSourceTurnSeq.set(turnSeq)
                             lastCommittedSource.set(srcClause)
                             _metrics.update {
@@ -693,9 +742,8 @@ class RemoteTranslationPipeline(
                                     subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
                                 )
                             }
-                            // 开启「翻译对方声音」时实时核验播报开关与耳机连接并异步入队（不被回合初蓝牙瞬断锁死为静音）
-                            val curSettings = settingsFlow.value
-                            if (curSettings.remoteVoiceDubbingEnabled && isHeadsetConnected()) {
+                            // 开启「翻译对方声音」时实时核验场景、总监听、播报开关与耳机连接并异步入队
+                            if (isRemoteDubbingAllowedNow(turnEpoch)) {
                                 val ttsQueue = remoteTtsQueue
                                 if (ttsQueue != null) {
                                     val task = RemoteTtsTask(epoch = turnEpoch, text = trText)
@@ -731,7 +779,7 @@ class RemoteTranslationPipeline(
                     sourceLang = remoteSrc,
                     onPreview = { text ->
                         val cleaned = text.trim()
-                        if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get() && cleaned.isNotEmpty()) {
+                        if (turnEpoch == configEpoch.get() && isRemoteListenActiveNow() && turnSeq >= highestCommittedTurnSeq.get() && cleaned.isNotEmpty()) {
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             val committed = lastCommittedSource.get()
                             // B01：同回合内已提交过前一句译文，若新预览实质变化（非仅标点微调）立刻清空旧译文避免跨句错配
@@ -748,7 +796,7 @@ class RemoteTranslationPipeline(
                     },
                     onDefiniteClause = { clause ->
                         val cleaned = clause.trim()
-                        if (cleaned.isEmpty() || turnEpoch != configEpoch.get()) return@runAsrStream
+                        if (cleaned.isEmpty() || turnEpoch != configEpoch.get() || !isRemoteListenActiveNow()) return@runAsrStream
                         if (turnSeq >= highestCommittedTurnSeq.get()) {
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             val committed = lastCommittedSource.get()

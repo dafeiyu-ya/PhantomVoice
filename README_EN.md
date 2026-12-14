@@ -54,7 +54,7 @@
 | Mode | Best For | Experience |
 | :--- | :--- | :--- |
 | **Realtime Chat** (Default) | Game voice chat & VoIP calls | Low-latency streaming voice conversion with instant hot-switch between `AI Voice / Passthrough / Mute` |
-| **Live Translation** | International gaming & cross-language calls | Switch seamlessly between **Volcengine Ark + 69 Doubao 3.0 Voices** (with multilingual auto-detection) and **Seed LiveInterpret 2.0** (end-to-end voice cloning); optional click-through bilingual floating subtitles and headset readout for incoming voices |
+| **Live Translation** | International gaming & cross-language calls | Switch seamlessly between **Volcengine Ark + 69 Doubao 3.0 Voices** (ZH/EN streaming auto-detect + 12 explicit language routes) and **Seed LiveInterpret 2.0** (end-to-end voice cloning); defaults to lossless original audio + click-through bilingual subtitles, with optional headset-only **Translate Remote Voice** (hardware-mutes selected downlink tracks while leaving unselected `USAGE_GAME` footsteps untouched) |
 | **Record & Send** | Voice messages (WeChat / QQ / Telegram) | Voice pre-recording or **Text-to-Voice** with quick-insert emotion tags (`[chuckle]`, `[sigh]`, `[whisper]`, etc.); automatically injects when the target app starts recording, with ear-monitor and haptic completion feedback |
 
 ### 2. Zero-Hook · Non-Root & Root Backends

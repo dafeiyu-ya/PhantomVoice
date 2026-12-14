@@ -149,22 +149,58 @@ internal fun SettingsTab(
     val isApiConfigured = settings.effectiveAsrConfig().isConfigured() && settings.effectiveTtsConfig().isConfigured()
     val isTranslationConfigured = settings.isActiveTranslationConfigured()
 
-    // V4.1：密钥与模型输入框持有本地即时编辑态，消除异步 DataStore 写回导致的跳光标与粘贴后点测试读旧值
+    // V4.1/M08：密钥与模型输入框持有本地即时编辑态 + 待追平目标，慢写入时忽略迟到的旧保存回显不吞字
     var asrKeyInput by remember { mutableStateOf(settings.doubaoAsr.apiKey) }
+    var asrKeyPending by remember { mutableStateOf<String?>(null) }
     var arkKeyInput by remember { mutableStateOf(settings.arkTranslation.apiKey) }
+    var arkKeyPending by remember { mutableStateOf<String?>(null) }
     var arkModelInput by remember { mutableStateOf(settings.arkTranslation.model) }
+    var arkModelPending by remember { mutableStateOf<String?>(null) }
     var ast2KeyInput by remember { mutableStateOf(settings.liveInterpret2.apiKey) }
+    var ast2KeyPending by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(settings.doubaoAsr.apiKey) {
-        if (asrKeyInput != settings.doubaoAsr.apiKey) asrKeyInput = settings.doubaoAsr.apiKey
+        val persisted = settings.doubaoAsr.apiKey
+        if (asrKeyPending == null) {
+            if (asrKeyInput != persisted) asrKeyInput = persisted
+        } else if (persisted == asrKeyPending) {
+            asrKeyPending = null
+        }
     }
     LaunchedEffect(settings.arkTranslation.apiKey) {
-        if (arkKeyInput != settings.arkTranslation.apiKey) arkKeyInput = settings.arkTranslation.apiKey
+        val persisted = settings.arkTranslation.apiKey
+        if (arkKeyPending == null) {
+            if (arkKeyInput != persisted) arkKeyInput = persisted
+        } else if (persisted == arkKeyPending) {
+            arkKeyPending = null
+        }
     }
     LaunchedEffect(settings.arkTranslation.model) {
-        if (arkModelInput != settings.arkTranslation.model) arkModelInput = settings.arkTranslation.model
+        val persisted = settings.arkTranslation.model
+        if (arkModelPending == null) {
+            if (arkModelInput != persisted) arkModelInput = persisted
+        } else if (persisted == arkModelPending) {
+            arkModelPending = null
+        }
     }
     LaunchedEffect(settings.liveInterpret2.apiKey) {
-        if (ast2KeyInput != settings.liveInterpret2.apiKey) ast2KeyInput = settings.liveInterpret2.apiKey
+        val persisted = settings.liveInterpret2.apiKey
+        if (ast2KeyPending == null) {
+            if (ast2KeyInput != persisted) ast2KeyInput = persisted
+        } else if (persisted == ast2KeyPending) {
+            ast2KeyPending = null
+        }
+    }
+    LaunchedEffect(isTabVisible) {
+        if (!isTabVisible) {
+            asrKeyPending = null
+            arkKeyPending = null
+            arkModelPending = null
+            ast2KeyPending = null
+            asrKeyInput = settings.doubaoAsr.apiKey
+            arkKeyInput = settings.arkTranslation.apiKey
+            arkModelInput = settings.arkTranslation.model
+            ast2KeyInput = settings.liveInterpret2.apiKey
+        }
     }
 
     // 仅在首次进入时决定默认折叠态，避免用户输入第 1 个字符时卡片突然自动合上
@@ -354,6 +390,10 @@ internal fun SettingsTab(
                             Button(
                                 onClick = {
                                     confirmResetCorrupted = false
+                                    asrKeyPending = null
+                                    arkKeyPending = null
+                                    arkModelPending = null
+                                    ast2KeyPending = null
                                     onResetCorruptedSettings()
                                 },
                                 shape = RoundedCornerShape(18.dp),
@@ -539,7 +579,7 @@ internal fun SettingsTab(
                         }
                     } else {
                         Text(
-                            text = "按需通过 KernelSU / Root 拉起受控 uid=1000 音频桥，停机即彻底注销归零",
+                            text = "通过 Root 按需启动音频桥，停机即自动回收",
                             color = InkFaint,
                             fontSize = 11.5.sp,
                             lineHeight = 16.sp,
@@ -550,8 +590,8 @@ internal fun SettingsTab(
                 CardInsetDivider()
 
                 WarmSwitchRow(
-                    title = "5 瓣波浪圆悬浮球",
-                    subtitle = if (hasOverlayPermission) "单击展开 · 长按贴边 · 点击他处收起" else "尚未授予悬浮窗权限",
+                    title = "悬浮球",
+                    subtitle = if (hasOverlayPermission) "单击展开 · 长按贴边 · 点空白收起" else "未授予悬浮窗权限",
                     checked = settings.floatingOverlayEnabled,
                     onCheckedChange = { on -> onUpdate { it.copy(floatingOverlayEnabled = on) } },
                 )
@@ -570,15 +610,15 @@ internal fun SettingsTab(
                             .fillMaxWidth()
                             .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
                     ) {
-                        Text("前往系统设置开启悬浮窗权限", color = Terracotta, fontSize = 12.sp)
+                        Text("开启悬浮窗权限", color = Terracotta, fontSize = 12.sp)
                     }
                 }
                 AnimatedVisibility(visible = settings.floatingOverlayEnabled) {
                     Column {
                         CardInsetDivider()
                         WarmSwitchRow(
-                            title = "悬浮球边缘液态引力",
-                            subtitle = "贴边停靠与拽离时波浪呈液态磁吸，关闭后保持对称圆球",
+                            title = "贴边液态吸附",
+                            subtitle = "贴边停靠与拽离时的磁吸动效",
                             checked = settings.overlayEdgeGravityEnabled,
                             onCheckedChange = { on -> onUpdate { it.copy(overlayEdgeGravityEnabled = on) } },
                         )
@@ -586,8 +626,8 @@ internal fun SettingsTab(
                 }
                 CardInsetDivider()
                 WarmSwitchRow(
-                    title = "录音发送 · 灌入完成轻震提醒",
-                    subtitle = "灌入完成后轻震，提示松手发送",
+                    title = "灌入完成轻震提醒",
+                    subtitle = "录音发送灌入完成后轻震提示松手",
                     checked = settings.vibrateOnInjectDone,
                     onCheckedChange = { on -> onUpdate { it.copy(vibrateOnInjectDone = on) } },
                 )
@@ -662,7 +702,7 @@ internal fun SettingsTab(
                             )
                             Text(
                                 text = if (acousticsExpanded) {
-                                    "默认已适配大多数场景，可按环境噪音、语速与下行拾音轨微调"
+                                    "按环境噪音、语速和对方拾音轨微调"
                                 } else {
                                     "${micEnvLabel}收音 · ${paceLabel}节奏 · ${selectedTracks.size}轨拾音"
                                 },
@@ -791,7 +831,7 @@ internal fun SettingsTab(
                                 }
                             }
                             Text(
-                                text = "安静室内选灵敏，周围有风扇或人声选抗噪",
+                                text = "安静选灵敏，有风扇或杂音选抗噪",
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
                             )
@@ -842,7 +882,7 @@ internal fun SettingsTab(
                                 }
                             }
                             Text(
-                                text = "急促报点选极速，慢语速防截断选从容（同声传译 2.0 自动断句）",
+                                text = "语速快选极速，慢语速选从容（同传 2.0 自动断句）",
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp,
@@ -865,7 +905,7 @@ internal fun SettingsTab(
                             ) {
                                 Text("长句边说边变", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                                 Text(
-                                    text = "实时对话中提前出声，关闭则等整句说完再变",
+                                    text = "实时对话提前出声，关闭则整句说完再变",
                                     color = InkFaint,
                                     fontSize = 11.5.sp,
                                 )
@@ -1003,9 +1043,9 @@ internal fun SettingsTab(
 
                             Text(
                                 text = if (engineRunning) {
-                                    "勾选的音轨用于对方听译；开启「翻译对方声音」时会静音所选轨原声改播译文（运行中调整自动热重载）"
+                                    "勾选音轨用于听对方；开启翻译声音时会静音所选原声（实时生效）"
                                 } else {
-                                    "勾选的音轨用于对方听译；开启「翻译对方声音」时会静音所选轨原声改播译文，未勾轨保持直出"
+                                    "勾选音轨用于听对方；开启翻译声音时会静音所选原声"
                                 },
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
@@ -1045,13 +1085,13 @@ internal fun SettingsTab(
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = if (isApiConfigured) "已配置 · 豆包语音 3.0" else "尚未配置火山引擎 API Key",
+                                text = if (isApiConfigured) "豆包语音 3.0 · 已配置" else "豆包语音 3.0 · 未配置",
                                 color = InkMain,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = if (apiExpanded) "流式语音识别 ASR + 豆包语音合成 3.0（Seed TTS 3.0）" else "点击展开修改 API Key 或试听连通性",
+                                text = if (apiExpanded) "语音识别与合成" else "点击配置密钥或试听",
                                 color = InkSub,
                                 fontSize = 11.5.sp,
                             )
@@ -1079,13 +1119,14 @@ internal fun SettingsTab(
                             value = asrKeyInput,
                             onValueChange = { v ->
                                 asrKeyInput = v
+                                asrKeyPending = v
                                 onUpdate {
                                     it.copy(
                                         doubaoAsr = it.doubaoAsr.copy(apiKey = v),
                                     )
                                 }
                             },
-                            label = { Text("火山引擎 API Key（X-Api-Key）") },
+                            label = { Text("火山引擎 API Key") },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             colors = warmTextFieldColors(),
@@ -1116,7 +1157,7 @@ internal fun SettingsTab(
                                 Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                             Spacer(Modifier.width(8.dp))
-                            Text("测试连通并试听当前音色", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                            Text("测试并试听", fontWeight = FontWeight.Medium, fontSize = 13.sp)
                         }
 
                         if (previewStatus.isNotBlank()) {
@@ -1166,10 +1207,10 @@ internal fun SettingsTab(
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = when {
-                                    isTranslationConfigured && isAst2Selected -> "已配置 · 同声传译 2.0（原声复刻）"
-                                    isTranslationConfigured -> "已配置 · 豆包翻译大模型（火山方舟）"
-                                    isAst2Selected -> "尚未配置同声传译 2.0 密钥"
-                                    else -> "尚未配置火山方舟 API Key"
+                                    isTranslationConfigured && isAst2Selected -> "同传 2.0 · 已配置"
+                                    isTranslationConfigured -> "方舟翻译 · 已配置"
+                                    isAst2Selected -> "同传 2.0 · 未配置"
+                                    else -> "方舟翻译 · 未配置"
                                 },
                                 color = InkMain,
                                 fontSize = 14.sp,
@@ -1178,12 +1219,12 @@ internal fun SettingsTab(
                             Text(
                                 text = if (arkExpanded) {
                                     if (isAst2Selected) {
-                                        "端到端语音同传 · 零样本复刻原声 + 极低延迟"
+                                        "原声复刻 · 低延迟同传"
                                     } else {
-                                        "国际游戏与语音通话实时同传 · 保留全部 3.0 声线"
+                                        "多语种翻译 · 可选 3.0 声线"
                                     }
                                 } else {
-                                    "点击展开切换翻译引擎、填入密钥或测试连通性"
+                                    "点击切换引擎或配置密钥"
                                 },
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
@@ -1276,11 +1317,12 @@ internal fun SettingsTab(
                                 value = arkKeyInput,
                                 onValueChange = { v ->
                                     arkKeyInput = v
+                                    arkKeyPending = v
                                     onUpdate {
                                         it.copy(arkTranslation = it.arkTranslation.copy(apiKey = v))
                                     }
                                 },
-                                label = { Text("火山方舟 API Key（Bearer Token）") },
+                                label = { Text("火山方舟 API Key") },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
                                 colors = warmTextFieldColors(),
@@ -1301,11 +1343,12 @@ internal fun SettingsTab(
                                 value = arkModelInput,
                                 onValueChange = { v ->
                                     arkModelInput = v
+                                    arkModelPending = v
                                     onUpdate {
                                         it.copy(arkTranslation = it.arkTranslation.copy(model = v))
                                     }
                                 },
-                                label = { Text("翻译模型 / 接入点 ID") },
+                                label = { Text("模型 / 接入点 ID") },
                                 placeholder = { Text(ArkTranslationConfig.DEFAULT_MODEL, color = InkFaint) },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
@@ -1327,7 +1370,7 @@ internal fun SettingsTab(
                                     Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                Text("测试方舟翻译连通性", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                Text("测试连通性", fontWeight = FontWeight.Medium, fontSize = 13.sp)
                             }
 
                             if (translationTestStatus.isNotBlank()) {
@@ -1340,7 +1383,7 @@ internal fun SettingsTab(
                             }
 
                             Text(
-                                text = "在火山方舟控制台开通 doubao-seed-translation 模型并填入方舟 API Key 即可；支持 14 国语种低成本实时翻译与全部 3.0 变声音色。",
+                                text = "开通 doubao-seed-translation 并填入 API Key，支持 14 国语种与 3.0 声线。",
                                 color = InkFaint,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,
@@ -1353,20 +1396,21 @@ internal fun SettingsTab(
                                 value = ast2KeyInput,
                                 onValueChange = { v ->
                                     ast2KeyInput = v
+                                    ast2KeyPending = v
                                     onUpdate {
                                         it.copy(liveInterpret2 = it.liveInterpret2.copy(apiKey = v))
                                     }
                                 },
                                 label = {
                                     Text(
-                                        if (reusingSharedKey) "专属 API Key（留空已复用 03 密钥）"
-                                        else "同声传译 2.0 API Key（X-Api-Key）",
+                                        if (reusingSharedKey) "专属 Key（留空复用 03 密钥）"
+                                        else "同传 2.0 API Key",
                                     )
                                 },
                                 placeholder = {
                                     Text(
-                                        if (reusingSharedKey) "当前自动复用「03 · 豆包语音服务」密钥"
-                                        else "留空则自动复用 03 豆包语音密钥",
+                                        if (reusingSharedKey) "已自动复用豆包语音密钥"
+                                        else "留空则复用豆包语音密钥",
                                         color = InkFaint,
                                     )
                                 },
@@ -1392,8 +1436,8 @@ internal fun SettingsTab(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Text("同传环境降噪", color = InkMain, fontSize = 13.5.sp)
-                                    Text("开启后抑制环境杂音（适合嘈杂场景）；关闭可保留更多原始人声细节", color = InkFaint, fontSize = 11.5.sp)
+                                    Text("环境降噪", color = InkMain, fontSize = 13.5.sp)
+                                    Text("抑制背景杂音，关闭可保留更多人声细节", color = InkFaint, fontSize = 11.5.sp)
                                 }
                                 Switch(
                                     checked = settings.liveInterpret2.denoise,
@@ -1420,7 +1464,7 @@ internal fun SettingsTab(
                                     Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                Text("测试同声传译 2.0 建连", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                Text("测试连通性", fontWeight = FontWeight.Medium, fontSize = 13.sp)
                             }
 
                             if (liveInterpret2TestStatus.isNotBlank()) {
@@ -1433,7 +1477,7 @@ internal fun SettingsTab(
                             }
 
                             Text(
-                                text = "采用火山引擎新版单 X-Api-Key 鉴权（固定资源 volc.service_type.10053）；若与豆包语音 3.0 同项目开通，留空即可自动复用「03 · 豆包语音服务」密钥。",
+                                text = "与豆包语音 3.0 同项目开通时，留空即可自动复用 03 密钥。",
                                 color = InkFaint,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,
@@ -1490,7 +1534,7 @@ internal fun SettingsTab(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
-                                text = "本地 MCP 联动服务",
+                                text = "本地 MCP 服务",
                                 color = InkMain,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1498,10 +1542,10 @@ internal fun SettingsTab(
                             Text(
                                 text = when {
                                     mcpRuntime.lastError.isNotBlank() -> mcpRuntime.lastError
-                                    needsBatteryExempt -> "需开启后台保活 · 点击展开查看"
-                                    mcpRuntime.running && !mcpExpanded -> "运行中 :${mcpRuntime.port} · 点击展开配置"
+                                    needsBatteryExempt -> "建议开启后台保活 · 点击查看"
+                                    mcpRuntime.running && !mcpExpanded -> "运行中 :${mcpRuntime.port} · 点击配置"
                                     mcpRuntime.running -> "运行中 · 127.0.0.1:${mcpRuntime.port}"
-                                    else -> "开启后可供本地 AI 助手语音控制“开启变声 / 换音色”"
+                                    else -> "供本地 AI 助手语音控制本应用"
                                 },
                                 color = when {
                                     mcpRuntime.lastError.isNotBlank() -> Rust
@@ -1556,13 +1600,13 @@ internal fun SettingsTab(
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
-                                        text = "未开启后台保活，切后台易被冻结断连",
+                                        text = "未开启后台保活，切后台易断连",
                                         color = Terracotta,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "放行后即可供本地 AI 助手稳定直连（ColorOS 建议同步开启允许完全后台行为）",
+                                        text = "允许后台运行后，本地 AI 助手连接更稳定",
                                         color = InkSub,
                                         fontSize = 11.sp,
                                         lineHeight = 15.sp,
@@ -1804,12 +1848,12 @@ internal fun SettingsTab(
                                     .padding(end = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Text("悬浮窗防冻结保活（可选）", color = InkMain, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text("悬浮窗防冻结保活", color = InkMain, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 Text(
                                     text = if (hasOverlayPermission) {
-                                        "挂载 1px 透明锚点防 ColorOS 切后台断连（通知栏会多一条上层显示提示）"
+                                        "防切后台断连（通知栏会多一条上层提示）"
                                     } else {
-                                        "需先授予悬浮窗权限后方可开启"
+                                        "需先授予悬浮窗权限"
                                     },
                                     color = InkFaint,
                                     fontSize = 11.sp,
@@ -1853,7 +1897,7 @@ internal fun SettingsTab(
                         }
 
                         Text(
-                            text = "在本地 AI 助手「MCP 服务器」填入地址与 Token 即可联动；永不暴露火山引擎 API Key。",
+                            text = "在本地 AI 助手填入地址与 Token 即可联动，不暴露 API Key。",
                             color = InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
@@ -1870,7 +1914,7 @@ internal fun SettingsTab(
                 diagnosticsSectionY = coords.positionInParent().y.toInt()
             },
         ) {
-            SectionEyebrow("06 · 文档与链路诊断")
+            SectionEyebrow("06 · 手册与诊断")
             PaperCard(contentPadding = PaddingValues(0.dp)) {
                 Row(
                     modifier = Modifier
@@ -1904,14 +1948,14 @@ internal fun SettingsTab(
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "幻声AI 使用手册与原理说明",
+                                text = "使用手册",
                                 fontFamily = FontFamily.Serif,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 14.5.sp,
                                 color = InkMain,
                             )
                             Text(
-                                text = "产品简介 · 上手教程 · 底层机制 · 系统安全说明",
+                                text = "简介 · 上手 · 原理 · 安全",
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
                             )
@@ -1961,7 +2005,7 @@ internal fun SettingsTab(
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "音频桥实时诊断",
+                                text = "音频桥诊断",
                                 color = InkMain,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
@@ -2034,13 +2078,13 @@ internal fun SettingsTab(
                             "白名单内录",
                             when {
                                 !engineRunning -> "待命"
-                                runtime.telemetry.remoteCaptureReady -> "就绪（供实时翻译听对方）"
+                                runtime.telemetry.remoteCaptureReady -> "就绪"
                                 else -> "未激活"
                             },
                         )
                         DiagInfoRow("当前输出", if (runtime.headsetConnected) "耳机已连接" else "外放扬声器")
                         Text(
-                            text = "系统核心进程及运营商蜂窝通话已硬隔离并自动退让。",
+                            text = "系统核心进程与运营商通话已自动隔离。",
                             color = InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,

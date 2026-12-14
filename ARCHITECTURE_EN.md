@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.3.4** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.3.5** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
@@ -76,12 +76,14 @@ com.phantomvoice.app
 ### 2.1 Native AudioPolicy Routing
 PhantomVoice never injects into or modifies target processes. Instead, a short-lived controlled child process registers two scoped `r_submix` mixes via Android's native `AudioPolicy`:
 
-1. **Uplink Virtual Microphone (`MIX_ROLE_INJECTOR` + `ROUTE_FLAG_LOOP_BACK`)**:
+1. **Independent Uplink Virtual Microphone `AudioPolicy` (Mix 1: `MIX_ROLE_INJECTOR` + `ROUTE_FLAG_LOOP_BACK`)**:
    - Scoped via `RULE_MATCH_UID` strictly to user-selected third-party app UIDs (hard-excluding `< 10000` system processes, this app, and protected packages).
+   - Registered once per bridge lifetime and never unregistered when switching scenes, toggling remote voice dubbing, or editing downlink tracks, keeping active VoIP uplink unbroken.
    - When a whitelisted app opens recording, AudioFlinger routes its input to the virtual track where synthesized 48kHz stereo PCM16 (with -78 dBFS idle comfort noise) is continuously injected.
-2. **Downlink Whitelisted Playback Capture (`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER` / Optional Comm-Only Loopback)**:
+2. **Independent Downlink Whitelisted Playback Capture `AudioPolicy` (Mix 2: `MIX_ROLE_PLAYERS`, in-place `LOOP_BACK_AND_RENDER` / `LOOP_BACK` hot-swap)**:
    - Dynamically activated only in Live Translation mode when *Listen to Remote* is enabled.
-   - Defaults to `LOOP_BACK_AND_RENDER` so original audio continues rendering normally to headphones/speakers; when the user explicitly enables *Mute Remote Original Voice* while wearing a headset with full downlink keys configured and spoken translation active, only `USAGE_VOICE_COMMUNICATION` switches to pure `ROUTE_FLAG_LOOP_BACK` (leaving game and media audio untouched) while decimating to 16kHz mono for the downlink pipeline. The child reports actual enforcement via `remoteOriginalMuted`, and automatically degrades back to original audio if capture fails or downlink translation fails twice consecutively.
+   - Defaults to `LOOP_BACK_AND_RENDER` across user-selected downlink tracks (defaulting to Voice Communication + Media + Unknown while excluding `USAGE_GAME`), so original remote speech and game footsteps render losslessly alongside floating bilingual subtitles (LiveInterpret 2.0 `s2t` / Ark text-only).
+   - When the user enables *Translate Remote Voice* while wearing a headset (or adjusts the 4 selectable downlink tracks), the host sends `TYPE_RECONFIG_REMOTE_POLICY` with an incrementing `policyRev` to hot-rebuild Mix 2 in place without touching Mix 1: all selected tracks switch to `ROUTE_FLAG_LOOP_BACK` (unselected tracks such as `USAGE_GAME` continue rendering normally), LiveInterpret 2.0 switches to `s2s` and Ark uses its independent 3.0 TTS pool. The child echoes `policyRev`, `remoteCaptureReady`, and `muteOriginalActive`, automatically falling back to `LOOP_BACK_AND_RENDER` if capture fails or headset is unplugged.
 3. **System Awareness, Real Readiness & Auto-Yield**:
    - The child only reports `state="running"` after the virtual injector track and required mic capture are initialized, while host launch uses cancellation-safe handoff to prevent orphan processes on rapid cancel.
    - `AudioRecordingCallback` detects target app recording start/stop and simultaneous active whitelisted UID counts (driving *Record & Send* auto-injection, immediate early-release abort, and multi-target conflict pausing).

@@ -7,6 +7,8 @@ import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.engine.PipelineMetrics
 import com.phantomvoice.app.translation.TranslationEngineType
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,17 +60,41 @@ object PhantomRuntimeHub {
     private val _appInForeground = MutableStateFlow(false)
     val appInForeground: StateFlow<Boolean> = _appInForeground.asStateFlow()
 
-    /** B04：同进程文字浮卡提交受理回执（requestToken -> accepted），未确认受理前绝不清空草稿。 */
-    private val _synthesizeTokenResult = MutableStateFlow<Pair<String, Boolean>?>(null)
-    val synthesizeTokenResult: StateFlow<Pair<String, Boolean>?> = _synthesizeTokenResult.asStateFlow()
+    /** M06：按 requestToken 独立分槽的同进程受理回执表，杜绝 MCP 与文字浮卡并发覆盖单槽。 */
+    private val synthesizeWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     fun setAppInForeground(foreground: Boolean) {
         _appInForeground.value = foreground
     }
 
-    internal fun reportSynthesizeTokenResult(token: String, accepted: Boolean) {
+    internal fun registerSynthesizeWaiter(token: String): CompletableDeferred<Boolean> {
+        val d = CompletableDeferred<Boolean>()
         if (token.isNotBlank()) {
-            _synthesizeTokenResult.value = token to accepted
+            if (synthesizeWaiters.size >= 32) {
+                synthesizeWaiters.entries.removeIf { it.value.isCompleted }
+            }
+            synthesizeWaiters[token] = d
+        }
+        return d
+    }
+
+    internal fun clearSynthesizeWaiter(token: String) {
+        if (token.isNotBlank()) {
+            synthesizeWaiters.remove(token)
+        }
+    }
+
+    internal fun reportSynthesizeTokenResult(token: String, accepted: Boolean) {
+        if (token.isBlank()) return
+        val existing = synthesizeWaiters.remove(token)
+        if (existing != null) {
+            existing.complete(accepted)
+        } else {
+            // 若派单方未预先登记或回执先到，仍保留一次性已完成条目供短时提取（上限防堆积）
+            if (synthesizeWaiters.size >= 32) {
+                synthesizeWaiters.entries.removeIf { it.value.isCompleted }
+            }
+            synthesizeWaiters[token] = CompletableDeferred(accepted)
         }
     }
 

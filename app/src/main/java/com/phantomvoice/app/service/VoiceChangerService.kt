@@ -235,7 +235,12 @@ class VoiceChangerService : Service() {
                     )
                 }
                 val wantRemoteCapture = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
+                val prevWantRemoteCapture = prev.sceneMode == SceneMode.TRANSLATE && prev.remoteListenEnabled
                 dispatchRemoteCaptureEnabled(wantRemoteCapture)
+                if (!wantRemoteCapture && prevWantRemoteCapture) {
+                    // M01：关闭听对方或切离实时翻译时同步失效下行在途回合与播报缓冲
+                    remotePipeline?.onListenConfigChanged(false)
+                }
                 val latestSnap = PhantomRuntimeHub.snapshot.value
                 overlayController?.render(latestSnap)
                 subtitleOverlayController?.update(latestSnap)
@@ -247,6 +252,9 @@ class VoiceChangerService : Service() {
                 // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，350ms 防抖合并后平滑重启音频桥
                 val wantTracks = settings.effectiveRemoteCaptureTracks()
                 val wantMuteOriginal = HeadsetAudioGuard.shouldMuteOriginalRemote(settings, lastHeadsetConnected)
+                // M03：纯字幕建轨失败后（remoteCaptureReady==false），重新打开「听对方」时强制重建 Mix 2 自愈
+                val needRebuildUnreadyMix2 = wantRemoteCapture && !prevWantRemoteCapture &&
+                    !latestSnap.telemetry.remoteCaptureReady
                 if (bridgeHost != null && !yieldedForCall &&
                     (settings.targetPackages != activeTargetSignature ||
                         settings.bridgeBackendMode != activeBackendMode)
@@ -260,10 +268,13 @@ class VoiceChangerService : Service() {
                         launchBridgeAndPipeline(latestAfterDelay)
                     }
                 } else if (bridgeHost != null && !yieldedForCall &&
-                    (wantTracks != activeRemoteCaptureTracks || wantMuteOriginal != activeMuteOriginalRemote)
+                    (wantTracks != activeRemoteCaptureTracks || wantMuteOriginal != activeMuteOriginalRemote || needRebuildUnreadyMix2)
                 ) {
                     // 2) 仅下行拾音轨或「翻译对方声音」/切场景静音原声状态变化：原地热更新独立 Mix 2，零触碰 Mix 1 上行虚拟麦（通话中零打断！）
-                    scheduleRemotePolicyReconfig(delayMs = if (wantMuteOriginal != activeMuteOriginalRemote) 0L else 250L)
+                    scheduleRemotePolicyReconfig(
+                        delayMs = if (wantMuteOriginal != activeMuteOriginalRemote || needRebuildUnreadyMix2) 0L else 250L,
+                        force = needRebuildUnreadyMix2,
+                    )
                 }
             }
         }
@@ -283,7 +294,7 @@ class VoiceChangerService : Service() {
     }
 
     /** 原地热更新独立 Mix 2 AudioPolicy（仅改动下行捕获/静音，绝不注销 Mix 1 上行虚拟麦，通话中切场景/开关译文语音 0ms 零打断）。 */
-    private fun scheduleRemotePolicyReconfig(delayMs: Long) {
+    private fun scheduleRemotePolicyReconfig(delayMs: Long, force: Boolean = false) {
         remotePolicyReconfigJob?.cancel()
         val myGen = launchGeneration
         remotePolicyReconfigJob = scope.launch {
@@ -293,8 +304,8 @@ class VoiceChangerService : Service() {
             val latest = settingsState.value
             val tracks = latest.effectiveRemoteCaptureTracks()
             val wantMute = HeadsetAudioGuard.shouldMuteOriginalRemote(latest, refreshHeadsetStateNow())
-            if (tracks == activeRemoteCaptureTracks && wantMute == activeMuteOriginalRemote) return@launch
-            // A02：递增策略版本号并经单写者零阻塞入队（无 IO 取消漏发撤销帧、无旧去重缓存吞重试）
+            if (!force && tracks == activeRemoteCaptureTracks && wantMute == activeMuteOriginalRemote) return@launch
+            // A02/M03：递增策略版本号并经单写者零阻塞入队；实际生效以子端遥测回执为准
             val nextRev = ++pendingRemotePolicyRev
             val ok = host.reconfigureRemotePolicy(tracks.map { it.audioUsage }, wantMute, policyRev = nextRev)
             if (ok && myGen == launchGeneration && bridgeHost === host) {
@@ -1124,6 +1135,9 @@ class VoiceChangerService : Service() {
                 onInject24k = { host.sendInjectPcm24k(it) },
                 onInject16k = { host.sendInjectPcm16k(it) },
                 onClearQueue = { host.clearInjectQueue() },
+                onInject24kWithLease = { pcm, lease -> host.sendInjectPcm24k(pcm, expectedGeneration = lease) },
+                onClearQueueForLease = { host.clearInjectQueue() },
+                onAwaitInjectDrain = { lease, timeoutMs -> host.awaitInjectDrain(lease, timeoutMs) },
                 onStagedInjectComplete = { mainHandler.post { triggerInjectDoneHaptic() } },
                 onMonitorUnsafeRoute = handleMonitorUnsafeActualRoute,
                 onMonitorPlaybackError = handleMonitorPlaybackError,
@@ -1258,6 +1272,10 @@ class VoiceChangerService : Service() {
                             ambiguousMultipleTargets = t.activeTargetRecCount > 1,
                             targetUid = t.recordingTargetUid,
                         )
+                    }
+                    if (t.state == "running" && t.policyRev >= pendingRemotePolicyRev && !t.remoteCaptureReady) {
+                        // M03：子端确认当前版本建轨不可用时置空已确认轨道集，保证后续重试或开关听译重新下发 Mix 2 建轨
+                        activeRemoteCaptureTracks = emptySet()
                     }
                     // A02/P0 防静音黑洞与防重音：仅核对已追平当前策略版本（t.policyRev >= pendingRemotePolicyRev）的遥测，
                     // 既防止在途旧遥测误关用户刚开的配音，又确保子进程真实降级回退时立刻同步关闭并恢复字幕
@@ -1407,18 +1425,26 @@ class VoiceChangerService : Service() {
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
         teardownBridgeAndPipeline(keepYieldState = true)
-        // B05：退让时清空已失效的管线缓存指标与音频桥遥测，避免 UI 与 MCP 误报残留 READY 语音条
-        PhantomRuntimeHub.update {
-            it.copy(
-                runState = EngineRunState.YIELDED_FOR_CELLULAR_CALL,
-                remoteListeningActive = false,
-                remoteSourceSubtitle = "",
-                remoteTranslatedSubtitle = "",
-                remoteLastError = "",
-                telemetry = BridgeTelemetry(),
-                metrics = PipelineMetrics(),
-                statusMessage = "检测到蜂窝通话，已自动暂停并彻底释放音频通道",
-            )
+        // B05/M05：退让时清空已失效的管线缓存指标与音频桥遥测，并在锁内原子同步 teardownPending 状态
+        synchronized(teardownLock) {
+            val tearingDown = pendingTeardownJob?.isActive == true
+            PhantomRuntimeHub.update {
+                it.copy(
+                    runState = EngineRunState.YIELDED_FOR_CELLULAR_CALL,
+                    teardownPending = tearingDown,
+                    remoteListeningActive = false,
+                    remoteSourceSubtitle = "",
+                    remoteTranslatedSubtitle = "",
+                    remoteLastError = "",
+                    telemetry = BridgeTelemetry(),
+                    metrics = PipelineMetrics(),
+                    statusMessage = if (tearingDown) {
+                        "检测到蜂窝通话，正在释放音频通道…"
+                    } else {
+                        "检测到蜂窝通话，已自动暂停并彻底释放音频通道"
+                    },
+                )
+            }
         }
         overlayController?.render(PhantomRuntimeHub.snapshot.value)
         subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
@@ -1649,30 +1675,34 @@ class VoiceChangerService : Service() {
             }
         }
         if (!keepErrorState) {
-            val tearingDown = isTeardownInProgress()
-            PhantomRuntimeHub.update {
-                RuntimeSnapshot(
-                    runState = EngineRunState.STOPPED,
-                    teardownPending = tearingDown,
-                    sceneMode = settingsState.value.sceneMode,
-                    mode = settingsState.value.voiceMode,
-                    speakerId = settingsState.value.speakerId,
-                    customVoices = settingsState.value.customVoices,
-                    translationEngine = settingsState.value.translationEngine,
-                    liveInterpret2PreserveTimbre = !settingsState.value.liveInterpret2.denoise,
-                    translationSourceLang = settingsState.value.translationSourceLang,
-                    translationTargetLang = settingsState.value.translationTargetLang,
-                    remoteSourceLang = settingsState.value.remoteSourceLang,
-                    remoteTargetLang = settingsState.value.remoteTargetLang,
-                    remoteListenEnabled = settingsState.value.remoteListenEnabled,
-                    remoteVoiceDubbingEnabled = settingsState.value.remoteVoiceDubbingEnabled,
-                    remoteSubtitleOverlayEnabled = settingsState.value.remoteSubtitleOverlayEnabled,
-                    subtitleOverlayTouchLocked = settingsState.value.subtitleOverlayTouchLocked,
-                    overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
-                    headsetConnected = currentHeadset,
-                    bridgeBackendMode = settingsState.value.bridgeBackendMode,
-                    statusMessage = if (tearingDown) "正在注销通道并停止…" else "已停止（AudioPolicy 已注销）",
-                )
+            // M05：在 teardownLock 临界区内原子读取 pendingTeardownJob 并发布 STOPPED 快照，
+            // 与 enqueueAsyncTeardown finally 严格串行，彻底消除旧 tearingDown=true 覆盖已完成 false 的交错！
+            synchronized(teardownLock) {
+                val tearingDown = pendingTeardownJob?.isActive == true
+                PhantomRuntimeHub.update {
+                    RuntimeSnapshot(
+                        runState = EngineRunState.STOPPED,
+                        teardownPending = tearingDown,
+                        sceneMode = settingsState.value.sceneMode,
+                        mode = settingsState.value.voiceMode,
+                        speakerId = settingsState.value.speakerId,
+                        customVoices = settingsState.value.customVoices,
+                        translationEngine = settingsState.value.translationEngine,
+                        liveInterpret2PreserveTimbre = !settingsState.value.liveInterpret2.denoise,
+                        translationSourceLang = settingsState.value.translationSourceLang,
+                        translationTargetLang = settingsState.value.translationTargetLang,
+                        remoteSourceLang = settingsState.value.remoteSourceLang,
+                        remoteTargetLang = settingsState.value.remoteTargetLang,
+                        remoteListenEnabled = settingsState.value.remoteListenEnabled,
+                        remoteVoiceDubbingEnabled = settingsState.value.remoteVoiceDubbingEnabled,
+                        remoteSubtitleOverlayEnabled = settingsState.value.remoteSubtitleOverlayEnabled,
+                        subtitleOverlayTouchLocked = settingsState.value.subtitleOverlayTouchLocked,
+                        overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
+                        headsetConnected = currentHeadset,
+                        bridgeBackendMode = settingsState.value.bridgeBackendMode,
+                        statusMessage = if (tearingDown) "正在注销通道并停止…" else "已停止（AudioPolicy 已注销）",
+                    )
+                }
             }
         }
         subtitleOverlayController?.hide()
@@ -1831,24 +1861,19 @@ class VoiceChangerService : Service() {
                             }
                         }
                     } finally {
-                        val isLatest = synchronized(teardownLock) {
+                        synchronized(teardownLock) {
                             if (pendingTeardownJob === currentJob) {
                                 pendingTeardownJob = null
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        if (isLatest) {
-                            PhantomRuntimeHub.update { snap ->
-                                snap.copy(
-                                    teardownPending = false,
-                                    statusMessage = if (snap.runState == EngineRunState.STOPPED) {
-                                        "已停止（AudioPolicy 已注销）"
-                                    } else {
-                                        snap.statusMessage
-                                    },
-                                )
+                                PhantomRuntimeHub.update { snap ->
+                                    snap.copy(
+                                        teardownPending = false,
+                                        statusMessage = when (snap.runState) {
+                                            EngineRunState.STOPPED -> "已停止（AudioPolicy 已注销）"
+                                            EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "检测到蜂窝通话，已自动暂停并彻底释放音频通道"
+                                            else -> snap.statusMessage
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
