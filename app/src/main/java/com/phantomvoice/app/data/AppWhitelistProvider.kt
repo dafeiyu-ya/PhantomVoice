@@ -123,4 +123,19 @@ object AppWhitelistProvider {
         }
         return uids.toList()
     }
+
+    /** 过滤掉已卸载或受保护的幽灵包名，返回当前真实可用的白名单集合。 */
+    fun filterInstalledTargetPackages(context: Context, packages: Set<String>): Set<String> {
+        if (packages.isEmpty()) return emptySet()
+        val pm = context.packageManager
+        val valid = LinkedHashSet<String>()
+        for (pkg in packages) {
+            if (pkg in ProtectedPackages.forbidden) continue
+            val uid = runCatching { pm.getApplicationInfo(pkg, 0).uid }.getOrNull() ?: continue
+            if (ProtectedPackages.isAllowedTarget(pkg, uid)) {
+                valid.add(pkg)
+            }
+        }
+        return valid
+    }
 }

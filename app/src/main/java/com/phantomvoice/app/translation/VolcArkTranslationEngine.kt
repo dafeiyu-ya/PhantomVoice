@@ -6,8 +6,10 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -58,18 +60,26 @@ class VolcArkTranslationEngine(
         // 避免误填模型 ID 触发 404 时永久污染后续请求协议缓存。
         val preferResponsesApi = shouldPreferResponses(cacheKey, startedAt)
 
-        val translated = if (preferResponsesApi) {
-            try {
-                val out = callResponsesApi(base, apiKey, model, text, src, tgt)
-                recordProtocolPreference(cacheKey, preferResponses = true, nowMs = startedAt)
-                out
-            } catch (_: FallbackToChatException) {
-                val out = callChatCompletionsApi(base, apiKey, model, text, src, tgt)
-                recordProtocolPreference(cacheKey, preferResponses = false, nowMs = startedAt)
-                out
+        val translated = try {
+            withTimeout(TRANSLATE_TOTAL_TIMEOUT_MS) {
+                if (preferResponsesApi) {
+                    try {
+                        val out = callResponsesApi(base, apiKey, model, text, src, tgt)
+                        recordProtocolPreference(cacheKey, preferResponses = true, nowMs = startedAt)
+                        out
+                    } catch (_: FallbackToChatException) {
+                        val out = callChatCompletionsApi(base, apiKey, model, text, src, tgt)
+                        recordProtocolPreference(cacheKey, preferResponses = false, nowMs = startedAt)
+                        out
+                    }
+                } else {
+                    callChatCompletionsApi(base, apiKey, model, text, src, tgt)
+                }
             }
-        } else {
-            callChatCompletionsApi(base, apiKey, model, text, src, tgt)
+        } catch (te: TimeoutCancellationException) {
+            throw IOException("方舟翻译请求超时，请检查网络连接", te)
+        } catch (ste: java.net.SocketTimeoutException) {
+            throw IOException("方舟翻译响应超时，请检查网络连接", ste)
         }
 
         val latencyMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
@@ -204,6 +214,7 @@ class VolcArkTranslationEngine(
 
     companion object {
         const val ENGINE_NAME = "豆包翻译大模型（火山方舟）"
+        private const val TRANSLATE_TOTAL_TIMEOUT_MS = 14_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val FALLBACK_CACHE_TTL_MS = 10 * 60 * 1000L
         private val responsesSupportCache = ConcurrentHashMap<String, CachedProtocolPreference>()

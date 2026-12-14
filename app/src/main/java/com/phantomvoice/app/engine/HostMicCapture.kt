@@ -19,7 +19,6 @@ data class MicCaptureTelemetry(
     val micDevice: String = "-",
     val silenced: Boolean = false,
     val micRms: Int = 0,
-    val aecActive: Boolean = false,
 )
 
 /**
@@ -32,9 +31,12 @@ class HostMicCapture(
     private val onCaptureError: (String) -> Unit = {},
 ) : Closeable {
     private val running = AtomicBoolean(false)
+    private val lifecycleLock = Any()
     private val _frames = Channel<ByteArray>(capacity = 64)
     private val _telemetry = MutableStateFlow(MicCaptureTelemetry())
+    @Volatile
     private var recorder: AudioRecord? = null
+    @Volatile
     private var worker: Thread? = null
 
     val frames: ReceiveChannel<ByteArray> get() = _frames
@@ -42,95 +44,108 @@ class HostMicCapture(
 
     @SuppressLint("MissingPermission")
     fun start() {
-        if (!running.compareAndSet(false, true)) return
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        require(minBuf > 0) { "无法获取麦克风缓冲区大小（$minBuf）" }
-        val rec = AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.MIC)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SAMPLE_RATE_HZ)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                    .build(),
-            )
-            .setBufferSizeInBytes(maxOf(minBuf, CHUNK_BYTES * 8))
-            .build()
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { rec.release() }
-            running.set(false)
-            throw IllegalStateException("本机麦克风初始化失败，请确认已授予录音权限")
-        }
-        recorder = rec
-        rec.startRecording()
-
-        worker = Thread({
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-            val buf = ByteArray(CHUNK_BYTES)
-            var ticks = 0
-            var consecutiveErrors = 0
-            var fatalErrorReason: String? = null
+        synchronized(lifecycleLock) {
+            if (!running.compareAndSet(false, true)) return
+            var createdRec: AudioRecord? = null
             try {
-                while (running.get()) {
-                    val read = rec.read(buf, 0, buf.size)
-                    if (read <= 0) {
-                        if (!running.get()) break
-                        consecutiveErrors++
-                        if (consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
-                            fatalErrorReason = "本机麦克风连续读取失败（code=$read），请检查录音权限或占用应用"
-                            break
-                        }
-                        try {
-                            Thread.sleep(20)
-                        } catch (_: InterruptedException) {
-                            break
-                        }
-                        continue
-                    }
-                    consecutiveErrors = 0
-                    val payload = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                    if (!_frames.trySend(payload).isSuccess) {
-                        _frames.tryReceive()
-                        _frames.trySend(payload)
-                    }
-                    if (ticks % 10 == 0) {
-                        val rms = PcmMath.computeRmsPcm16Le(buf, read)
-                        val devName = formatDevice(rec.routedDevice)
-                        val silenced = runCatching {
-                            rec.activeRecordingConfiguration?.isClientSilenced == true
-                        }.getOrDefault(false)
-                        _telemetry.value = MicCaptureTelemetry(
-                            micDevice = devName,
-                            silenced = silenced,
-                            micRms = rms,
-                            aecActive = false,
-                        )
-                    }
-                    ticks++
+                val minBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                require(minBuf > 0) { "无法获取麦克风缓冲区大小（$minBuf）" }
+                val rec = AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.MIC)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(SAMPLE_RATE_HZ)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(maxOf(minBuf, CHUNK_BYTES * 8))
+                    .build()
+                createdRec = rec
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    throw IllegalStateException("本机麦克风初始化失败，请确认已授予录音权限")
                 }
-            } finally {
-                _frames.close()
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
-                val err = fatalErrorReason
-                if (err != null && running.get()) {
-                    runCatching { onCaptureError(err) }
-                }
+                rec.startRecording()
+                recorder = rec
+
+                worker = Thread({
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+                    val buf = ByteArray(CHUNK_BYTES)
+                    var ticks = 0
+                    var consecutiveErrors = 0
+                    var fatalErrorReason: String? = null
+                    try {
+                        while (running.get()) {
+                            val read = rec.read(buf, 0, buf.size)
+                            if (read <= 0) {
+                                if (!running.get()) break
+                                consecutiveErrors++
+                                if (consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+                                    fatalErrorReason = "本机麦克风连续读取失败（code=$read），请检查录音权限或占用应用"
+                                    break
+                                }
+                                try {
+                                    Thread.sleep(20)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                                continue
+                            }
+                            consecutiveErrors = 0
+                            val payload = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                            if (!_frames.trySend(payload).isSuccess) {
+                                _frames.tryReceive()
+                                _frames.trySend(payload)
+                            }
+                            if (ticks % 10 == 0) {
+                                val rms = PcmMath.computeRmsPcm16Le(buf, read)
+                                val devName = formatDevice(rec.routedDevice)
+                                val silenced = runCatching {
+                                    rec.activeRecordingConfiguration?.isClientSilenced == true
+                                }.getOrDefault(false)
+                                _telemetry.value = MicCaptureTelemetry(
+                                    micDevice = devName,
+                                    silenced = silenced,
+                                    micRms = rms,
+                                )
+                            }
+                            ticks++
+                        }
+                    } finally {
+                        _frames.close()
+                        runCatching { rec.stop() }
+                        runCatching { rec.release() }
+                        val err = fatalErrorReason
+                        if (err != null && running.get()) {
+                            runCatching { onCaptureError(err) }
+                        }
+                    }
+                }, "pv-host-mic").apply { start() }
+            } catch (t: Throwable) {
+                running.set(false)
+                recorder = null
+                runCatching { createdRec?.stop() }
+                runCatching { createdRec?.release() }
+                throw t
             }
-        }, "pv-host-mic").apply { start() }
+        }
     }
 
     override fun close() {
-        if (!running.compareAndSet(true, false)) return
-        runCatching { recorder?.stop() }
-        worker?.interrupt()
-        runCatching { worker?.join(1000) }
-        worker = null
-        recorder = null
+        val workerToJoin: Thread?
+        synchronized(lifecycleLock) {
+            if (!running.compareAndSet(true, false)) return
+            runCatching { recorder?.stop() }
+            workerToJoin = worker
+            worker = null
+            recorder = null
+        }
+        workerToJoin?.interrupt()
+        runCatching { workerToJoin?.join(1000) }
         _frames.close()
     }
 
@@ -139,6 +154,7 @@ class HostMicCapture(
         return when (dev.type) {
             AudioDeviceInfo.TYPE_BUILTIN_MIC -> "手机麦克风"
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "蓝牙耳机麦"
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> "LE Audio 蓝牙耳机"
             AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "r_submix（异常）"
             AudioDeviceInfo.TYPE_USB_HEADSET -> "USB 耳机"
             AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机"

@@ -6,65 +6,11 @@ import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Process
 import com.phantomvoice.app.bridge.PcmUpsamplerTo48kStereo
-import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
-
-/**
- * 自适应流式音频起播防抖缓冲（24kHz 单声道 16-bit PCM）：
- * - 在流式合成刚吐出首批分片时先攒满 [targetBytes]（推荐 400ms = 19,200 字节）再一次性放行开播，
- *   之后同一句的后续分片全部零等待直通输出；
- * - 若整句短于防抖水位，在收到句末信号调用 [finish] 时立刻放出，杜绝短句额外干等。
- */
-internal class AdaptiveStreamPrebuffer(
-    private val targetBytes: Int,
-    private val maxTotalBytes: Int = Int.MAX_VALUE,
-    private val onEmit: (ByteArray) -> Unit,
-) {
-    private val holdBuf = ByteArrayOutputStream(targetBytes.coerceAtLeast(4096))
-    private var released = false
-    private var totalAcceptedBytes = 0
-
-    fun push(chunk: ByteArray) {
-        if (chunk.isEmpty()) return
-        val remaining = (maxTotalBytes - totalAcceptedBytes).coerceAtLeast(0)
-        if (remaining <= 0) return
-        val slice = if (chunk.size <= remaining) chunk else chunk.copyOf(remaining)
-        totalAcceptedBytes += slice.size
-
-        if (released) {
-            onEmit(slice)
-            return
-        }
-        holdBuf.write(slice)
-        if (holdBuf.size() >= targetBytes) {
-            released = true
-            val ready = holdBuf.toByteArray()
-            holdBuf.reset()
-            if (ready.isNotEmpty()) {
-                onEmit(ready)
-            }
-        }
-    }
-
-    fun finish() {
-        if (!released && holdBuf.size() > 0) {
-            val ready = holdBuf.toByteArray()
-            holdBuf.reset()
-            onEmit(ready)
-        }
-        reset()
-    }
-
-    fun reset() {
-        holdBuf.reset()
-        released = false
-        totalAcceptedBytes = 0
-    }
-}
 
 /**
  * 按字节计量的线程安全有界 PCM 队列（用于实时耳返平滑防抖）：
@@ -162,10 +108,10 @@ internal class ByteBoundedAudioQueue(
 }
 
 /**
- * 异步低延迟本地耳返 / 译文播报播放器：
+ * 异步低延迟本地耳返播放器：
  * - 升采样至 48kHz 立体声 + 320ms 硬件抗抖动缓冲，兼容蓝牙 A2DP/SCO 与有线耳机；
- * - 配合上游 400ms 流式起播防抖水位，仅保留精简 60~80ms 唤醒静音与 40ms 二次预缓冲，显著压低耳返延迟；
- * - 放宽流式空闲收尾窗口（480~650ms），彻底避免豆包 3.0 块间抖动触发误 stop 吞音。
+ * - 保留精简 60ms 唤醒静音与 40ms 二次预缓冲，压低耳返延迟；
+ * - 流式空闲收尾窗口 850ms，避免云端块间抖动触发误 stop 吞音。
  */
 class LocalMonitorPlayer(
     private val leadSilenceMs: Int = DEFAULT_LEAD_SILENCE_MS,
@@ -181,6 +127,8 @@ class LocalMonitorPlayer(
     private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
     private val running = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
+    private val lifecycleLock = Any()
+    private val trackLock = Any()
     private val unsafeRouteHits = java.util.concurrent.atomic.AtomicInteger(0)
     private val upsampler = PcmUpsamplerTo48kStereo()
     @Volatile
@@ -202,29 +150,69 @@ class LocalMonitorPlayer(
 
     fun flush() {
         queue.clear()
-        runCatching {
-            activeTrack?.pause()
-            activeTrack?.flush()
+        synchronized(trackLock) {
+            val t = activeTrack
+            runCatching {
+                t?.pause()
+                t?.flush()
+            }
         }
         isPlaying.set(false)
     }
 
     fun release() {
-        running.set(false)
-        queue.close()
-        worker?.interrupt()
-        runCatching { worker?.join(800) }
-        worker = null
+        val workerToJoin: Thread?
+        synchronized(lifecycleLock) {
+            running.set(false)
+            queue.close()
+            synchronized(trackLock) {
+                val t = activeTrack
+                runCatching { t?.pause() }
+                runCatching { t?.flush() }
+                runCatching { t?.stop() }
+            }
+            workerToJoin = worker
+            worker = null
+        }
+        workerToJoin?.interrupt()
+        runCatching { workerToJoin?.join(800) }
         isPlaying.set(false)
         releaseTrack()
     }
 
-    @Synchronized
+    private fun writeInterruptible(track: AudioTrack, data: ShortArray, startOffset: Int, expectedGen: Long): Int {
+        var offset = startOffset
+        var totalWritten = 0
+        while (offset < data.size && running.get() && expectedGen == queue.currentGeneration()) {
+            val remaining = data.size - offset
+            val written = runCatching {
+                track.write(data, offset, remaining, AudioTrack.WRITE_NON_BLOCKING)
+            }.getOrElse { return Int.MIN_VALUE }
+            if (written < 0) {
+                return written
+            }
+            if (written == 0) {
+                if (!running.get() || expectedGen != queue.currentGeneration()) break
+                if (runCatching { track.playState != AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(true)) break
+                try {
+                    Thread.sleep(6L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
+            offset += written
+            totalWritten += written
+        }
+        return totalWritten
+    }
+
     private fun ensureWorkerStarted() {
-        if (running.get() && worker?.isAlive == true) return
-        queue.reopen()
-        running.set(true)
-        worker = Thread({
+        synchronized(lifecycleLock) {
+            if (running.get() && worker?.isAlive == true) return
+            queue.reopen()
+            running.set(true)
+            worker = Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
             // 前导唤醒静音：蓝牙 A2DP/SCO 从暂停唤醒时提前建立通路，杜绝吞掉句首前几个字
             val leadSilence = ShortArray(48_000 * 2 * leadSilenceMs.coerceAtLeast(0) / 1000)
@@ -399,8 +387,20 @@ class LocalMonitorPlayer(
                             upsampler.reset()
                             continue
                         }
-                        val playOk = runCatching { track.play(); true }.getOrDefault(false)
+                        val playOk = synchronized(trackLock) {
+                            if (!running.get() || item.generation != queue.currentGeneration() || activeTrack !== track) {
+                                false
+                            } else {
+                                runCatching { track.play(); true }.getOrDefault(false)
+                            }
+                        }
                         if (!playOk) {
+                            if (item.generation != queue.currentGeneration()) {
+                                seenFlushGen = queue.currentGeneration()
+                                playing = false
+                                upsampler.reset()
+                                continue
+                            }
                             releaseTrack()
                             playing = false
                             isPlaying.set(false)
@@ -412,19 +412,15 @@ class LocalMonitorPlayer(
                         playing = true
                         isPlaying.set(true)
                         if (leadWritten < leadSilence.size && item.generation == queue.currentGeneration()) {
-                            runCatching {
-                                track.write(leadSilence, leadWritten, leadSilence.size - leadWritten, AudioTrack.WRITE_BLOCKING)
-                            }
+                            writeInterruptible(track, leadSilence, leadWritten, item.generation)
                         }
                         var audioWriteFailed = false
                         var totalAudioWritten = firstWritten
                         if (firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
-                            val remRes = runCatching {
-                                track.write(stereo48k, firstWritten, stereo48k.size - firstWritten, AudioTrack.WRITE_BLOCKING)
-                            }.getOrElse { Int.MIN_VALUE }
+                            val remRes = writeInterruptible(track, stereo48k, firstWritten, item.generation)
                             if (remRes > 0) {
                                 totalAudioWritten += remRes
-                            } else if (running.get() && item.generation == queue.currentGeneration()) {
+                            } else if (remRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
                                 audioWriteFailed = true
                             }
                         }
@@ -437,12 +433,10 @@ class LocalMonitorPlayer(
                             runCatching { onPlaybackSuccess() }
                         }
                     } else if (stereo48k.isNotEmpty() && item.generation == queue.currentGeneration()) {
-                        val writeRes = runCatching {
-                            track.write(stereo48k, 0, stereo48k.size, AudioTrack.WRITE_BLOCKING)
-                        }.getOrElse { Int.MIN_VALUE }
+                        val writeRes = writeInterruptible(track, stereo48k, 0, item.generation)
                         if (writeRes > 0) {
                             runCatching { onPlaybackSuccess() }
-                        } else if (running.get() && item.generation == queue.currentGeneration()) {
+                        } else if (writeRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
                             releaseTrack()
                             playing = false
                             isPlaying.set(false)
@@ -458,6 +452,7 @@ class LocalMonitorPlayer(
         }, "pv-local-monitor").apply {
             isDaemon = true
             start()
+        }
         }
     }
 
@@ -531,11 +526,15 @@ class LocalMonitorPlayer(
     }
 
     private fun releaseTrack() {
-        val t = activeTrack
-        val listener = activeRoutingListener
-        activeTrack = null
-        activeRoutingListener = null
-        trackForCommunication = null
+        val t: AudioTrack?
+        val listener: AudioRouting.OnRoutingChangedListener?
+        synchronized(trackLock) {
+            t = activeTrack
+            listener = activeRoutingListener
+            activeTrack = null
+            activeRoutingListener = null
+            trackForCommunication = null
+        }
         if (t != null) {
             if (listener != null) {
                 runCatching { t.removeOnRoutingChangedListener(listener) }

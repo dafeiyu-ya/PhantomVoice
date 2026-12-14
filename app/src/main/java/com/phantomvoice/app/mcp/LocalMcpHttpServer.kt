@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
@@ -43,8 +44,9 @@ class LocalMcpHttpServer(
 
     fun start() {
         val loopback = InetAddress.getByName("127.0.0.1")
-        val ss = ServerSocket(port, 16, loopback).apply {
+        val ss = ServerSocket().apply {
             reuseAddress = true
+            bind(InetSocketAddress(loopback, port), 16)
         }
         serverSocket = ss
         acceptJob = scope.launch {

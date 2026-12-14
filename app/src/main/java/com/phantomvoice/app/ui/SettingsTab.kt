@@ -442,7 +442,7 @@ internal fun SettingsTab(
                                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                 "package:${context.packageName}".toUri(),
                             )
-                            context.startActivity(intent)
+                            runCatching { context.startActivity(intent) }
                         },
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(0.75.dp, Terracotta.copy(alpha = 0.55f)),
@@ -1689,14 +1689,13 @@ internal fun SettingsTab(
                             Switch(
                                 checked = keepAliveSwitchChecked,
                                 onCheckedChange = { on ->
+                                    onUpdate { it.copy(mcpOverlayKeepAlive = on) }
                                     if (on && !hasOverlayPermission) {
                                         val intent = Intent(
                                             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                                             "package:${context.packageName}".toUri(),
                                         )
                                         runCatching { context.startActivity(intent) }
-                                    } else {
-                                        onUpdate { it.copy(mcpOverlayKeepAlive = on) }
                                     }
                                 },
                                 colors = warmSwitchColors(),

@@ -228,7 +228,9 @@ fun PhantomMainScreen(
         } else {
             toastTipText = msg
             toastTipIsWarn = msg.contains("禁止") ||
+                msg.contains("需佩戴耳机") ||
                 msg.contains("请先佩戴耳机") ||
+                msg.contains("请先切到") ||
                 msg.contains("后可调整") ||
                 msg.contains("引擎运行中") ||
                 msg.contains("未授予") ||
@@ -500,10 +502,16 @@ fun PhantomMainScreen(
             ).first
             LanguagePickerKind.REMOTE_TARGET -> TranslationLanguages.normalizeTarget(settings.remoteTargetLang)
         }
+        val activeTargetForAutoCheck = when (activeKind) {
+            LanguagePickerKind.MY_SOURCE -> settings.translationTargetLang
+            LanguagePickerKind.REMOTE_SOURCE -> settings.remoteTargetLang
+            else -> ""
+        }
         LanguagePickerSheetOverlay(
             visible = languagePickerKind != null,
             kind = activeKind,
             engineType = settings.translationEngine,
+            pairedTargetCode = activeTargetForAutoCheck,
             selectedCode = activeSelectedCode,
             onSelect = { code ->
                 when (activeKind) {
@@ -1608,18 +1616,23 @@ private fun ConsoleTab(
                                     .clip(RoundedCornerShape(24.dp))
                                     .background(pttBg)
                                     .pointerInput(Unit) {
-                                        detectTapGestures(
-                                            onPress = {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onSetSelfTestSpeaking(true)
-                                                try {
-                                                    tryAwaitRelease()
-                                                } finally {
-                                                    onSetSelfTestSpeaking(false)
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        // 按住发言期间独占指针并消费移动事件，防止手指轻微晃动触发父容器横滑切场景导致中断发言与退出自测
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            down.consume()
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onSetSelfTestSpeaking(true)
+                                            try {
+                                                while (true) {
+                                                    val event = awaitPointerEvent()
+                                                    event.changes.forEach { it.consume() }
+                                                    if (event.changes.none { it.pressed }) break
                                                 }
-                                            },
-                                        )
+                                            } finally {
+                                                onSetSelfTestSpeaking(false)
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                        }
                                     }
                                     .padding(horizontal = 20.dp, vertical = 11.dp),
                                 contentAlignment = Alignment.Center,

@@ -163,8 +163,10 @@ internal class IncrementalClauseEmitter(
         private const val LONG_CLAUSE_EMIT_CHARS = 12
         private const val MIN_WORD_SAFE_EMIT_CHARS = 6
 
+        private val STRIP_PUNC_REGEX = Regex("[\\s，。！？、；：,.!?;:\"'“”‘’（）()]+")
+
         internal fun stripPunc(s: String): String =
-            s.replace(Regex("[\\s，。！？、；：,.!?;:\"'“”‘’（）()]+"), "")
+            s.replace(STRIP_PUNC_REGEX, "")
 
         internal fun countCleanChars(s: String): Int = stripPunc(s).length
 
@@ -236,23 +238,41 @@ internal class IncrementalClauseEmitter(
 /**
  * 豆包语音合成 3.0（Seed TTS 3.0）双向流式长连接保活复用池：
  * - 直连官方端点 `wss://voice.cn-beijing.volces.com/api/v3/text-to-speech/{voice_id}/streaming-input`；
- * - 完成一次 `init → ready` 后，在空闲有效期内（42s）连续复用多轮 `text + flush → audio(PCM 24kHz) → final`；
+ * - 完成一次 `init → ready` 后，在空闲有效期内（90s）连续复用多轮 `text + flush → audio(PCM 24kHz) → final`；
  * - 原生开启 `enable_inline_tag: true`（支持 [轻笑]、[叹气]、[耳语] 等 80+ 情感标签）与 3.0 复刻 `similarity_boost`。
  */
 class DoubaoTtsConnectionPool : Closeable {
     private val mutex = Mutex()
+    private val closed = AtomicBoolean(false)
+    @Volatile
     private var liveSocket: DoubaoWebSocket? = null
     private var liveConfigSig: String = ""
     private var lastActiveAtMs: Long = 0L
 
+    fun reopen() {
+        closed.set(false)
+    }
+
     /** 提前异步预热豆包 3.0 长连接（例如检测到刚开口说话时调用），失败静默忽略。 */
     suspend fun prewarm(config: DoubaoEndpointConfig, speakerId: String = "") {
         val voice = speakerId.trim()
-        if (!config.isConfigured() || voice.isEmpty()) return
+        if (closed.get() || !config.isConfigured() || voice.isEmpty()) return
         runCatching {
             mutex.withLock {
+                if (closed.get()) return@withLock
                 ensureConnectedLocked(config, voice)
             }
+        }
+    }
+
+    /** 主动释放闲置长连接（如切换至闭麦/原声/同传 2.0 时调用，不永久关闭池）。 */
+    fun dropIdle() {
+        val s = liveSocket
+        if (s != null) {
+            liveSocket = null
+            liveConfigSig = ""
+            lastActiveAtMs = 0L
+            runCatching { s.close() }
         }
     }
 
@@ -350,6 +370,10 @@ class DoubaoTtsConnectionPool : Closeable {
                     val obj = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: continue
                     when (obj.optString("event", "")) {
                         "ready" -> {
+                            if (closed.get()) {
+                                runCatching { socket.close() }
+                                throw CancellationException("TTS pool closed during handshake")
+                            }
                             liveSocket = socket
                             liveConfigSig = sig
                             lastActiveAtMs = System.currentTimeMillis()
@@ -424,6 +448,7 @@ class DoubaoTtsConnectionPool : Closeable {
     }
 
     override fun close() {
+        closed.set(true)
         val s = liveSocket
         liveSocket = null
         liveConfigSig = ""
@@ -579,7 +604,6 @@ object DoubaoStreamingClients {
                 val reqConfig = buildAsrConfigPayload(sourceLang, endpointSilenceMs)
                 socket.sendBinary(DoubaoAsrCodec.configuration(reqConfig))
 
-                val finalSent = AtomicBoolean(false)
                 val postFinalTimedOut = AtomicBoolean(false)
                 val postFinalWatchdog = CompletableDeferred<Unit>()
 
@@ -593,7 +617,6 @@ object DoubaoStreamingClients {
                     runCatching {
                         socket.sendBinary(DoubaoAsrCodec.audio(ByteArray(0), isFinal = true))
                     }
-                    finalSent.set(true)
                     postFinalWatchdog.complete(Unit)
                 }
 

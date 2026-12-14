@@ -130,19 +130,15 @@ object DoubaoVoicePresets {
         query: String = "",
         customVoices: List<CustomVoicePreset> = emptyList(),
     ): List<VoicePreset> {
-        val customPresets = customVoices.map(::toVoicePreset)
+        val customPresets = customVoices.map(::toVoicePreset).distinctBy { it.id }
         val q = query.trim().lowercase()
-        val base = if (q.isNotEmpty() && category != VoiceCategory.CUSTOM) {
-            customPresets + all
-        } else {
-            when (category) {
-                VoiceCategory.ALL -> customPresets + all
-                VoiceCategory.CUSTOM -> customPresets
-                VoiceCategory.ZH_FEMALE -> all.filter { !it.isDialect && !it.isEnglish && it.isFemale }
-                VoiceCategory.ZH_MALE -> all.filter { !it.isDialect && !it.isEnglish && !it.isFemale }
-                VoiceCategory.DIALECT -> all.filter { it.isDialect }
-                VoiceCategory.ENGLISH -> all.filter { it.isEnglish }
-            }
+        val base = when (category) {
+            VoiceCategory.ALL -> (customPresets + all).distinctBy { it.id }
+            VoiceCategory.CUSTOM -> customPresets
+            VoiceCategory.ZH_FEMALE -> all.filter { !it.isDialect && !it.isEnglish && it.isFemale }
+            VoiceCategory.ZH_MALE -> all.filter { !it.isDialect && !it.isEnglish && !it.isFemale }
+            VoiceCategory.DIALECT -> all.filter { it.isDialect }
+            VoiceCategory.ENGLISH -> all.filter { it.isEnglish }
         }
         if (q.isEmpty()) return base
         return base.filter { preset ->

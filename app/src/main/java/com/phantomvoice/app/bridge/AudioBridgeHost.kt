@@ -16,6 +16,8 @@ import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,7 +49,7 @@ class AudioBridgeHost private constructor(
 ) : Closeable {
 
     private val closed = AtomicBoolean(false)
-    private val writeLock = Any()
+    private val writeLock = ReentrantLock()
     @Volatile
     private var lastRemoteCaptureSent: Boolean? = null
 
@@ -58,25 +60,34 @@ class AudioBridgeHost private constructor(
 
     fun sendInjectPcm24k(pcm24kMonoLe: ByteArray) {
         if (closed.get() || pcm24kMonoLe.isEmpty()) return
-        synchronized(writeLock) {
+        val failed = writeLock.withLock {
+            if (closed.get()) return
             runCatching {
                 AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_INJECT_PCM_24K, pcm24kMonoLe)
-            }.onFailure { closeInternal("write_24k_failed") }
+            }.isFailure
+        }
+        if (failed) {
+            closeInternal("write_24k_failed")
         }
     }
 
     fun sendInjectPcm16k(pcm16kMonoLe: ByteArray) {
         if (closed.get() || pcm16kMonoLe.isEmpty()) return
-        synchronized(writeLock) {
+        val failed = writeLock.withLock {
+            if (closed.get()) return
             runCatching {
                 AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_INJECT_PCM_16K, pcm16kMonoLe)
-            }.onFailure { closeInternal("write_16k_failed") }
+            }.isFailure
+        }
+        if (failed) {
+            closeInternal("write_16k_failed")
         }
     }
 
     fun clearInjectQueue() {
         if (closed.get()) return
-        synchronized(writeLock) {
+        writeLock.withLock {
+            if (closed.get()) return
             runCatching {
                 AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLEAR_QUEUE)
             }
@@ -87,7 +98,7 @@ class AudioBridgeHost private constructor(
     fun setRemoteCaptureEnabled(enabled: Boolean): Boolean {
         if (closed.get()) return false
         if (lastRemoteCaptureSent == enabled) return true
-        synchronized(writeLock) {
+        return writeLock.withLock {
             if (closed.get()) return false
             if (lastRemoteCaptureSent == enabled) return true
             val ok = runCatching {
@@ -100,7 +111,7 @@ class AudioBridgeHost private constructor(
             if (ok) {
                 lastRemoteCaptureSent = enabled
             }
-            return ok
+            ok
         }
     }
 
@@ -110,19 +121,20 @@ class AudioBridgeHost private constructor(
 
     private fun closeInternal(reason: String) {
         if (!closed.compareAndSet(false, true)) return
-        synchronized(writeLock) {
-            runCatching { AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLOSE) }
+        val acquired = runCatching { writeLock.tryLock(100, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (acquired) {
+            try {
+                runCatching { AudioBridgeProtocol.writeFrame(output, AudioBridgeProtocol.TYPE_CLOSE) }
+            } finally {
+                writeLock.unlock()
+            }
         }
         runCatching { stdinOut.close() }
         runCatching { socket?.close() }
         _micFrames.close()
         _remotePlaybackFrames.close()
         runCatching {
-            val exited = try {
-                process.waitFor(2000, TimeUnit.MILLISECONDS)
-            } catch (_: IllegalArgumentException) {
-                false
-            }
+            val exited = waitForProcessExitSafe(process, 2_000L)
             if (!exited) {
                 process.destroyForcibly()
             }
@@ -152,6 +164,26 @@ class AudioBridgeHost private constructor(
             iae.message?.contains("exit", ignoreCase = true) == true
         } catch (_: Throwable) {
             false
+        }
+
+        /**
+         * 跨进程安全等待退出：
+         * ShizukuRemoteProcess 调用 JDK waitFor(timeout) 时首次轮询即抛 IllegalArgumentException，
+         * 直接用 [isProcessAliveSafe] 轮询至超时再强杀，确保子进程有充足时间注销 AudioPolicy 与并发白名单。
+         */
+        internal fun waitForProcessExitSafe(proc: java.lang.Process, timeoutMs: Long): Boolean {
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+            while (true) {
+                if (!isProcessAliveSafe(proc)) return true
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) return !isProcessAliveSafe(proc)
+                try {
+                    Thread.sleep(minOf(25L, remainingMs))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return !isProcessAliveSafe(proc)
+                }
+            }
         }
 
         /**
@@ -228,7 +260,7 @@ class AudioBridgeHost private constructor(
                 val proc = ShizukuBridgeHelper.launchBridgeProcess(apkPath, CHILD_CLASS)
                 process = proc
 
-                val stderrBuf = startStderrCollector(proc)
+                val (stderrBuf, stderrThread) = startStderrCollector(proc)
 
                 val bootstrap = JSONObject()
                     .put("transport", "stdio")
@@ -242,10 +274,13 @@ class AudioBridgeHost private constructor(
                 proc.outputStream.write(bootstrap.toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()
 
+                val handshakeDone = AtomicBoolean(false)
                 val handshakeTimeout = Thread({
                     try {
                         Thread.sleep((HANDSHAKE_TIMEOUT_MS + 2_000).toLong())
-                        runCatching { proc.destroyForcibly() }
+                        if (!handshakeDone.get()) {
+                            runCatching { proc.destroyForcibly() }
+                        }
                     } catch (_: InterruptedException) {
                     }
                 }, "pv-shizuku-handshake-timeout").apply {
@@ -259,12 +294,15 @@ class AudioBridgeHost private constructor(
                 val authFrame = try {
                     AudioBridgeProtocol.readFrameAfterSync(input)
                 } catch (e: IOException) {
+                    runCatching { stderrThread.join(150) }
                     val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
                     throw IOException(extractFriendlyChildError("Shizuku 音频桥握手失败", err), e)
                 } finally {
+                    handshakeDone.set(true)
                     handshakeTimeout.interrupt()
                 }
                 if (authFrame == null) {
+                    runCatching { stderrThread.join(150) }
                     val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
                     throw IOException(extractFriendlyChildError("Shizuku 音频桥启动前退出", err))
                 }
@@ -294,6 +332,7 @@ class AudioBridgeHost private constructor(
                     input = input,
                     output = output,
                     stderrBuf = stderrBuf,
+                    stderrThread = stderrThread,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
@@ -342,7 +381,7 @@ class AudioBridgeHost private constructor(
                 val proc = ProcessBuilder(cmd).start()
                 process = proc
 
-                val stderrBuf = startStderrCollector(proc)
+                val (stderrBuf, stderrThread) = startStderrCollector(proc)
 
                 // 通过 stdin 发送引导配置（不含命令行泄露风险），并保持 stdin 打开作为存活心跳
                 val bootstrap = JSONObject()
@@ -373,6 +412,7 @@ class AudioBridgeHost private constructor(
                 val accepted = try {
                     serverSocket.accept()
                 } catch (e: IOException) {
+                    runCatching { stderrThread.join(150) }
                     val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
                     throw IOException(extractFriendlyChildError("音频桥启动超时或 Root 未授权", err), e)
                 } finally {
@@ -414,6 +454,7 @@ class AudioBridgeHost private constructor(
                     input = input,
                     output = output,
                     stderrBuf = stderrBuf,
+                    stderrThread = stderrThread,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
@@ -425,9 +466,9 @@ class AudioBridgeHost private constructor(
             }
         }
 
-        private fun startStderrCollector(proc: java.lang.Process): StringBuilder {
+        private fun startStderrCollector(proc: java.lang.Process): Pair<StringBuilder, Thread> {
             val stderrBuf = StringBuilder()
-            Thread({
+            val thread = Thread({
                 runCatching {
                     // 必须持续排空整个 errorStream 直至 EOF，避免 Shizuku 重定向 stdout->stderr 后满管阻塞或触发 SIGPIPE
                     proc.errorStream.bufferedReader().useLines { lines ->
@@ -448,7 +489,7 @@ class AudioBridgeHost private constructor(
                 isDaemon = true
                 start()
             }
-            return stderrBuf
+            return stderrBuf to thread
         }
 
         private fun extractFriendlyChildError(prefix: String, stderr: String): String {
@@ -470,6 +511,7 @@ class AudioBridgeHost private constructor(
             input: DataInputStream,
             output: DataOutputStream,
             stderrBuf: StringBuilder,
+            stderrThread: Thread,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -534,6 +576,7 @@ class AudioBridgeHost private constructor(
                     val reason = if (yieldedByCall.get()) {
                         "host_close"
                     } else {
+                        runCatching { stderrThread.join(150) }
                         val err = synchronized(stderrBuf) { stderrBuf.toString().trim() }
                         val fatal = err.lineSequence()
                             .firstOrNull { it.contains("PV_BRIDGE_FATAL:") }

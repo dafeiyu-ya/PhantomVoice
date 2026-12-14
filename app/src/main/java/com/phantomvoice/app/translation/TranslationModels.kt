@@ -81,29 +81,74 @@ object TranslationLanguages {
     }
 
     /**
-     * 听对方字幕时的自动反向语种推导：
-     * - [TranslationEngineType.ARK_SEED_TRANSLATION]：发挥豆包多语大模型 ASR + 火山方舟 `auto` 原生优势，
-     *   源语种固定为 `auto`，一局游戏内英/日/韩/俄等多国老外混排说话全部自动译为你的母语；
-     * - [TranslationEngineType.LIVE_INTERPRET_2]：严格保持同传 2.0 原生特性（不混用方舟模块），
-     *   按当前语种对精确反转（如你说 中→英，则听对方 英→中）。
+     * 判断当前引擎 + 目标语种是否支持将源语种设为「自动识别（auto）」：
+     * - 方舟翻译：支持全部目标语种自动识别；
+     * - 同声传译 2.0：官方有限支持 `auto -> zh` 与 `auto -> en`（中英混排自动识别）。
      */
-    fun reversePairForRemote(
-        userSourceCode: String,
-        userTargetCode: String,
-        engineType: TranslationEngineType = TranslationEngineType.LIVE_INTERPRET_2,
+    fun supportsAutoSource(engineType: TranslationEngineType, targetCode: String): Boolean {
+        if (engineType == TranslationEngineType.ARK_SEED_TRANSLATION) return true
+        val tgt = normalizeTarget(targetCode)
+        return tgt == "zh" || tgt == "en"
+    }
+
+    /** 统一源语种变更归一化（保留用户刚选的源语种，冲突时优先调整目标语种）。 */
+    fun applySourceChange(
+        newSourceCode: String,
+        currentTargetCode: String,
+        engineType: TranslationEngineType,
     ): Pair<String, String> {
-        val (revSrc, revTgt) = swapPair(userSourceCode, userTargetCode)
-        return if (engineType == TranslationEngineType.ARK_SEED_TRANSLATION) {
-            AUTO to revTgt
+        val rawSrc = normalizeSource(newSourceCode)
+        val rawTgt = normalizeTarget(currentTargetCode)
+        return if (engineType == TranslationEngineType.LIVE_INTERPRET_2) {
+            enforceAst2Pair(rawSrc, rawTgt, preferKeepSource = true)
         } else {
-            revSrc to revTgt
+            val nextTgt = if (rawSrc != AUTO && rawSrc == rawTgt) {
+                if (rawSrc == "zh") "en" else "zh"
+            } else {
+                rawTgt
+            }
+            rawSrc to nextTgt
+        }
+    }
+
+    /** 统一目标语种变更归一化（保留用户刚选的目标语种，冲突时优先调整源语种）。 */
+    fun applyTargetChange(
+        currentSourceCode: String,
+        newTargetCode: String,
+        engineType: TranslationEngineType,
+    ): Pair<String, String> {
+        val rawSrc = normalizeSource(currentSourceCode)
+        val rawTgt = normalizeTarget(newTargetCode)
+        return if (engineType == TranslationEngineType.LIVE_INTERPRET_2) {
+            enforceAst2Pair(rawSrc, rawTgt, preferKeepSource = false)
+        } else {
+            val nextSrc = if (rawSrc != AUTO && rawSrc == rawTgt) {
+                if (rawTgt == "zh") "en" else "zh"
+            } else {
+                rawSrc
+            }
+            nextSrc to rawTgt
+        }
+    }
+
+    /** 统一互换语种归一化。 */
+    fun applySwap(
+        currentSourceCode: String,
+        currentTargetCode: String,
+        engineType: TranslationEngineType,
+    ): Pair<String, String> {
+        val (s, t) = swapPair(currentSourceCode, currentTargetCode)
+        return if (engineType == TranslationEngineType.LIVE_INTERPRET_2) {
+            enforceAst2Pair(s, t, preferKeepSource = false)
+        } else {
+            s to t
         }
     }
 
     /**
      * 解析独立「听对方字幕」的生效语种对（与「我说给对方」完全解耦，互不乱反转）：
      * - [TranslationEngineType.ARK_SEED_TRANSLATION]：完整支持 `auto` 多语自动识别（英/日/韩/俄混排全译为所选目标语），也支持手动指定具体语种；
-     * - [TranslationEngineType.LIVE_INTERPRET_2]：协议不支持源语种 `auto`，且源/目标语种至少含中文或英语，不满足时自动合规兜底。
+     * - [TranslationEngineType.LIVE_INTERPRET_2]：官方有限支持 `auto -> zh/en`，其他目标语自动回落具体源语种，且至少一侧为中文或英语。
      */
     fun resolveRemotePair(
         remoteSourceCode: String,
@@ -121,8 +166,8 @@ object TranslationLanguages {
 
     /**
      * 解析「我说给对方」的生效语种对：
-     * - 方舟支持全部 28 国语种自由组合（含 `auto`）；
-     * - 同传 2.0 强制要求具体源语种且至少一侧为中文或英语。
+     * - 方舟支持全部语种自由组合（含 `auto`）；
+     * - 同传 2.0 有限支持 `auto -> zh/en`，且至少一侧为中文或英语。
      */
     fun resolveOutgoingPair(
         sourceCode: String,

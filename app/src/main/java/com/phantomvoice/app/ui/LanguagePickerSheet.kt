@@ -56,11 +56,13 @@ internal fun LanguagePickerSheetOverlay(
     visible: Boolean,
     kind: LanguagePickerKind,
     engineType: TranslationEngineType,
+    pairedTargetCode: String = "",
     selectedCode: String,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val allowAuto = (kind == LanguagePickerKind.MY_SOURCE || kind == LanguagePickerKind.REMOTE_SOURCE)
+    val isSourcePicker = kind == LanguagePickerKind.MY_SOURCE || kind == LanguagePickerKind.REMOTE_SOURCE
+    val allowAuto = isSourcePicker && TranslationLanguages.supportsAutoSource(engineType, pairedTargetCode)
     val options: List<TranslationLanguage> = remember(allowAuto) {
         if (allowAuto) TranslationLanguages.sourceOptions else TranslationLanguages.targetOptions
     }

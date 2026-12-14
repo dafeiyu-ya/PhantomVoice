@@ -79,8 +79,14 @@ object AudioBridgeChildMain {
             val captureMicInChild = cfg.optBoolean("captureMicInChild", false)
 
             val rawStdout = if (transport == "stdio") {
-                val out = BufferedOutputStream(FileOutputStream(FileDescriptor.out), 32 * 1024)
-                // 立即将 System.out 重定向到 stderr，确保 stdout 管道 100% 为纯净二进制帧
+                // 复制 POSIX fd 1 专供二进制帧，并把原 fd 1 与 Java System.out 一并重定向到 stderr，
+                // 彻底防止 ART/JNI 原生日志误入 stdout 破坏协议帧魔数
+                val protoFd = runCatching {
+                    val duped = android.system.Os.dup(FileDescriptor.out)
+                    android.system.Os.dup2(FileDescriptor.err, 1)
+                    duped
+                }.getOrDefault(FileDescriptor.out)
+                val out = BufferedOutputStream(FileOutputStream(protoFd), 32 * 1024)
                 System.setOut(System.err)
                 out
             } else {
@@ -311,6 +317,7 @@ object AudioBridgeChildMain {
         //    - 仅在 OPLUS / ColorOS 系设备且 Root 模式下额外叠加 OPLUS_SET_ALLOWED_APP_RECORD 作为双保险，非 OPLUS 设备零私参。
         val a11yTargetUid = if (captureMicInChild) myUid else expectedHostUid
         val a11yApplied = AtomicBoolean(false)
+        val a11yLock = Any()
         if (setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = true)) {
             a11yApplied.set(true)
         }
@@ -400,8 +407,10 @@ object AudioBridgeChildMain {
             if (policyUnregistered.compareAndSet(false, true)) {
                 runCatching { policyHandleRef.getAndSet(null)?.unregister(audioManager) }
             }
-            if (a11yApplied.getAndSet(false)) {
-                setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
+            synchronized(a11yLock) {
+                if (a11yApplied.getAndSet(false)) {
+                    setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
+                }
             }
             if (useOplusVip && oplusRestored.compareAndSet(false, true)) {
                 setOplusRecordPriority(audioManager, expectedHostUid, 0)
@@ -417,7 +426,9 @@ object AudioBridgeChildMain {
                 runCatching { t.stop() }
             }
             runCatching { micRecordRef.get()?.stop() }
-            runCatching { remoteRecordRef.get()?.stop() }
+            synchronized(remoteRecLock) {
+                runCatching { remoteRecordRef.get()?.stop() }
+            }
             closeTransport()
         }
 
@@ -453,6 +464,7 @@ object AudioBridgeChildMain {
             while (running.get()) {
                 try {
                     Thread.sleep(250)
+                    if (!running.get()) break
                     val mode = audioManager.mode
                     if (isCellularCallMode(mode)) {
                         sendTelemetry(state = "cellular_call_yield", error = "mode=$mode")
@@ -466,13 +478,25 @@ object AudioBridgeChildMain {
                         }
                     }
                     runCatching {
-                        updateActiveTargetRecording(audioManager.activeRecordingConfigurations, pushOnChange = true)
+                        val activeRecs = audioManager.activeRecordingConfigurations
+                        updateActiveTargetRecording(activeRecs, pushOnChange = true)
+                        if (!captureMicInChild) {
+                            val hostSilenced = activeRecs.any { cfg ->
+                                val uid = runCatching {
+                                    AudioRecordingConfiguration::class.java.getMethod("getClientUid").invoke(cfg) as? Int
+                                }.getOrNull()
+                                uid == expectedHostUid && cfg.isClientSilenced
+                            }
+                            lastMicSilenced.set(hostSilenced)
+                        }
                     }
                     guardTicks++
                     // 按需补刷并发放行：仅在检测到物理麦被系统静音时才重下发 a11y 白名单（1s 冷却），正常态零额外 IPC
-                    if (lastMicSilenced.get() && guardTicks % 4 == 0) {
-                        if (setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = true)) {
-                            a11yApplied.set(true)
+                    if (lastMicSilenced.get() && guardTicks % 4 == 0 && running.get()) {
+                        synchronized(a11yLock) {
+                            if (running.get() && setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = true)) {
+                                a11yApplied.set(true)
+                            }
                         }
                     }
                     if (guardTicks % 2 == 0) {
@@ -630,7 +654,7 @@ object AudioBridgeChildMain {
                 activeTargetRecCount = activeTargetRecCount.get(),
                 targetRecDevice = activeTargetRecDev.get(),
                 remoteCaptureReady = remoteCaptureReadyFlag.get(),
-                error = if (vipResult || a11yApplied.get()) "" else "concurrency_boost_fallback",
+                error = if ((useOplusVip && vipResult) || a11yApplied.get()) "" else "concurrency_boost_fallback",
             )
 
             // 白名单目标应用播放音轨只读捕获线程（仅在宿主启用听对方字幕时启动并回传 16kHz PCM，平时零 CPU/功耗）
@@ -659,8 +683,10 @@ object AudioBridgeChildMain {
                             continue
                         }
                         if (!recordingNow) {
+                            var canceledBeforeStart = false
                             val ok = synchronized(remoteRecLock) {
                                 if (!remoteCaptureActive.get() || !running.get()) {
+                                    canceledBeforeStart = true
                                     false
                                 } else {
                                     runCatching {
@@ -670,6 +696,9 @@ object AudioBridgeChildMain {
                                 }
                             }
                             if (!ok) {
+                                if (canceledBeforeStart || !running.get()) {
+                                    continue
+                                }
                                 consecutiveReadErrs++
                                 if (consecutiveReadErrs >= 10) {
                                     remoteCaptureReadyFlag.set(false)
@@ -690,7 +719,9 @@ object AudioBridgeChildMain {
                         }.getOrDefault(-1)
                         if (readShorts <= 0) {
                             if (!running.get()) break
-                            if (!remoteCaptureActive.get()) {
+                            val stoppedExternally = !remoteCaptureActive.get() ||
+                                runCatching { rec.recordingState != AudioRecord.RECORDSTATE_RECORDING }.getOrDefault(false)
+                            if (stoppedExternally) {
                                 recordingNow = false
                                 consecutiveReadErrs = 0
                             } else {
@@ -781,7 +812,12 @@ object AudioBridgeChildMain {
                 }
             }
 
-            // 优先注销系统策略与并发放行（<50ms），避免等待子线程 join 期间被宿主强杀导致全局策略漏恢复
+            // 先停守护线程与监听回调，再注销系统策略与并发放行，杜绝退出瞬间重下发 a11y 白名单
+            running.set(false)
+            callGuard.interrupt()
+            runCatching { callGuard.join(300) }
+            recCallback?.let { cb -> runCatching { audioManager.unregisterAudioRecordingCallback(cb) } }
+            recCallback = null
             cleanupSystemPolicies()
             injectorThread.interrupt()
             injectorThread.join(500)
@@ -792,9 +828,11 @@ object AudioBridgeChildMain {
         } finally {
             running.set(false)
             remoteCaptureActive.set(false)
-            cleanupSystemPolicies()
+            callGuard.interrupt()
+            runCatching { callGuard.join(200) }
             recCallback?.let { cb -> runCatching { audioManager.unregisterAudioRecordingCallback(cb) } }
             recCallback = null
+            cleanupSystemPolicies()
             runCatching { recCallbackThread?.quitSafely() }
             recCallbackThread = null
             val trackToRelease = injectorTrackRef.getAndSet(null)
@@ -1144,7 +1182,7 @@ object AudioBridgeChildMain {
             }
         }
 
-        // 优先注册双 Mix（虚拟麦注入 + 白名单全 4 轨只读内录）；若个别系统拒绝双 Mix，安全回退纯注入 Mix
+        // 优先注册双 Mix（虚拟麦注入 + 白名单可配下行音轨只读内录）；若个别系统拒绝双 Mix，安全回退纯注入 Mix
         return (if (allUsageCaptureMix != null) runCatching { registerWith(includeCapture = true) }.getOrNull() else null)
             ?: registerWith(includeCapture = false)
             ?: throw IllegalStateException("registerAudioPolicy failed")
@@ -1207,6 +1245,7 @@ object AudioBridgeChildMain {
         val name = when (dev.type) {
             AudioDeviceInfo.TYPE_BUILTIN_MIC -> "手机麦克风"
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "蓝牙耳机麦"
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> "LE Audio 蓝牙耳机"
             AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "r_submix 环回"
             AudioDeviceInfo.TYPE_USB_HEADSET -> "USB 耳机"
             AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机"

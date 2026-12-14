@@ -151,13 +151,6 @@ class VolcLiveInterpret2Test {
         assertEquals("", decoded.apiKey)
         assertTrue(decoded.denoise)
 
-        assertEquals("en" to "zh", TranslationLanguages.reversePairForRemote("zh", "en", TranslationEngineType.LIVE_INTERPRET_2))
-        assertEquals("en" to "zh", TranslationLanguages.reversePairForRemote("auto", "en", TranslationEngineType.LIVE_INTERPRET_2))
-        assertEquals("zh" to "en", TranslationLanguages.reversePairForRemote("auto", "zh", TranslationEngineType.LIVE_INTERPRET_2))
-        // 方舟引擎下行发挥多语大模型 ASR + auto 自动识别优势，通吃多国老外混排
-        assertEquals("auto" to "zh", TranslationLanguages.reversePairForRemote("zh", "en", TranslationEngineType.ARK_SEED_TRANSLATION))
-        assertEquals("auto" to "zh", TranslationLanguages.reversePairForRemote("zh", "ja", TranslationEngineType.ARK_SEED_TRANSLATION))
-        assertEquals("auto" to "en", TranslationLanguages.reversePairForRemote("en", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
         // 独立听对方语种解析：方舟完整保留 auto 或手动指定；同传 2.0 支持 auto->zh/en 中英混排自动识别，其他目标语回落具体源语种
         assertEquals("auto" to "zh", TranslationLanguages.resolveRemotePair("auto", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
         assertEquals("ja" to "zh", TranslationLanguages.resolveRemotePair("ja", "zh", TranslationEngineType.ARK_SEED_TRANSLATION))
@@ -170,6 +163,11 @@ class VolcLiveInterpret2Test {
         assertEquals("zh", TranslationLanguages.resolveAst2Source("auto", "ja"))
         assertEquals("zh", TranslationLanguages.resolveConcreteSource("auto", "en"))
         assertEquals("en", TranslationLanguages.resolveConcreteSource("auto", "zh"))
+
+        // CancelSession 帧编码应携带 EVENT_CANCEL_SESSION (101)
+        val cancelPacket = Ast2ProtobufCodec.encodeCancelSession("sess-cancel-1")
+        val decodedCancel = Ast2ProtobufCodec.decodeResponse(cancelPacket)
+        assertEquals(Ast2ProtobufCodec.EVENT_CANCEL_SESSION, decodedCancel.event)
     }
 
     @Test

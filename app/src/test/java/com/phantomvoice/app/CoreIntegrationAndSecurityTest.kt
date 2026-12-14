@@ -12,7 +12,6 @@ import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.doubao.DoubaoApiException
 import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
-import com.phantomvoice.app.engine.AdaptiveStreamPrebuffer
 import com.phantomvoice.app.engine.RemoteTranslationPipeline
 import com.phantomvoice.app.engine.StagedClipState
 import com.phantomvoice.app.engine.VoiceChangerPipeline
@@ -989,17 +988,8 @@ class CoreIntegrationAndSecurityTest {
 
                 val synthStart = System.currentTimeMillis()
                 var firstChunkMs = -1L
-                var prebufferReadyMs = -1L
                 var chunkCount = 0
                 var totalBytes = 0
-                val prebuf = AdaptiveStreamPrebuffer(
-                    targetBytes = 24_000 * 2 * 450 / 1000,
-                    onEmit = {
-                        if (prebufferReadyMs < 0L) {
-                            prebufferReadyMs = System.currentTimeMillis() - synthStart
-                        }
-                    },
-                )
                 pool.synthesizeStream(
                     config = ttsCfg,
                     speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID,
@@ -1010,16 +1000,14 @@ class CoreIntegrationAndSecurityTest {
                         }
                         chunkCount++
                         totalBytes += chunk.size
-                        prebuf.push(chunk)
                     },
                 )
-                prebuf.finish()
                 val totalSynthMs = System.currentTimeMillis() - synthStart
                 println(
-                    "LIVE_SMOKE_TTS3 warmMs=$warmMs firstChunkMs=$firstChunkMs prebuf400Ms=$prebufferReadyMs totalSynthMs=$totalSynthMs savedMs=${totalSynthMs - prebufferReadyMs} chunks=$chunkCount bytes=$totalBytes",
+                    "LIVE_SMOKE_TTS3 warmMs=$warmMs firstChunkMs=$firstChunkMs totalSynthMs=$totalSynthMs chunks=$chunkCount bytes=$totalBytes",
                 )
                 assertTrue("TTS 3.0 应返回有效 24kHz PCM 音频", totalBytes > 16_000)
-                assertTrue("流式 400ms 起播应早于整句收尾", prebufferReadyMs in 1..totalSynthMs)
+                assertTrue("首包延迟应早于整句收尾", firstChunkMs in 1..totalSynthMs)
             }
 
             // 2. 豆包同声传译 2.0 建连握手实测（零音频计费）

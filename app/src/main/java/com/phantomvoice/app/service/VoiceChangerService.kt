@@ -83,6 +83,7 @@ class VoiceChangerService : Service() {
     private var overlayController: FloatingOverlayController? = null
     private var subtitleOverlayController: SubtitleOverlayController? = null
     private var bridgeLaunchJob: Job? = null
+    private var startInitJob: Job? = null
     private var telemetryJob: Job? = null
     private var micTelemetryJob: Job? = null
     private var metricsJob: Job? = null
@@ -99,6 +100,9 @@ class VoiceChangerService : Service() {
 
     @Volatile
     private var yieldedForCall = false
+
+    @Volatile
+    private var telephonyCallActive = false
 
     @Volatile
     private var activeTargetSignature: Set<String> = emptySet()
@@ -304,9 +308,7 @@ class VoiceChangerService : Service() {
                 return START_STICKY
             }
             ACTION_RECORD_START -> {
-                if (settingsState.value.sceneMode == SceneMode.RECORD_SEND &&
-                    settingsState.value.voiceMode == VoiceMode.AI_CHANGE
-                ) {
+                if (settingsState.value.sceneMode == SceneMode.RECORD_SEND) {
                     pipeline?.startRecordClip()
                 }
                 return START_STICKY
@@ -326,7 +328,7 @@ class VoiceChangerService : Service() {
                 val reqToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
                 if (text.isNotBlank() &&
                     settingsState.value.sceneMode == SceneMode.RECORD_SEND &&
-                    settingsState.value.voiceMode == VoiceMode.AI_CHANGE
+                    modeState.value == VoiceMode.AI_CHANGE
                 ) {
                     pipeline?.synthesizeTextClip(text, reqToken)
                 }
@@ -334,10 +336,6 @@ class VoiceChangerService : Service() {
             }
             ACTION_PREVIEW_STAGED -> {
                 pipeline?.previewStagedClip()
-                return START_STICKY
-            }
-            ACTION_INJECT_STAGED -> {
-                pipeline?.startInjectStagedClip(triggeredByTargetApp = false)
                 return START_STICKY
             }
             ACTION_REARM_STAGED -> {
@@ -361,6 +359,7 @@ class VoiceChangerService : Service() {
                     foregroundActive = true
                 } catch (se: SecurityException) {
                     foregroundActive = false
+                    userWantsRunning = false
                     cancelNotification()
                     android.util.Log.w("PhantomVoice.Svc", "FGS microphone start rejected by OS: ${se.message}")
                     PhantomRuntimeHub.update {
@@ -372,8 +371,11 @@ class VoiceChangerService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                scope.launch {
+                startInitJob?.cancel()
+                val myStartGen = ++launchGeneration
+                startInitJob = scope.launch {
                     val raw = settingsStore.current()
+                    if (myStartGen != launchGeneration || !userWantsRunning) return@launch
                     val settings = if (DoubaoVoicePresets.isSupportedSpeaker(raw.speakerId, raw.customVoices)) {
                         raw
                     } else {
@@ -391,11 +393,17 @@ class VoiceChangerService : Service() {
     }
 
     private fun setMode(mode: VoiceMode) {
-        modeState.value = mode
-        scope.launch {
-            settingsStore.update { it.copy(voiceMode = mode) }
+        val effectiveMode = if (settingsState.value.sceneMode == SceneMode.RECORD_SEND && mode == VoiceMode.PASSTHROUGH) {
+            VoiceMode.AI_CHANGE
+        } else {
+            mode
         }
-        PhantomRuntimeHub.update { it.copy(mode = mode) }
+        modeState.value = effectiveMode
+        settingsState.value = settingsState.value.copy(voiceMode = effectiveMode)
+        scope.launch {
+            settingsStore.update { it.copy(voiceMode = effectiveMode) }
+        }
+        PhantomRuntimeHub.update { it.copy(mode = effectiveMode) }
         overlayController?.render(PhantomRuntimeHub.snapshot.value)
         updateNotification()
     }
@@ -410,9 +418,15 @@ class VoiceChangerService : Service() {
         }
         val autoSwitchFromPassthrough = sceneMode == SceneMode.RECORD_SEND &&
             (modeState.value == VoiceMode.PASSTHROUGH || settingsState.value.voiceMode == VoiceMode.PASSTHROUGH)
-        if (autoSwitchFromPassthrough) {
-            modeState.value = VoiceMode.AI_CHANGE
-        }
+        val optimisticSettings = HeadsetAudioGuard.sanitizeSettings(
+            settingsState.value.copy(
+                sceneMode = sceneMode,
+                voiceMode = if (autoSwitchFromPassthrough) VoiceMode.AI_CHANGE else settingsState.value.voiceMode,
+            ),
+            hasHeadset,
+        )
+        settingsState.value = optimisticSettings
+        modeState.value = optimisticSettings.voiceMode
         scope.launch {
             settingsStore.update { cur ->
                 val adjusted = if (sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
@@ -425,11 +439,12 @@ class VoiceChangerService : Service() {
         }
         PhantomRuntimeHub.update {
             it.copy(
-                sceneMode = sceneMode,
-                mode = if (autoSwitchFromPassthrough) VoiceMode.AI_CHANGE else it.mode,
+                sceneMode = optimisticSettings.sceneMode,
+                mode = optimisticSettings.voiceMode,
+                translateSelfTestEnabled = HeadsetAudioGuard.isTranslateSelfTestActive(optimisticSettings),
             )
         }
-        dispatchRemoteCaptureEnabled(sceneMode == SceneMode.TRANSLATE && settingsState.value.remoteListenEnabled)
+        dispatchRemoteCaptureEnabled(sceneMode == SceneMode.TRANSLATE && optimisticSettings.remoteListenEnabled)
         val snap = PhantomRuntimeHub.snapshot.value
         overlayController?.render(snap)
         subtitleOverlayController?.update(snap)
@@ -496,6 +511,7 @@ class VoiceChangerService : Service() {
     }
 
     private fun setSubtitleTouchLocked(locked: Boolean) {
+        settingsState.value = settingsState.value.copy(subtitleOverlayTouchLocked = locked)
         scope.launch {
             settingsStore.update { it.copy(subtitleOverlayTouchLocked = locked) }
         }
@@ -507,15 +523,12 @@ class VoiceChangerService : Service() {
 
     private fun swapTranslationLanguages() {
         val cur = settingsState.value
-        val (swappedSrc, swappedTgt) = TranslationLanguages.swapPair(
+        val (nextSrc, nextTgt) = TranslationLanguages.applySwap(
             cur.translationSourceLang,
             cur.translationTargetLang,
+            cur.translationEngine,
         )
-        val (nextSrc, nextTgt) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-            TranslationLanguages.enforceAst2Pair(swappedSrc, swappedTgt, preferKeepSource = false)
-        } else {
-            swappedSrc to swappedTgt
-        }
+        settingsState.value = cur.copy(translationSourceLang = nextSrc, translationTargetLang = nextTgt)
         scope.launch {
             settingsStore.update {
                 it.copy(
@@ -537,18 +550,13 @@ class VoiceChangerService : Service() {
     }
 
     private fun selectTranslationTargetLang(code: String) {
-        val normTarget = TranslationLanguages.normalizeTarget(code)
         val cur = settingsState.value
-        val (nextSrc, nextTgt) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-            TranslationLanguages.enforceAst2Pair(cur.translationSourceLang, normTarget, preferKeepSource = false)
-        } else {
-            val s = if (cur.translationSourceLang == normTarget) {
-                if (normTarget == "zh") "en" else "zh"
-            } else {
-                cur.translationSourceLang
-            }
-            s to normTarget
-        }
+        val (nextSrc, nextTgt) = TranslationLanguages.applyTargetChange(
+            cur.translationSourceLang,
+            code,
+            cur.translationEngine,
+        )
+        settingsState.value = cur.copy(translationSourceLang = nextSrc, translationTargetLang = nextTgt)
         scope.launch {
             settingsStore.update {
                 it.copy(
@@ -570,18 +578,13 @@ class VoiceChangerService : Service() {
     }
 
     private fun selectRemoteSourceLang(code: String) {
-        val norm = TranslationLanguages.normalizeSource(code)
         val cur = settingsState.value
-        val (nextSource, nextTarget) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-            TranslationLanguages.enforceAst2Pair(norm, cur.remoteTargetLang, preferKeepSource = true)
-        } else {
-            val t = if (norm != TranslationLanguages.AUTO && norm == cur.remoteTargetLang) {
-                if (norm == "zh") "en" else "zh"
-            } else {
-                cur.remoteTargetLang
-            }
-            norm to t
-        }
+        val (nextSource, nextTarget) = TranslationLanguages.applySourceChange(
+            code,
+            cur.remoteTargetLang,
+            cur.translationEngine,
+        )
+        settingsState.value = cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
         scope.launch {
             settingsStore.update { it.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget) }
         }
@@ -592,18 +595,13 @@ class VoiceChangerService : Service() {
     }
 
     private fun selectRemoteTargetLang(code: String) {
-        val norm = TranslationLanguages.normalizeTarget(code)
         val cur = settingsState.value
-        val (nextSource, nextTarget) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-            TranslationLanguages.enforceAst2Pair(cur.remoteSourceLang, norm, preferKeepSource = false)
-        } else {
-            val s = if (cur.remoteSourceLang != TranslationLanguages.AUTO && cur.remoteSourceLang == norm) {
-                if (norm == "zh") "en" else "zh"
-            } else {
-                cur.remoteSourceLang
-            }
-            s to norm
-        }
+        val (nextSource, nextTarget) = TranslationLanguages.applyTargetChange(
+            cur.remoteSourceLang,
+            code,
+            cur.translationEngine,
+        )
+        settingsState.value = cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
         scope.launch {
             settingsStore.update { it.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget) }
         }
@@ -1009,7 +1007,6 @@ class VoiceChangerService : Service() {
                     snap.copy(
                         runState = if (yieldedForCall) EngineRunState.YIELDED_FOR_CELLULAR_CALL else EngineRunState.RUNNING,
                         bridgeBackendMode = host.backendMode,
-                        aecActive = if (host.capturesMicInChild) false else snap.aecActive,
                         telemetry = snap.telemetry.copy(
                             state = "running",
                             bridgeUid = host.bridgeUid,
@@ -1081,15 +1078,13 @@ class VoiceChangerService : Service() {
                         )
                     }
                     PhantomRuntimeHub.update { snap ->
-                        val remoteUnavailableHint = if (snap.sceneMode == SceneMode.TRANSLATE &&
-                            snap.remoteListenEnabled &&
-                            t.state == "running" &&
-                            !t.remoteCaptureReady &&
-                            snap.remoteLastError.isBlank()
-                        ) {
-                            "目标应用音频回环捕获不可用（上行变声/翻译仍正常运行）"
-                        } else {
-                            snap.remoteLastError
+                        val remoteActiveRequested = snap.sceneMode == SceneMode.TRANSLATE && snap.remoteListenEnabled
+                        val remoteUnavailableHint = when {
+                            !remoteActiveRequested -> ""
+                            t.state == "running" && !t.remoteCaptureReady && snap.remoteLastError.isBlank() ->
+                                "目标应用音频回环捕获不可用（上行变声/翻译仍正常运行）"
+                            t.remoteCaptureReady && snap.remoteLastError.startsWith("目标应用音频回环捕获不可用") -> ""
+                            else -> snap.remoteLastError
                         }
                         snap.copy(
                             runState = if (yieldedForCall) EngineRunState.YIELDED_FOR_CELLULAR_CALL else EngineRunState.RUNNING,
@@ -1129,11 +1124,12 @@ class VoiceChangerService : Service() {
                 }
             }
 
-            // B15：若握手期间用户变更了白名单或后端模式，立即按最新配置平滑重建一次
+            // B15：若握手期间用户变更了白名单、下行拾音轨或后端模式，立即按最新配置平滑重建一次
             val latestNow = settingsState.value
             if (myGen == launchGeneration && !yieldedForCall &&
                 (latestNow.targetPackages != activeTargetSignature ||
-                    latestNow.bridgeBackendMode != activeBackendMode)
+                    latestNow.bridgeBackendMode != activeBackendMode ||
+                    latestNow.effectiveRemoteCaptureTracks() != activeRemoteCaptureTracks)
             ) {
                 scope.launch {
                     delay(200L)
@@ -1148,7 +1144,6 @@ class VoiceChangerService : Service() {
                     mic.telemetry.collectLatest { m ->
                         PhantomRuntimeHub.update { snap ->
                             snap.copy(
-                                aecActive = m.aecActive,
                                 telemetry = snap.telemetry.copy(
                                     micDevice = m.micDevice,
                                     silenced = m.silenced,
@@ -1228,8 +1223,12 @@ class VoiceChangerService : Service() {
             runCatching {
                 val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
                     override fun onCallStateChanged(state: Int) {
-                        if (state != TelephonyManager.CALL_STATE_IDLE) {
-                            enterCallYieldState()
+                        val inCall = state != TelephonyManager.CALL_STATE_IDLE
+                        telephonyCallActive = inCall
+                        if (inCall) {
+                            if (userWantsRunning) {
+                                enterCallYieldState()
+                            }
                         } else {
                             mainHandler.postDelayed({ resumeFromCallYieldIfIdle() }, 1200)
                         }
@@ -1239,12 +1238,13 @@ class VoiceChangerService : Service() {
                 telephonyCallback = cb
             }
         }
-        // 兜底轮询 AudioManager.mode（即使未授 READ_PHONE_STATE 也能检测蜂窝通话并退让）
+        // 兜底轮询 AudioManager.mode（即使未授 READ_PHONE_STATE 也能检测蜂窝通话并退让，覆盖握手期）
         callMonitorJob = scope.launch {
             while (true) {
                 delay(500)
                 val active = isCellularCallActive()
-                if (active && !yieldedForCall && bridgeHost != null) {
+                val engineBusy = bridgeHost != null || bridgeLaunchJob?.isActive == true
+                if (active && !yieldedForCall && userWantsRunning && engineBusy) {
                     enterCallYieldState()
                 } else if (!active && yieldedForCall) {
                     delay(1000)
@@ -1255,6 +1255,7 @@ class VoiceChangerService : Service() {
     }
 
     private fun isCellularCallActive(): Boolean {
+        if (telephonyCallActive) return true
         val mode = audioManager.mode
         return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE
     }
@@ -1288,7 +1289,7 @@ class VoiceChangerService : Service() {
         headsetConnectedState.value = connected
         PhantomRuntimeHub.update { it.copy(headsetConnected = connected) }
         if (connected) {
-            // 蓝牙 A2DP ↔ SCO 切轨或短暂重连恢复时取消误判，绝不误关对方播报/耳返
+            // 蓝牙 A2DP ↔ SCO 切轨或短暂重连恢复时取消误判，绝不误关耳返
             headsetDisconnectGuardJob?.cancel()
             headsetDisconnectGuardJob = null
             return
@@ -1344,7 +1345,6 @@ class VoiceChangerService : Service() {
             yieldedForCall = false
             PhantomRuntimeHub.update { snap ->
                 snap.copy(
-                    aecActive = false,
                     telemetry = BridgeTelemetry(),
                 )
             }
@@ -1361,6 +1361,8 @@ class VoiceChangerService : Service() {
         val gen = ++stopGeneration
         lastNotificationKey = ""
         mainHandler.removeCallbacksAndMessages(null)
+        startInitJob?.cancel()
+        startInitJob = null
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
         teardownBridgeAndPipeline(keepYieldState = false)
@@ -1606,7 +1608,6 @@ class VoiceChangerService : Service() {
         const val ACTION_RECORD_CANCEL = "com.phantomvoice.app.action.RECORD_CANCEL"
         const val ACTION_SYNTHESIZE_TEXT = "com.phantomvoice.app.action.SYNTHESIZE_TEXT"
         const val ACTION_PREVIEW_STAGED = "com.phantomvoice.app.action.PREVIEW_STAGED"
-        const val ACTION_INJECT_STAGED = "com.phantomvoice.app.action.INJECT_STAGED"
         const val ACTION_REARM_STAGED = "com.phantomvoice.app.action.REARM_STAGED"
         const val ACTION_CLEAR_STAGED = "com.phantomvoice.app.action.CLEAR_STAGED"
         const val ACTION_SET_SELF_TEST_SPEAKING = "com.phantomvoice.app.action.SET_SELF_TEST_SPEAKING"
@@ -1673,10 +1674,6 @@ class VoiceChangerService : Service() {
 
         fun previewStagedClip(context: Context) {
             runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_PREVIEW_STAGED)) }
-        }
-
-        fun injectStagedClip(context: Context) {
-            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_INJECT_STAGED)) }
         }
 
         fun rearmStagedClip(context: Context) {

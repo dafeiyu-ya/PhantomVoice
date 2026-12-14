@@ -168,6 +168,8 @@ class VoiceChangerPipeline(
     private var ttsWorkerJob: Job? = null
     private var playbackWorkerJob: Job? = null
     @Volatile
+    private var prewarmJob: Job? = null
+    @Volatile
     private var activeTranslationJob: Deferred<*>? = null
     @Volatile
     private var activeTtsTurnJob: Job? = null
@@ -269,6 +271,25 @@ class VoiceChangerPipeline(
         }
     }
 
+    private fun scheduleTtsPrewarm(settings: PhantomSettings) {
+        val shouldPrewarmTts = settings.sceneMode == SceneMode.REALTIME_CHAT ||
+            (settings.sceneMode == SceneMode.TRANSLATE && settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION)
+        if (shouldPrewarmTts && modeFlow.value == VoiceMode.AI_CHANGE && ttsStreamOverride == null) {
+            prewarmJob?.cancel()
+            prewarmJob = scope.launch(Dispatchers.IO) {
+                ttsPool.prewarm(settings.effectiveTtsConfig(), settings.speakerId)
+            }
+        }
+    }
+
+    private fun decrementPendingPlaybackClamped() {
+        while (true) {
+            val cur = pendingPlaybackCount.get()
+            if (cur <= 0) return
+            if (pendingPlaybackCount.compareAndSet(cur, cur - 1)) return
+        }
+    }
+
     private fun liveConfigSignature(settings: PhantomSettings): String =
         "${settings.sceneMode}|${settings.translationEngine}|${settings.translationSourceLang}|${settings.translationTargetLang}|${settings.liveInterpret2.denoise}|${HeadsetAudioGuard.isTranslateSelfTestActive(settings)}"
 
@@ -330,18 +351,22 @@ class VoiceChangerPipeline(
         }
         if (prewarmIfNeeded) {
             val settings = settingsFlow.value
-            val shouldPrewarmTts = settings.sceneMode == SceneMode.REALTIME_CHAT ||
+            val needsDoubaoTts = settings.sceneMode == SceneMode.REALTIME_CHAT ||
                 (settings.sceneMode == SceneMode.TRANSLATE && settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION)
-            if (shouldPrewarmTts && modeFlow.value == VoiceMode.AI_CHANGE && ttsStreamOverride == null) {
-                scope.launch(Dispatchers.IO) {
-                    ttsPool.prewarm(settings.effectiveTtsConfig(), settings.speakerId)
-                }
+            if (needsDoubaoTts && modeFlow.value == VoiceMode.AI_CHANGE) {
+                scheduleTtsPrewarm(settings)
+            } else {
+                // 切到闭麦 / 原声 / 录音发送 / 同传 2.0 时主动释放闲置 TTS 长连接
+                prewarmJob?.cancel()
+                prewarmJob = null
+                ttsPool.dropIdle()
             }
         }
     }
 
     fun start(micFrames: ReceiveChannel<ByteArray>) {
         stop()
+        ttsPool.reopen()
         val clauseQueue = Channel<QueuedClause>(capacity = 16)
         val speechQueue = Channel<StreamingSpeechTurn>(capacity = 8)
         pendingPlaybackCount.set(0)
@@ -349,14 +374,7 @@ class VoiceChangerPipeline(
         playbackQueue = speechQueue
 
         // 若启动时处于实时对话或方舟翻译模式，提前异步预热豆包 3.0 双向流式 TTS 长连接
-        val initSettings = settingsFlow.value
-        val needsDoubaoTts = initSettings.sceneMode == SceneMode.REALTIME_CHAT ||
-            (initSettings.sceneMode == SceneMode.TRANSLATE && initSettings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION)
-        if (needsDoubaoTts && modeFlow.value == VoiceMode.AI_CHANGE && ttsStreamOverride == null) {
-            scope.launch(Dispatchers.IO) {
-                ttsPool.prewarm(initSettings.effectiveTtsConfig(), initSettings.speakerId)
-            }
-        }
+        scheduleTtsPrewarm(settingsFlow.value)
 
         // 独立模式与配置监听：闭麦/切原声/切场景/换语种即时失效旧代次并清队列，不依赖下一帧麦克风到达（修复 B5 & A3）
         controlObserverJob = scope.launch(Dispatchers.IO) {
@@ -368,7 +386,7 @@ class VoiceChangerPipeline(
                     invalidateLiveEpoch(
                         clearStagedTransient = clearStaged,
                         prewarmIfNeeded = true,
-                        disarmStagedAutoSend = nextMode == VoiceMode.MUTE,
+                        disarmStagedAutoSend = nextMode != VoiceMode.AI_CHANGE,
                     )
                 }
             }
@@ -376,13 +394,23 @@ class VoiceChangerPipeline(
         settingsObserverJob = scope.launch(Dispatchers.IO) {
             var prevSig = liveConfigSignature(settingsFlow.value)
             var prevScene = settingsFlow.value.sceneMode
+            var prevSpeaker = settingsFlow.value.speakerId
             settingsFlow.drop(1).collect { nextSettings ->
                 val nextSig = liveConfigSignature(nextSettings)
                 if (nextSig != prevSig) {
                     val sceneChanged = nextSettings.sceneMode != prevScene
+                    val leftRecordSend = prevScene == SceneMode.RECORD_SEND && nextSettings.sceneMode != SceneMode.RECORD_SEND
                     prevSig = nextSig
                     prevScene = nextSettings.sceneMode
-                    invalidateLiveEpoch(clearStagedTransient = sceneChanged, prewarmIfNeeded = true)
+                    prevSpeaker = nextSettings.speakerId
+                    invalidateLiveEpoch(
+                        clearStagedTransient = sceneChanged,
+                        prewarmIfNeeded = true,
+                        disarmStagedAutoSend = leftRecordSend,
+                    )
+                } else if (nextSettings.speakerId != prevSpeaker) {
+                    prevSpeaker = nextSettings.speakerId
+                    scheduleTtsPrewarm(nextSettings)
                 }
             }
         }
@@ -584,7 +612,7 @@ class VoiceChangerPipeline(
                 }
                 if (nextRecv.isClosed) break
                 val turn = nextRecv.getOrNull() ?: continue
-                pendingPlaybackCount.decrementAndGet().coerceAtLeast(0)
+                decrementPendingPlaybackClamped()
                 if (turn.epoch != configEpoch.get() ||
                     modeFlow.value != VoiceMode.AI_CHANGE ||
                     !settingsFlow.value.sceneMode.isLiveStreaming()
@@ -1317,36 +1345,41 @@ class VoiceChangerPipeline(
 
     /** 开始将缓存好的变声语音条按实时节拍灌入 `r_submix`。 */
     fun startInjectStagedClip(triggeredByTargetApp: Boolean = false) {
-        if (modeFlow.value != VoiceMode.AI_CHANGE) return
-        val curState = _metrics.value.stagedState
-        if (curState == StagedClipState.INJECTING ||
-            curState == StagedClipState.RECORDING ||
-            curState == StagedClipState.SYNTHESIZING
-        ) {
-            return
+        if (modeFlow.value != VoiceMode.AI_CHANGE || settingsFlow.value.sceneMode != SceneMode.RECORD_SEND) return
+        val clip: StagedClip
+        val injectOwnerSeq: Long
+        synchronized(stagedLock) {
+            val curState = _metrics.value.stagedState
+            if (curState == StagedClipState.INJECTING ||
+                curState == StagedClipState.RECORDING ||
+                curState == StagedClipState.SYNTHESIZING
+            ) {
+                return
+            }
+            val currentClip = stagedClip ?: return
+            if (currentClip.pcm24k.isEmpty()) return
+            clip = currentClip
+            injectOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
+            activeStagedOwnerSeq = injectOwnerSeq
+            stagedPreviewPlayer?.stopImmediately()
+            stagedPreviewPlayer = null
+            stagedPreviewJob?.cancel()
+            stagedInjectJob?.cancel()
+            _metrics.update {
+                it.copy(
+                    stagedState = StagedClipState.INJECTING,
+                    stagedRemainingMs = clip.durationMs.coerceAtLeast(100),
+                    ttsActive = true,
+                    lastError = "",
+                )
+            }
         }
-        val clip = stagedClip ?: return
         val pcm = clip.pcm24k
-        if (pcm.isEmpty()) return
-
-        stagedPreviewPlayer?.stopImmediately()
-        stagedPreviewPlayer = null
-        stagedPreviewJob?.cancel()
-        stagedInjectJob?.cancel()
         monitorPlayer.flush()
         onClearQueue()
 
         val totalMs = clip.durationMs.coerceAtLeast(100)
         Log.i(TAG, "STAGED_INJECT_START clipId=${clip.clipId} bytes=${pcm.size} totalMs=$totalMs auto=$triggeredByTargetApp")
-
-        _metrics.update {
-            it.copy(
-                stagedState = StagedClipState.INJECTING,
-                stagedRemainingMs = totalMs,
-                ttsActive = true,
-                lastError = "",
-            )
-        }
 
         stagedInjectJob = scope.launch(Dispatchers.IO) {
             try {
@@ -1355,11 +1388,14 @@ class VoiceChangerPipeline(
                 var chunkIndex = 0
                 while (offset < pcm.size) {
                     if (modeFlow.value != VoiceMode.AI_CHANGE ||
-                        settingsFlow.value.sceneMode != SceneMode.RECORD_SEND
+                        settingsFlow.value.sceneMode != SceneMode.RECORD_SEND ||
+                        activeStagedOwnerSeq != injectOwnerSeq
                     ) {
                         onClearQueue()
                         monitorPlayer.flush()
-                        restoreStableStagedState()
+                        if (activeStagedOwnerSeq == injectOwnerSeq) {
+                            restoreStableStagedState()
+                        }
                         return@launch
                     }
                     val end = minOf(offset + STAGED_CHUNK_BYTES_40MS, pcm.size)
@@ -1392,7 +1428,7 @@ class VoiceChangerPipeline(
                 delay(STAGED_TAIL_DRAIN_MS)
                 Log.i(TAG, "STAGED_INJECT_DONE clipId=${clip.clipId} totalMs=$totalMs")
                 synchronized(stagedLock) {
-                    if (stagedClip?.clipId != clip.clipId) return@launch
+                    if (activeStagedOwnerSeq != injectOwnerSeq || stagedClip?.clipId != clip.clipId) return@launch
                     stagedLastStableState = StagedClipState.DONE
                     stagedCompletedNaturally = true
                     activeInjectTargetUid = 0
@@ -2023,7 +2059,7 @@ class VoiceChangerPipeline(
             val evicted = queue.tryReceive().getOrNull()
             if (evicted != null) {
                 evicted.chunks.close()
-                pendingPlaybackCount.decrementAndGet().coerceAtLeast(0)
+                decrementPendingPlaybackClamped()
             }
             if (queue.trySend(turn).isSuccess) {
                 pendingPlaybackCount.incrementAndGet()
@@ -2093,6 +2129,8 @@ class VoiceChangerPipeline(
         ttsWorkerJob = null
         playbackWorkerJob?.cancel()
         playbackWorkerJob = null
+        prewarmJob?.cancel()
+        prewarmJob = null
         synchronized(stagedLock) {
             activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
             activeStagedRequestToken = ""

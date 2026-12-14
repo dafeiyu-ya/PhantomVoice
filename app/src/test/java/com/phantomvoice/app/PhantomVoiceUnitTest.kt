@@ -23,7 +23,6 @@ import com.phantomvoice.app.doubao.DoubaoHttp
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
 import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
 import com.phantomvoice.app.doubao.IncrementalClauseEmitter
-import com.phantomvoice.app.engine.AdaptiveStreamPrebuffer
 import com.phantomvoice.app.engine.ByteBoundedAudioQueue
 import com.phantomvoice.app.engine.HeadsetAudioGuard
 import com.phantomvoice.app.engine.PipelineMetrics
@@ -890,41 +889,6 @@ class PhantomVoiceUnitTest {
     }
 
     @Test
-    fun adaptiveStreamPrebufferHoldsUntilWatermarkAndFlushesShortTurnsImmediately() {
-        val emitted = ArrayList<ByteArray>()
-        val prebuf = AdaptiveStreamPrebuffer(
-            targetBytes = 10,
-            maxTotalBytes = 18,
-            onEmit = { emitted.add(it) },
-        )
-        // 低于起播水位先暂存
-        prebuf.push(byteArrayOf(1, 2, 3, 4))
-        assertTrue(emitted.isEmpty())
-        prebuf.push(byteArrayOf(5, 6, 7, 8, 9))
-        assertTrue(emitted.isEmpty())
-        // 达到 >= 10B 水位瞬间合并放出
-        prebuf.push(byteArrayOf(10, 11))
-        assertEquals(1, emitted.size)
-        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), emitted[0])
-        // 放行后后续分片零等待直通，且严格遵守 maxTotalBytes 上限
-        prebuf.push(byteArrayOf(12, 13, 14, 15))
-        assertEquals(2, emitted.size)
-        assertArrayEquals(byteArrayOf(12, 13, 14, 15), emitted[1])
-        prebuf.push(byteArrayOf(16, 17, 18, 19, 20))
-        assertEquals(3, emitted.size)
-        assertArrayEquals(byteArrayOf(16, 17, 18), emitted[2])
-        prebuf.finish()
-
-        // 短句（< 水位）调用 finish() 立刻放出不干等
-        emitted.clear()
-        prebuf.push(byteArrayOf(42, 43, 44))
-        assertTrue(emitted.isEmpty())
-        prebuf.finish()
-        assertEquals(1, emitted.size)
-        assertArrayEquals(byteArrayOf(42, 43, 44), emitted[0])
-    }
-
-    @Test
     fun localMonitorIdleKeepaliveGuardsAgainstPausedOrFlushedTrack() {
         val playingState = android.media.AudioTrack.PLAYSTATE_PLAYING
         val pausedState = android.media.AudioTrack.PLAYSTATE_PAUSED
@@ -1300,5 +1264,84 @@ class PhantomVoiceUnitTest {
             com.phantomvoice.app.data.DownlinkAudioTrack.DEFAULT_USAGES,
             com.phantomvoice.app.data.DownlinkAudioTrack.sanitizeUsages(listOf(99, -5)),
         )
+    }
+
+    @Test
+    fun waitForProcessExitSafeHandlesShizukuIllegalArgumentExceptionWithoutPrematureKill() {
+        val polls = java.util.concurrent.atomic.AtomicInteger(0)
+        val fakeShizukuProc = object : java.lang.Process() {
+            override fun getOutputStream(): java.io.OutputStream = java.io.ByteArrayOutputStream()
+            override fun getInputStream(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun getErrorStream(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun waitFor(): Int = 0
+            override fun destroy() = Unit
+            override fun exitValue(): Int {
+                if (polls.incrementAndGet() < 4) {
+                    throw IllegalArgumentException("process hasn't exited")
+                }
+                return 0
+            }
+        }
+        val exited = com.phantomvoice.app.bridge.AudioBridgeHost.waitForProcessExitSafe(fakeShizukuProc, 1_000L)
+        assertTrue("应持续等待 Shizuku 进程正常退出，而不是首次抛 IllegalArgumentException 即返回 false 强杀", exited)
+        assertTrue(polls.get() >= 4)
+    }
+
+    @Test
+    fun voicePresetFilterRespectsCategoryDuringSearchAndDeduplicatesIds() {
+        val dupCustom = com.phantomvoice.app.data.CustomVoicePreset(
+            id = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID,
+            name = "我的复刻团子",
+        )
+        // 分类搜索严格限定在所选分类内：在男声分类下搜“团子”不得返回女声“团子”
+        val maleSearch = DoubaoVoicePresets.filter(
+            category = com.phantomvoice.app.data.VoiceCategory.ZH_MALE,
+            query = "团子",
+            customVoices = listOf(dupCustom),
+        )
+        assertTrue("男声分类搜索不应漏出女声或自定义音色", maleSearch.none { it.id == DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID })
+
+        // 全部列表需按 id 去重，防止自定义与内置同 ID 导致 Compose LazyColumn 重复 key 崩溃
+        val allList = DoubaoVoicePresets.filter(
+            category = com.phantomvoice.app.data.VoiceCategory.ALL,
+            query = "",
+            customVoices = listOf(dupCustom),
+        )
+        assertEquals(allList.size, allList.map { it.id }.toSet().size)
+    }
+
+    @Test
+    fun unifiedLanguagePairHelpersPreserveEditedSideAndAutoSupport() {
+        // 单独修改源语种时优先保留源语种并自动翻转目标语种（修复 MCP 静默回滚 Bug）
+        assertEquals(
+            "en" to "zh",
+            com.phantomvoice.app.translation.TranslationLanguages.applySourceChange(
+                newSourceCode = "en",
+                currentTargetCode = "en",
+                engineType = com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION,
+            ),
+        )
+        assertEquals(
+            "en" to "zh",
+            com.phantomvoice.app.translation.TranslationLanguages.applySourceChange(
+                newSourceCode = "en",
+                currentTargetCode = "en",
+                engineType = com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2,
+            ),
+        )
+        // 单独修改目标语种时优先保留目标语种并自动翻转源语种
+        assertEquals(
+            "en" to "zh",
+            com.phantomvoice.app.translation.TranslationLanguages.applyTargetChange(
+                currentSourceCode = "zh",
+                newTargetCode = "zh",
+                engineType = com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION,
+            ),
+        )
+        // 同传 2.0 仅在目标为 zh/en 时支持 auto，其他目标语不支持 auto
+        assertTrue(com.phantomvoice.app.translation.TranslationLanguages.supportsAutoSource(com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2, "zh"))
+        assertTrue(com.phantomvoice.app.translation.TranslationLanguages.supportsAutoSource(com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2, "en"))
+        assertFalse(com.phantomvoice.app.translation.TranslationLanguages.supportsAutoSource(com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2, "ja"))
+        assertTrue(com.phantomvoice.app.translation.TranslationLanguages.supportsAutoSource(com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION, "ja"))
     }
 }

@@ -1545,6 +1545,7 @@ class FloatingOverlayController(
             VoiceCategory.ZH_FEMALE to "女声",
             VoiceCategory.ZH_MALE to "男声",
             VoiceCategory.DIALECT to "方言",
+            VoiceCategory.ENGLISH to "外语",
         )
         orbCategories.forEach { (cat, shortLabel) ->
             val btn = TextView(context).apply {
@@ -1754,7 +1755,8 @@ class FloatingOverlayController(
         styleSegItem(langTabOutBtn, !langDrawerTabRemote, TERRACOTTA)
         styleSegItem(langTabRemoteBtn, langDrawerTabRemote, SAGE)
 
-        val allowAutoRemote = langDrawerTabRemote && snapshot.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
+        val allowAutoRemote = langDrawerTabRemote &&
+            TranslationLanguages.supportsAutoSource(snapshot.translationEngine, snapshot.remoteTargetLang)
         val gridSig = "$langDrawerTabRemote|$allowAutoRemote"
         val grid = langGridLayout
         if (grid != null && gridSig != lastLangGridSig) {

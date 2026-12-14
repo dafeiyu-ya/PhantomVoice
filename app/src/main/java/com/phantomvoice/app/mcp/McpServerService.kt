@@ -26,6 +26,7 @@ import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
@@ -54,6 +55,10 @@ class McpServerService : Service() {
     private var foregroundActive: Boolean = false
     @Volatile
     private var stopping: Boolean = false
+    @Volatile
+    private var stopJob: Job? = null
+    @Volatile
+    private var startGeneration: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -64,16 +69,22 @@ class McpServerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            val stopGen = ++startGeneration
             stopping = true
             foregroundActive = false
             stopServerImmediate()
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             cancelNotification()
-            scope.launch {
+            stopJob?.cancel()
+            stopJob = scope.launch {
                 try {
-                    settingsStore.update { it.copy(mcpServerEnabled = false) }
+                    if (stopGen == startGeneration && stopping) {
+                        settingsStore.update { it.copy(mcpServerEnabled = false) }
+                    }
                 } finally {
-                    stopSelf()
+                    if (stopGen == startGeneration && stopping) {
+                        stopSelf(startId)
+                    }
                 }
             }
             return START_NOT_STICKY
@@ -91,6 +102,9 @@ class McpServerService : Service() {
             return START_STICKY
         }
 
+        ++startGeneration
+        stopJob?.cancel()
+        stopJob = null
         stopping = false
         val startedFg = runCatching {
             startForeground(

@@ -53,7 +53,7 @@ import com.phantomvoice.app.translation.TranslationLanguages
 /**
  * 暖纸编辑风「听对方」专属配置抽屉：
  * - 基于 EditorialBottomSheetOverlay，无多余关闭按钮，1:1 跟手下滑收起；
- * - 集中收纳翻译方向、语音播报（含未连耳机硬保护）、悬浮字幕定位以及对方实时双语/异常状态，
+ * - 集中收纳翻译方向、悬浮字幕开关与定位、双机自测以及对方实时双语/异常状态，
  *   让主屏保持「我说给对方 + 听对方 + AI 声线」三卡一屏完整展示、零拦腰截断。
  */
 @Composable

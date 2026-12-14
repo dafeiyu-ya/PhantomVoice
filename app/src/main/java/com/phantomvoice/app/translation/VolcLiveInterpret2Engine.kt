@@ -171,6 +171,15 @@ object Ast2ProtobufCodec {
         return out.toByteArray()
     }
 
+    fun encodeCancelSession(sessionId: String): ByteArray {
+        val out = ByteArrayOutputStream(64)
+        writeSubmessage(out, 1) { meta ->
+            writeString(meta, 6, sessionId)
+        }
+        writeVarintField(out, 2, EVENT_CANCEL_SESSION.toLong())
+        return out.toByteArray()
+    }
+
     fun decodeResponse(bytes: ByteArray): DecodedResponse {
         var sessionId = ""
         var sequence = 0
@@ -389,10 +398,15 @@ class VolcLiveInterpret2Engine(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     val detail = response?.let { "HTTP ${it.code} ${it.message}" } ?: (t.message ?: "连接失败")
+                    runCatching { response?.close() }
                     val err = IllegalStateException("同声传译 2.0 连接异常：$detail", t)
                     sessionStarted.completeExceptionally(err)
                     failure.complete(err)
                     inbound.close(err)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -412,6 +426,7 @@ class VolcLiveInterpret2Engine(
                     val finishSent = CompletableDeferred<Unit>()
                     val sendJob: Job = launch(Dispatchers.IO) {
                         val batch = ByteArrayOutputStream(CHUNK_BYTES_80MS * 2)
+                        var canceled = false
                         try {
                             for (frame in audioFrames16k) {
                                 if (frame.isEmpty()) continue
@@ -427,9 +442,17 @@ class VolcLiveInterpret2Engine(
                                 batch.reset()
                                 ws.send(packet.toByteString())
                             }
+                        } catch (ce: CancellationException) {
+                            canceled = true
+                            throw ce
                         } finally {
                             runCatching {
-                                ws.send(Ast2ProtobufCodec.encodeFinishSession(sessionId).toByteString())
+                                val endPacket = if (canceled) {
+                                    Ast2ProtobufCodec.encodeCancelSession(sessionId)
+                                } else {
+                                    Ast2ProtobufCodec.encodeFinishSession(sessionId)
+                                }
+                                ws.send(endPacket.toByteString())
                             }
                             finishSent.complete(Unit)
                         }
@@ -554,13 +577,17 @@ class VolcLiveInterpret2Engine(
                                     }
                                 }
                                 Ast2ProtobufCodec.EVENT_TTS_SENTENCE_START -> {
-                                    sentenceRawBuf.reset()
-                                    sentenceRawRemainder = ByteArray(0)
+                                    if (sentenceRawBuf.size() > 0 || sentenceRawRemainder.isNotEmpty()) {
+                                        flushSentenceAudio()
+                                    } else {
+                                        sentenceRawBuf.reset()
+                                        sentenceRawRemainder = ByteArray(0)
+                                    }
                                 }
                                 Ast2ProtobufCodec.EVENT_TTS_RESPONSE -> {
                                     if (resp.data.isNotEmpty() && sentenceRawBuf.size() + resp.data.size <= MAX_SENTENCE_RAW_BYTES) {
                                         sentenceRawBuf.write(resp.data)
-                                        // 下行本地播报启用流式直出：攒够 ~160ms（15,360B float32）即解码送本地耳机，压低 400~1500ms 首字延迟
+                                        // 上行 s2s 流式直出：攒够 ~160ms（15,360B float32）即解码送播放管线，压低首字延迟
                                         if (streamAudioChunks && sentenceRawBuf.size() >= STREAM_CHUNK_MIN_RAW_BYTES) {
                                             val chunk = sentenceRawBuf.toByteArray()
                                             sentenceRawBuf.reset()

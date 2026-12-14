@@ -59,6 +59,7 @@ class RemoteTranslationPipeline(
     val metrics: StateFlow<RemoteTranslationMetrics> = _metrics.asStateFlow()
 
     private var mainJob: Job? = null
+    private var selfTestObserverJob: Job? = null
     private val activeTurnJobs = Collections.synchronizedSet(HashSet<Job>())
     private val configEpoch = AtomicLong(0L)
     private val turnSeqCounter = AtomicLong(0L)
@@ -67,6 +68,7 @@ class RemoteTranslationPipeline(
     private val subtitleEventSeq = AtomicLong(0L)
     private val turnOrderLock = Any()
     private var lastTurnDone: CountDownLatch? = null
+    @Volatile
     private var activeTurnCh: Channel<ByteArray>? = null
     @Volatile
     private var lastRemoteSpeechAtMs: Long = 0L
@@ -88,6 +90,16 @@ class RemoteTranslationPipeline(
 
     fun start(remoteFrames: ReceiveChannel<ByteArray>) {
         stop()
+
+        // 实时响应双机自测「按住我发言」，按下瞬间取消下行在途回合，避免 180ms 轮询延迟
+        selfTestObserverJob = scope.launch(Dispatchers.IO) {
+            selfTestUserSpeakingFlow.collect { speakingNow ->
+                if (speakingNow && HeadsetAudioGuard.isTranslateSelfTestActive(settingsFlow.value)) {
+                    invalidateAllTurns()
+                    _metrics.update { it.copy(listeningActive = false) }
+                }
+            }
+        }
 
         mainJob = scope.launch(Dispatchers.IO) {
             val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_FRAMES)
@@ -506,14 +518,20 @@ class RemoteTranslationPipeline(
                             }
                         }
                         val trJob = async(Dispatchers.IO) {
-                            runCatching {
-                                textEngine.translate(
-                                    TranslationRequest(
-                                        text = cleaned,
-                                        sourceLang = remoteSrc,
-                                        targetLang = remoteTgt,
-                                    ),
-                                ).translatedText.trim()
+                            try {
+                                Result.success(
+                                    textEngine.translate(
+                                        TranslationRequest(
+                                            text = cleaned,
+                                            sourceLang = remoteSrc,
+                                            targetLang = remoteTgt,
+                                        ),
+                                    ).translatedText.trim(),
+                                )
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                Result.failure(t)
                             }
                         }
                         if (!orderedQueue.trySend(cleaned to trJob).isSuccess) {
@@ -597,16 +615,10 @@ class RemoteTranslationPipeline(
         invalidateAllTurns()
     }
 
-    fun clearSubtitles() {
-        _metrics.value = _metrics.value.copy(
-            sourceSubtitle = "",
-            translatedSubtitle = "",
-            lastError = "",
-        )
-    }
-
     fun stop() {
         lastRemoteSpeechAtMs = 0L
+        selfTestObserverJob?.cancel()
+        selfTestObserverJob = null
         mainJob?.cancel()
         mainJob = null
         abortActiveTurn()

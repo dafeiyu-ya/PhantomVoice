@@ -135,12 +135,14 @@ class OverlayTextInputActivity : ComponentActivity() {
             background = roundedBg(TERRACOTTA.toColorInt(), dp(3.5f))
         }
 
+        val defaultTitle = "文字合成 · $voiceName"
         val titleTv = TextView(this).apply {
-            text = "文字合成 · $voiceName"
+            text = defaultTitle
             setTextColor(INK_MAIN.toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("serif", Typeface.BOLD)
             maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleView = titleTv
@@ -200,6 +202,9 @@ class OverlayTextInputActivity : ComponentActivity() {
                         val content = s?.toString().orEmpty()
                         savedDraft = content
                         charCountView.text = "${content.length} 字"
+                        if (titleView.text != defaultTitle) {
+                            titleView.text = defaultTitle
+                        }
                     }
                 },
             )
@@ -291,6 +296,9 @@ class OverlayTextInputActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(20f).toInt(), dp(8.5f).toInt(), dp(20f).toInt(), dp(8.5f).toInt())
             setOnClickListener {
+                // 每次点击均以最新运行时状态为准，避免输入期间重启引擎后仍被旧布尔值锁死
+                engineRunning = PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
+                syncEngineStateUi()
                 if (!engineRunning) {
                     editText.hint = "请先在主页点击「启动变声引擎」后再合成…"
                     return@setOnClickListener

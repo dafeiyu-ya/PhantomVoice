@@ -292,7 +292,19 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     fun refreshInstalledApps() {
         viewModelScope.launch {
             _appsLoading.value = true
-            _installedApps.value = AppWhitelistProvider.loadSelectableApps(getApplication())
+            val app = getApplication<Application>()
+            val apps = AppWhitelistProvider.loadSelectableApps(app)
+            _installedApps.value = apps
+            // 自动清理已卸载或不再可用的幽灵白名单包名，防止底部徽标虚高且启动报错
+            val curTargets = settings.value.targetPackages
+            if (curTargets.isNotEmpty()) {
+                val validTargets = withContext(Dispatchers.IO) {
+                    AppWhitelistProvider.filterInstalledTargetPackages(app, curTargets)
+                }
+                if (validTargets != curTargets) {
+                    updateSettings { it.copy(targetPackages = validTargets) }
+                }
+            }
             _appsLoading.value = false
         }
     }
@@ -412,84 +424,56 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setTranslationSourceLang(code: String) {
-        val norm = TranslationLanguages.normalizeSource(code)
         updateSettings { cur ->
-            val (nextSource, nextTarget) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-                TranslationLanguages.enforceAst2Pair(norm, cur.translationTargetLang, preferKeepSource = true)
-            } else {
-                val t = if (norm != TranslationLanguages.AUTO && norm == cur.translationTargetLang) {
-                    if (norm == "zh") "en" else "zh"
-                } else {
-                    cur.translationTargetLang
-                }
-                norm to t
-            }
+            val (nextSource, nextTarget) = TranslationLanguages.applySourceChange(
+                newSourceCode = code,
+                currentTargetCode = cur.translationTargetLang,
+                engineType = cur.translationEngine,
+            )
             cur.copy(translationSourceLang = nextSource, translationTargetLang = nextTarget)
         }
     }
 
     fun setTranslationTargetLang(code: String) {
-        val norm = TranslationLanguages.normalizeTarget(code)
         updateSettings { cur ->
-            val (nextSource, nextTarget) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-                TranslationLanguages.enforceAst2Pair(cur.translationSourceLang, norm, preferKeepSource = false)
-            } else {
-                val s = if (cur.translationSourceLang == norm) {
-                    if (norm == "zh") "en" else "zh"
-                } else {
-                    cur.translationSourceLang
-                }
-                s to norm
-            }
+            val (nextSource, nextTarget) = TranslationLanguages.applyTargetChange(
+                currentSourceCode = cur.translationSourceLang,
+                newTargetCode = code,
+                engineType = cur.translationEngine,
+            )
             cur.copy(translationSourceLang = nextSource, translationTargetLang = nextTarget)
         }
     }
 
     fun swapTranslationLanguages() {
         updateSettings { cur ->
-            val (swappedSrc, swappedTgt) = TranslationLanguages.swapPair(
-                cur.translationSourceLang,
-                cur.translationTargetLang,
+            val (nextSrc, nextTgt) = TranslationLanguages.applySwap(
+                currentSourceCode = cur.translationSourceLang,
+                currentTargetCode = cur.translationTargetLang,
+                engineType = cur.translationEngine,
             )
-            val (nextSrc, nextTgt) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-                TranslationLanguages.enforceAst2Pair(swappedSrc, swappedTgt, preferKeepSource = false)
-            } else {
-                swappedSrc to swappedTgt
-            }
             cur.copy(translationSourceLang = nextSrc, translationTargetLang = nextTgt)
         }
     }
 
     fun setRemoteSourceLang(code: String) {
-        val norm = TranslationLanguages.normalizeSource(code)
         updateSettings { cur ->
-            val (nextSource, nextTarget) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-                TranslationLanguages.enforceAst2Pair(norm, cur.remoteTargetLang, preferKeepSource = true)
-            } else {
-                val t = if (norm != TranslationLanguages.AUTO && norm == cur.remoteTargetLang) {
-                    if (norm == "zh") "en" else "zh"
-                } else {
-                    cur.remoteTargetLang
-                }
-                norm to t
-            }
+            val (nextSource, nextTarget) = TranslationLanguages.applySourceChange(
+                newSourceCode = code,
+                currentTargetCode = cur.remoteTargetLang,
+                engineType = cur.translationEngine,
+            )
             cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
         }
     }
 
     fun setRemoteTargetLang(code: String) {
-        val norm = TranslationLanguages.normalizeTarget(code)
         updateSettings { cur ->
-            val (nextSource, nextTarget) = if (cur.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-                TranslationLanguages.enforceAst2Pair(cur.remoteSourceLang, norm, preferKeepSource = false)
-            } else {
-                val s = if (cur.remoteSourceLang != TranslationLanguages.AUTO && cur.remoteSourceLang == norm) {
-                    if (norm == "zh") "en" else "zh"
-                } else {
-                    cur.remoteSourceLang
-                }
-                s to norm
-            }
+            val (nextSource, nextTarget) = TranslationLanguages.applyTargetChange(
+                currentSourceCode = cur.remoteSourceLang,
+                newTargetCode = code,
+                engineType = cur.translationEngine,
+            )
             cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
         }
     }
@@ -592,12 +576,21 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** 切换悬浮字幕拖动解锁（仅引擎运行、听对方与悬浮字幕均开启时允许解锁拖动，防止待命态“解锁空气”）。 */
+    /** 切换悬浮字幕拖动解锁（仅引擎运行、听对方与悬浮字幕均开启且已授悬浮窗权限时允许解锁拖动，防止待命态或无权限时“解锁空气”）。 */
     fun toggleSubtitleTouchLock(): String? {
         val cur = settings.value
         val wantUnlock = cur.subtitleOverlayTouchLocked
-        if (wantUnlock && (runtime.value.runState != EngineRunState.RUNNING || !cur.remoteListenEnabled || !cur.remoteSubtitleOverlayEnabled)) {
-            return "启动实时翻译并开启悬浮字幕后可调整字幕位置"
+        if (wantUnlock) {
+            if (!hasOverlayPermission()) {
+                return "未授予悬浮窗权限，请先在「设置」中开启悬浮窗后再移动字幕"
+            }
+            if (runtime.value.runState != EngineRunState.RUNNING ||
+                cur.sceneMode != SceneMode.TRANSLATE ||
+                !cur.remoteListenEnabled ||
+                !cur.remoteSubtitleOverlayEnabled
+            ) {
+                return "启动实时翻译并开启悬浮字幕后可调整字幕位置"
+            }
         }
         updateSettings { it.copy(subtitleOverlayTouchLocked = !it.subtitleOverlayTouchLocked) }
         return null
@@ -673,19 +666,9 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         VoiceChangerService.cancelRecordClip(getApplication())
     }
 
-    fun synthesizeTextClip(text: String) {
-        if (runtime.value.runState != EngineRunState.RUNNING) return
-        VoiceChangerService.synthesizeTextClip(getApplication(), text)
-    }
-
     fun previewStagedClip() {
         if (runtime.value.runState != EngineRunState.RUNNING) return
         VoiceChangerService.previewStagedClip(getApplication())
-    }
-
-    fun injectStagedClip() {
-        if (runtime.value.runState != EngineRunState.RUNNING) return
-        VoiceChangerService.injectStagedClip(getApplication())
     }
 
     fun rearmStagedClip() {

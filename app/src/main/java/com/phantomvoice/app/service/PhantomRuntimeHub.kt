@@ -45,7 +45,6 @@ data class RuntimeSnapshot(
     val remoteLastError: String = "",
     val remoteSubtitleEventSeq: Long = 0L,
     val statusMessage: String = "未启动",
-    val aecActive: Boolean = false,
     val headsetConnected: Boolean = false,
     val bridgeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
     val telemetry: BridgeTelemetry = BridgeTelemetry(),

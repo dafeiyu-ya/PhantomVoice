@@ -1,6 +1,7 @@
 package com.phantomvoice.app.data
 
 import android.content.Context
+import android.util.Log
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -15,6 +16,7 @@ class SettingsStore(private val context: Context) {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        coerceInputValues = true
     }
     private val settingsKey = stringPreferencesKey("settings_json")
 
@@ -24,6 +26,7 @@ class SettingsStore(private val context: Context) {
             PhantomSettings()
         } else {
             runCatching { json.decodeFromString<PhantomSettings>(raw) }
+                .onFailure { Log.e(TAG, "Failed to decode persisted settings_json; using fallback in memory without wiping disk", it) }
                 .getOrDefault(PhantomSettings())
                 .let(::sanitize)
         }
@@ -33,12 +36,25 @@ class SettingsStore(private val context: Context) {
 
     suspend fun update(transform: (PhantomSettings) -> PhantomSettings) {
         context.phantomDataStore.edit { prefs ->
-            val prev = prefs[settingsKey]?.let {
-                runCatching { json.decodeFromString<PhantomSettings>(it) }.getOrNull()
-            } ?: PhantomSettings()
+            val raw = prefs[settingsKey]
+            val prev = if (raw.isNullOrBlank()) {
+                PhantomSettings()
+            } else {
+                val decoded = runCatching { json.decodeFromString<PhantomSettings>(raw) }
+                    .onFailure { Log.e(TAG, "Refusing to overwrite unreadable settings_json to protect user keys/voices", it) }
+                    .getOrNull()
+                if (decoded == null) {
+                    return@edit
+                }
+                decoded
+            }
             val next = sanitize(transform(prev))
             prefs[settingsKey] = json.encodeToString(PhantomSettings.serializer(), next)
         }
+    }
+
+    private companion object {
+        const val TAG = "PhantomVoice.Store"
     }
 
     private fun sanitize(settings: PhantomSettings): PhantomSettings = settings.copy(

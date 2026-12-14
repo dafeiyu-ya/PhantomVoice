@@ -228,6 +228,7 @@ class PhantomMcpToolExecutor(
             AppWhitelistProvider.loadSelectableApps(context)
         }
         val filtered = allApps.filter { app ->
+            if (app.isProtected) return@filter false
             val selected = app.packageName in settings.targetPackages
             if (selectedOnly && !selected) return@filter false
             if (query.isEmpty()) return@filter true
@@ -307,13 +308,24 @@ class PhantomMcpToolExecutor(
         }
 
         val curState = PhantomRuntimeHub.snapshot.value.runState
-        if (curState == EngineRunState.RUNNING) {
-            settingsStore.update(patchTransform)
-            VoiceChangerService.switchSceneMode(context, updated.sceneMode)
-            VoiceChangerService.switchMode(context, updated.voiceMode)
-            val status = handleGetStatus()
+        if (curState == EngineRunState.YIELDED_FOR_CELLULAR_CALL) {
             return McpToolCallResult(
-                text = "幻声AI 已在运行中，并已应用最新参数。\n${status.text}",
+                text = "当前设备正处于蜂窝通话中，幻声AI 已自动退让以保护正常通话，请挂断电话后再启动。",
+                isError = true,
+            )
+        }
+        if (curState == EngineRunState.RUNNING || curState == EngineRunState.STARTING) {
+            settingsStore.update(patchTransform)
+            if (args.has("scene_mode") && !args.isNull("scene_mode")) {
+                VoiceChangerService.switchSceneMode(context, updated.sceneMode)
+            }
+            if (args.has("voice_mode") && !args.isNull("voice_mode")) {
+                VoiceChangerService.switchMode(context, updated.voiceMode)
+            }
+            val status = handleGetStatus()
+            val stateHint = if (curState == EngineRunState.STARTING) "正在启动中" else "已在运行中"
+            return McpToolCallResult(
+                text = "幻声AI $stateHint，并已应用最新参数。\n${status.text}",
                 structuredContent = status.structuredContent,
             )
         }
@@ -960,28 +972,21 @@ class PhantomMcpToolExecutor(
             }
         }
 
-        // 与 UI 层保持 100% 一致的语种合规归一化（同传 2.0 自动规避 auto/非中英组合；方舟防同语种互译）
-        val (resolvedOutSrc, resolvedOutTgt) = if (nextTrEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-            TranslationLanguages.resolveOutgoingPair(nextSrcLang, nextTgtLang, TranslationEngineType.LIVE_INTERPRET_2)
+        val hasOutSrcArg = args.has("translation_source_lang") && !args.isNull("translation_source_lang")
+        val hasOutTgtArg = args.has("translation_target_lang") && !args.isNull("translation_target_lang")
+        val hasRemSrcArg = args.has("remote_source_lang") && !args.isNull("remote_source_lang")
+        val hasRemTgtArg = args.has("remote_target_lang") && !args.isNull("remote_target_lang")
+
+        // 与 UI / Service 复用同一套语种归一化规则：单独改源语种时优先保留源语种并自动翻转目标语种
+        val (resolvedOutSrc, resolvedOutTgt) = if (hasOutSrcArg && !hasOutTgtArg) {
+            TranslationLanguages.applySourceChange(nextSrcLang, nextTgtLang, nextTrEngine)
         } else {
-            val s = TranslationLanguages.normalizeSource(nextSrcLang)
-            val t = TranslationLanguages.normalizeTarget(nextTgtLang)
-            if (s != TranslationLanguages.AUTO && s == t) {
-                (if (t == "zh") "en" else "zh") to t
-            } else {
-                s to t
-            }
+            TranslationLanguages.applyTargetChange(nextSrcLang, nextTgtLang, nextTrEngine)
         }
-        val (resolvedRemSrc, resolvedRemTgt) = if (nextTrEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-            TranslationLanguages.resolveRemotePair(nextRemoteSrcLang, nextRemoteTgtLang, TranslationEngineType.LIVE_INTERPRET_2)
+        val (resolvedRemSrc, resolvedRemTgt) = if (hasRemSrcArg && !hasRemTgtArg) {
+            TranslationLanguages.applySourceChange(nextRemoteSrcLang, nextRemoteTgtLang, nextTrEngine)
         } else {
-            val s = TranslationLanguages.normalizeSource(nextRemoteSrcLang)
-            val t = TranslationLanguages.normalizeTarget(nextRemoteTgtLang)
-            if (s != TranslationLanguages.AUTO && s == t) {
-                (if (t == "zh") "en" else "zh") to t
-            } else {
-                s to t
-            }
+            TranslationLanguages.applyTargetChange(nextRemoteSrcLang, nextRemoteTgtLang, nextTrEngine)
         }
 
         val addSet = nextTargets - current.targetPackages
