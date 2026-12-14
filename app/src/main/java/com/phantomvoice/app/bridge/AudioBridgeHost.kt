@@ -5,6 +5,7 @@ import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.Process
 import com.phantomvoice.app.data.BridgeBackendMode
+import com.phantomvoice.app.data.DownlinkAudioTrack
 import com.phantomvoice.app.data.ProtectedPackages
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -180,19 +181,23 @@ class AudioBridgeHost private constructor(
             context: Context,
             targetUids: List<Int>,
             backendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
+            remoteCaptureUsages: List<Int> = DownlinkAudioTrack.DEFAULT_USAGES,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
+            val sanitizedUsages = DownlinkAudioTrack.sanitizeUsages(remoteCaptureUsages)
             return when (backendMode) {
                 BridgeBackendMode.ROOT_KSU -> startRootBridge(
                     context = context,
                     targetUids = targetUids,
+                    remoteCaptureUsages = sanitizedUsages,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
                 BridgeBackendMode.SHIZUKU -> startShizukuBridge(
                     context = context,
                     targetUids = targetUids,
+                    remoteCaptureUsages = sanitizedUsages,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
@@ -202,6 +207,7 @@ class AudioBridgeHost private constructor(
         private fun startShizukuBridge(
             context: Context,
             targetUids: List<Int>,
+            remoteCaptureUsages: List<Int>,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -231,6 +237,7 @@ class AudioBridgeHost private constructor(
                     .put("expectedHostUid", Process.myUid())
                     .put("targetUids", JSONArray(safeTargets))
                     .put("forbiddenUids", JSONArray(forbiddenUids.toList()))
+                    .put("remoteCaptureUsages", JSONArray(remoteCaptureUsages))
                     .toString() + "\n"
                 proc.outputStream.write(bootstrap.toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()
@@ -299,6 +306,7 @@ class AudioBridgeHost private constructor(
         private fun startRootBridge(
             context: Context,
             targetUids: List<Int>,
+            remoteCaptureUsages: List<Int>,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -345,6 +353,7 @@ class AudioBridgeHost private constructor(
                     .put("expectedHostUid", Process.myUid())
                     .put("targetUids", JSONArray(safeTargets))
                     .put("forbiddenUids", JSONArray(forbiddenUids.toList()))
+                    .put("remoteCaptureUsages", JSONArray(remoteCaptureUsages))
                     .toString() + "\n"
                 proc.outputStream.write(bootstrap.toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()

@@ -25,6 +25,55 @@ fun SceneMode.isLiveStreaming(): Boolean =
     this == SceneMode.REALTIME_CHAT || this == SceneMode.TRANSLATE
 
 @Serializable
+enum class DownlinkAudioTrack(
+    val audioUsage: Int,
+    val label: String,
+    val subtitle: String,
+) {
+    /** Android AudioAttributes.USAGE_VOICE_COMMUNICATION (2) */
+    VOICE_COMMUNICATION(
+        audioUsage = 2,
+        label = "通话语音",
+        subtitle = "微信、QQ、Telegram、Discord 等常规语音通话",
+    ),
+    /** Android AudioAttributes.USAGE_MEDIA (1) */
+    MEDIA(
+        audioUsage = 1,
+        label = "媒体影音",
+        subtitle = "王者荣耀等游戏内置语音、语音条与视频音频",
+    ),
+    /** Android AudioAttributes.USAGE_GAME (14) */
+    GAME(
+        audioUsage = 14,
+        label = "游戏音效",
+        subtitle = "游戏台词、播报与打斗声（默认过滤，小众游戏不出字幕时再开）",
+    ),
+    /** Android AudioAttributes.USAGE_UNKNOWN (0) */
+    UNKNOWN(
+        audioUsage = 0,
+        label = "未分类音轨",
+        subtitle = "部分原生音频引擎未声明用途时的默认输出",
+    ),
+    ;
+
+    companion object {
+        val DEFAULT_SET: Set<DownlinkAudioTrack> = setOf(
+            VOICE_COMMUNICATION,
+            MEDIA,
+            UNKNOWN,
+        )
+
+        val DEFAULT_USAGES: List<Int> = DEFAULT_SET.map { it.audioUsage }
+
+        fun sanitizeUsages(rawUsages: Collection<Int>): List<Int> {
+            val allowed = entries.map { it.audioUsage }.toSet()
+            val valid = rawUsages.filter { it in allowed }.distinct()
+            return valid.ifEmpty { DEFAULT_USAGES }
+        }
+    }
+}
+
+@Serializable
 enum class VoiceMode {
     /** AI 实时变声（豆包流式 ASR → 双向流式 TTS → r_submix） */
     AI_CHANGE,
@@ -167,6 +216,8 @@ data class PhantomSettings(
     val subtitleOverlayTouchLocked: Boolean = true,
     /** 实时翻译单人双机自测（半双工对讲态：默认闭麦听对方、按住我发言防空气串音与循环互译，停机或切场景自动关闭）。 */
     val translateSelfTestEnabled: Boolean = false,
+    /** 下行字幕拾音轨多选（默认通话 + 媒体 + 未分类，主动过滤游戏引擎音效；至少保留 1 轨）。 */
+    val remoteCaptureTracks: Set<DownlinkAudioTrack> = DownlinkAudioTrack.DEFAULT_SET,
 ) {
     companion object {
         const val DEFAULT_MCP_PORT = 18765
@@ -198,6 +249,22 @@ data class PhantomSettings(
     fun isActiveTranslationConfigured(): Boolean = when (translationEngine) {
         TranslationEngineType.ARK_SEED_TRANSLATION -> arkTranslation.isConfigured()
         TranslationEngineType.LIVE_INTERPRET_2 -> effectiveLiveInterpret2Config().isConfigured()
+    }
+
+    /** 解析生效的下行拾音轨集合（若持久化数据意外为空，安全回落至默认 3 轨）。 */
+    fun effectiveRemoteCaptureTracks(): Set<DownlinkAudioTrack> =
+        remoteCaptureTracks.ifEmpty { DownlinkAudioTrack.DEFAULT_SET }
+
+    /** 切换单条下行拾音轨；至少保留 1 条已选轨，避免音频桥下行采集规则为空。 */
+    fun toggleRemoteCaptureTrack(track: DownlinkAudioTrack): PhantomSettings {
+        val current = effectiveRemoteCaptureTracks()
+        val next = if (track in current) {
+            if (current.size <= 1) return this
+            current - track
+        } else {
+            current + track
+        }
+        return copy(remoteCaptureTracks = next)
     }
 }
 

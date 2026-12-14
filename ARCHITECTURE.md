@@ -81,7 +81,7 @@ com.phantomvoice.app
    - 当目标 App 打开麦克风录音时，系统 AudioFlinger 自动将其输入路由到本虚拟轨，子进程持续将合成的 48kHz 立体声 PCM16（空闲期输出 -78 dBFS 舒适底噪）注入其中。
 2. **下行白名单播放内录轨（`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER`）**：
    - 仅在「实时翻译」且开启「听对方」时动态激活；
-   - 始终以 `ROUTE_FLAG_LOOP_BACK_AND_RENDER` 只读捕获白名单目标应用的通话 / 媒体 / 未分类下行音轨（主动排除 `USAGE_GAME` 游戏引擎音轨，避免游戏英雄台词、系统播报与打斗音效污染字幕），100% 保留对方原声与游戏脚步声无损直出，同时抽样为 16kHz 单声道回传宿主送入极速纯字幕下行链路（同传 2.0 固定 `s2t` 纯字幕，方舟纯文字转译，零下行语音合成开销与延迟）。
+   - 始终以 `ROUTE_FLAG_LOOP_BACK_AND_RENDER` 只读捕获白名单目标应用的下行音轨，默认捕获通话 / 媒体 / 未分类 3 轨（主动排除 `USAGE_GAME` 游戏引擎音轨，避免英雄台词、系统播报与打斗音效污染字幕），同时支持在「设置 → 声学与收音」中自由多选全部 4 条 Android 标准下行轨并运行中平滑热重载；100% 保留对方原声与游戏脚步声无损直出，同时抽样为 16kHz 单声道回传宿主送入极速纯字幕下行链路（同传 2.0 固定 `s2t` 纯字幕，方舟纯文字转译，零下行语音合成开销与延迟）。
 3. **系统事件感知、真实就绪与自动退让**：
    - 子进程仅在注入轨与必要物理麦就绪后才上报 `state="running"`，宿主同步使用取消安全的资源交接（防启动途中取消泄漏孤儿进程）；
    - 通过 `AudioRecordingCallback` 实时感知白名单目标应用开录/停录及同时开麦数量（驱动「录音发送」自动灌注、提前松手即时中止与多目标同时开麦防串台）；
@@ -149,7 +149,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    APP["白名单目标 App 下行播放音频"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER（排除 USAGE_GAME）\n原声与脚步声无损直出"]
+    APP["白名单目标 App 下行播放音频"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER（4 轨可配，默认排除 USAGE_GAME）\n原声与脚步声无损直出"]
     CAP -->|"48k → 16kHz 回传"| REM["RemoteTranslationPipeline"]
     REM -->|"引擎 A：方舟"| R1["豆包 ASR（中英流式 / 非中英多语路由）\n→ 方舟翻译 → 译给我看语种"]
     REM -->|"引擎 B：同传 2.0"| R2["同声传译 2.0（固定 s2t 极速纯字幕）"]

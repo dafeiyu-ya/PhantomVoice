@@ -111,6 +111,32 @@ object AudioBridgeChildMain {
                 throw IllegalArgumentException("No valid whitelisted target UIDs")
             }
 
+            val allowedUsages = setOf(
+                AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                AudioAttributes.USAGE_MEDIA,
+                AudioAttributes.USAGE_GAME,
+                AudioAttributes.USAGE_UNKNOWN,
+            )
+            val parsedUsages = LinkedHashSet<Int>()
+            val usagesArr = cfg.optJSONArray("remoteCaptureUsages")
+            if (usagesArr != null) {
+                for (i in 0 until usagesArr.length()) {
+                    val u = usagesArr.optInt(i, -1)
+                    if (u in allowedUsages) {
+                        parsedUsages.add(u)
+                    }
+                }
+            }
+            val remoteCaptureUsages = if (parsedUsages.isNotEmpty()) {
+                parsedUsages.toList()
+            } else {
+                listOf(
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                    AudioAttributes.USAGE_MEDIA,
+                    AudioAttributes.USAGE_UNKNOWN,
+                )
+            }
+
             runBridge(
                 rawStdin = rawStdin,
                 rawStdout = rawStdout,
@@ -119,6 +145,7 @@ object AudioBridgeChildMain {
                 authToken = authToken,
                 expectedHostUid = expectedHostUid,
                 targetUids = targetUids,
+                remoteCaptureUsages = remoteCaptureUsages,
                 captureMicInChild = captureMicInChild,
             )
         } catch (t: Throwable) {
@@ -165,6 +192,7 @@ object AudioBridgeChildMain {
         authToken: String,
         expectedHostUid: Int,
         targetUids: List<Int>,
+        remoteCaptureUsages: List<Int>,
         captureMicInChild: Boolean,
     ) {
         val myUid = Process.myUid()
@@ -296,7 +324,7 @@ object AudioBridgeChildMain {
         // 4. 注册白名单 AudioPolicy（r_submix 环回注入，零 Hook）
         val policyHandleRef = AtomicReference(
             try {
-                registerWhitelistAudioPolicy(ctx, audioManager, targetUids)
+                registerWhitelistAudioPolicy(ctx, audioManager, targetUids, remoteCaptureUsages)
             } catch (t: Throwable) {
                 if (a11yApplied.getAndSet(false)) {
                     setA11yConcurrencyBoost(ctx, a11yTargetUid, enable = false)
@@ -995,6 +1023,7 @@ object AudioBridgeChildMain {
         ctx: Context,
         am: AudioManager,
         targetUids: List<Int>,
+        remoteCaptureUsages: List<Int>,
     ): PolicyHandle {
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -1057,7 +1086,7 @@ object AudioBridgeChildMain {
         val injectorMix = mixBuilderCls.getMethod("build").invoke(injMixBuilder)!!
 
         // Mix 2（只读回环）：白名单目标应用播放音轨统一走 LOOP_BACK_AND_RENDER，
-        // 仅捕获通话/媒体/未分类轨（主动排除 USAGE_GAME 游戏引擎音轨，过滤英雄台词、系统播报与打斗音效污染字幕与空耗识别），
+        // 按用户配置的下行拾音轨过滤（默认通话/媒体/未分类，排除 USAGE_GAME），
         // 100% 保留对方原声与游戏脚步声无损直出。
         val allUsageCaptureMix = runCatching {
             val capRuleBuilder = ruleBuilderCls.getConstructor().newInstance()
@@ -1067,11 +1096,13 @@ object AudioBridgeChildMain {
                 ruleBuilderCls.getMethod("voiceCommunicationCaptureAllowed", Boolean::class.javaPrimitiveType)
                     .invoke(capRuleBuilder, true)
             }
-            val captureUsages = intArrayOf(
-                AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                AudioAttributes.USAGE_MEDIA,
-                AudioAttributes.USAGE_UNKNOWN,
-            )
+            val captureUsages = remoteCaptureUsages.ifEmpty {
+                listOf(
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                    AudioAttributes.USAGE_MEDIA,
+                    AudioAttributes.USAGE_UNKNOWN,
+                )
+            }
             for (usage in captureUsages) {
                 val attr = AudioAttributes.Builder().setUsage(usage).build()
                 addRuleMethod.invoke(capRuleBuilder, attr, ruleMatchUsage)

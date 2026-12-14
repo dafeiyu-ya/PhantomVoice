@@ -1249,4 +1249,56 @@ class PhantomVoiceUnitTest {
         val selfTestHidden = selfTestOn.copy(remoteSubtitleOverlayEnabled = false, subtitleOverlayTouchLocked = true)
         assertEquals(Triple(true, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(selfTestHidden))
     }
+
+    @Test
+    fun downlinkAudioTracksDefaultToggleAndSanitize() {
+        val defaults = PhantomSettings()
+        // 默认开启通话 + 媒体 + 未分类，主动过滤游戏音效
+        assertEquals(
+            setOf(
+                com.phantomvoice.app.data.DownlinkAudioTrack.VOICE_COMMUNICATION,
+                com.phantomvoice.app.data.DownlinkAudioTrack.MEDIA,
+                com.phantomvoice.app.data.DownlinkAudioTrack.UNKNOWN,
+            ),
+            defaults.effectiveRemoteCaptureTracks(),
+        )
+        // Android AOSP AudioAttributes.USAGE_* 常量核对
+        assertEquals(2, com.phantomvoice.app.data.DownlinkAudioTrack.VOICE_COMMUNICATION.audioUsage)
+        assertEquals(1, com.phantomvoice.app.data.DownlinkAudioTrack.MEDIA.audioUsage)
+        assertEquals(14, com.phantomvoice.app.data.DownlinkAudioTrack.GAME.audioUsage)
+        assertEquals(0, com.phantomvoice.app.data.DownlinkAudioTrack.UNKNOWN.audioUsage)
+
+        // 支持开启游戏音轨（兼容特殊游戏）与取消勾选其他轨，但至少保留 1 轨
+        val withGame = defaults.toggleRemoteCaptureTrack(com.phantomvoice.app.data.DownlinkAudioTrack.GAME)
+        assertEquals(4, withGame.effectiveRemoteCaptureTracks().size)
+
+        val onlyVoice = defaults
+            .toggleRemoteCaptureTrack(com.phantomvoice.app.data.DownlinkAudioTrack.MEDIA)
+            .toggleRemoteCaptureTrack(com.phantomvoice.app.data.DownlinkAudioTrack.UNKNOWN)
+        assertEquals(
+            setOf(com.phantomvoice.app.data.DownlinkAudioTrack.VOICE_COMMUNICATION),
+            onlyVoice.effectiveRemoteCaptureTracks(),
+        )
+        // 尝试取消最后 1 轨时必须保持不变
+        val stillOnlyVoice = onlyVoice.toggleRemoteCaptureTrack(com.phantomvoice.app.data.DownlinkAudioTrack.VOICE_COMMUNICATION)
+        assertEquals(
+            setOf(com.phantomvoice.app.data.DownlinkAudioTrack.VOICE_COMMUNICATION),
+            stillOnlyVoice.effectiveRemoteCaptureTracks(),
+        )
+
+        // 空集合安全回退默认值，sanitizeUsages 过滤非法常量
+        val emptyCorrupted = PhantomSettings(remoteCaptureTracks = emptySet())
+        assertEquals(
+            com.phantomvoice.app.data.DownlinkAudioTrack.DEFAULT_SET,
+            emptyCorrupted.effectiveRemoteCaptureTracks(),
+        )
+        assertEquals(
+            listOf(2, 14),
+            com.phantomvoice.app.data.DownlinkAudioTrack.sanitizeUsages(listOf(2, 999, 14, 2, -1)),
+        )
+        assertEquals(
+            com.phantomvoice.app.data.DownlinkAudioTrack.DEFAULT_USAGES,
+            com.phantomvoice.app.data.DownlinkAudioTrack.sanitizeUsages(listOf(99, -5)),
+        )
+    }
 }

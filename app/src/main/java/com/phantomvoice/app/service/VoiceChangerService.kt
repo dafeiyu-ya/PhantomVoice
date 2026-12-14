@@ -31,6 +31,7 @@ import com.phantomvoice.app.bridge.BridgeTelemetry
 import com.phantomvoice.app.data.AppWhitelistProvider
 import com.phantomvoice.app.data.BridgeBackendMode
 import com.phantomvoice.app.data.DoubaoVoicePresets
+import com.phantomvoice.app.data.DownlinkAudioTrack
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.SettingsStore
@@ -104,6 +105,9 @@ class VoiceChangerService : Service() {
 
     @Volatile
     private var activeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU
+
+    @Volatile
+    private var activeRemoteCaptureTracks: Set<DownlinkAudioTrack> = DownlinkAudioTrack.DEFAULT_SET
 
     @Volatile
     private var lastNotificationKey: String = ""
@@ -231,16 +235,18 @@ class VoiceChangerService : Service() {
                 if (bridgeHost != null && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
                     syncFloatingOverlayVisibility()
                 }
-                // 若运行中用户变更白名单或切换 Root/Shizuku 后端，350ms 防抖合并后平滑重启一次音频桥
+                // 若运行中用户变更白名单、下行拾音轨或切换 Root/Shizuku 后端，350ms 防抖合并后平滑重启一次音频桥
                 if (bridgeHost != null && !yieldedForCall &&
                     (settings.targetPackages != activeTargetSignature ||
-                        settings.bridgeBackendMode != activeBackendMode)
+                        settings.bridgeBackendMode != activeBackendMode ||
+                        settings.effectiveRemoteCaptureTracks() != activeRemoteCaptureTracks)
                 ) {
                     delay(350)
                     val latestAfterDelay = settingsState.value
                     if (bridgeHost != null && !yieldedForCall &&
                         (latestAfterDelay.targetPackages != activeTargetSignature ||
-                            latestAfterDelay.bridgeBackendMode != activeBackendMode)
+                            latestAfterDelay.bridgeBackendMode != activeBackendMode ||
+                            latestAfterDelay.effectiveRemoteCaptureTracks() != activeRemoteCaptureTracks)
                     ) {
                         launchBridgeAndPipeline(latestAfterDelay)
                     }
@@ -767,6 +773,8 @@ class VoiceChangerService : Service() {
 
             activeTargetSignature = settings.targetPackages
             activeBackendMode = settings.bridgeBackendMode
+            val resolvedCaptureTracks = settings.effectiveRemoteCaptureTracks()
+            activeRemoteCaptureTracks = resolvedCaptureTracks
             val backendLabel = if (settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU) "Shizuku 免 Root" else "Root"
             PhantomRuntimeHub.update {
                 it.copy(
@@ -801,6 +809,7 @@ class VoiceChangerService : Service() {
                             context = applicationContext,
                             targetUids = uids,
                             backendMode = settings.bridgeBackendMode,
+                            remoteCaptureUsages = resolvedCaptureTracks.map { it.audioUsage },
                             onCellularCallYield = {
                                 mainHandler.post {
                                     if (myGen == launchGeneration) enterCallYieldState()

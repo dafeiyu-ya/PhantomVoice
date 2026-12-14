@@ -38,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Email
@@ -92,6 +93,7 @@ import com.phantomvoice.app.bridge.ShizukuAvailability
 import com.phantomvoice.app.bridge.ShizukuStatus
 import com.phantomvoice.app.data.ArkTranslationConfig
 import com.phantomvoice.app.data.BridgeBackendMode
+import com.phantomvoice.app.data.DownlinkAudioTrack
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.mcp.McpRuntimeSnapshot
 import com.phantomvoice.app.service.EngineRunState
@@ -494,6 +496,7 @@ internal fun SettingsTab(
                 1 -> "标准"
                 else -> "从容"
             }
+            val selectedTracks = settings.effectiveRemoteCaptureTracks()
             val engineRunning = runtime.runState == EngineRunState.RUNNING
             val micTriggeredNow = engineRunning &&
                 (runtime.metrics.vadSpeaking || runtime.telemetry.micRms >= settings.vadRmsThreshold)
@@ -539,9 +542,9 @@ internal fun SettingsTab(
                             )
                             Text(
                                 text = if (acousticsExpanded) {
-                                    "默认已适配大多数场景，可按环境噪音与语速微调"
+                                    "默认已适配大多数场景，可按环境噪音、语速与下行拾音轨微调"
                                 } else {
-                                    "${micEnvLabel}收音 · ${paceLabel}节奏 · 点击微调"
+                                    "${micEnvLabel}收音 · ${paceLabel}节奏 · ${selectedTracks.size}轨拾音"
                                 },
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
@@ -751,6 +754,142 @@ internal fun SettingsTab(
                                 checked = settings.realtimeIncrementalEnabled,
                                 onCheckedChange = { on -> onUpdate { it.copy(realtimeIncrementalEnabled = on) } },
                                 colors = warmSwitchColors(),
+                            )
+                        }
+
+                        HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
+
+                        // 4. 对方字幕下行拾音轨（4 条 Android 通用音轨自由多选，默认排除游戏音效）
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("对方字幕拾音轨", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                if (selectedTracks != DownlinkAudioTrack.DEFAULT_SET) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(PaperLinen)
+                                            .border(0.6.dp, Hairline, RoundedCornerShape(10.dp))
+                                            .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.75f) {
+                                                onUpdate { it.copy(remoteCaptureTracks = DownlinkAudioTrack.DEFAULT_SET) }
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    ) {
+                                        Text(
+                                            text = "恢复默认",
+                                            color = Terracotta,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "已选 ${selectedTracks.size}/4 轨",
+                                        color = InkFaint,
+                                        fontSize = 11.5.sp,
+                                    )
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                DownlinkAudioTrack.entries.forEach { track ->
+                                    val checked = track in selectedTracks
+                                    val isLastRemaining = checked && selectedTracks.size <= 1
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(11.dp))
+                                            .background(if (checked) TerracottaSoft.copy(alpha = 0.55f) else PaperLinen)
+                                            .border(
+                                                width = 0.65.dp,
+                                                color = if (checked) Terracotta.copy(alpha = 0.42f) else Hairline,
+                                                shape = RoundedCornerShape(11.dp),
+                                            )
+                                            .warmTapClickable(
+                                                enabled = !isLastRemaining,
+                                                pressedScale = 0.985f,
+                                                pressedAlpha = 0.78f,
+                                            ) {
+                                                onUpdate { it.toggleRemoteCaptureTrack(track) }
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(end = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    text = track.label,
+                                                    color = if (checked) InkMain else InkSub,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
+                                                )
+                                                if (isLastRemaining) {
+                                                    Text(
+                                                        text = "至少留 1 轨",
+                                                        color = InkFaint,
+                                                        fontSize = 10.5.sp,
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = track.subtitle,
+                                                color = InkFaint,
+                                                fontSize = 11.sp,
+                                                lineHeight = 15.sp,
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    when {
+                                                        isLastRemaining -> Terracotta.copy(alpha = 0.55f)
+                                                        checked -> Terracotta
+                                                        else -> PaperSheet
+                                                    },
+                                                )
+                                                .border(
+                                                    width = 0.8.dp,
+                                                    color = if (checked) Color.Transparent else Hairline,
+                                                    shape = CircleShape,
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (checked) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = PaperSheet,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = if (engineRunning) {
+                                    "勾选后会捕获对应音轨生成对方字幕；运行中调整将自动平滑重建音频桥生效"
+                                } else {
+                                    "勾选后会捕获对应音轨生成对方字幕；取消勾选即可过滤该类声音"
+                                },
+                                color = InkFaint,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
                             )
                         }
                     }
