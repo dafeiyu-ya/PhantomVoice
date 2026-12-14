@@ -25,7 +25,7 @@ com.phantomvoice.app
 │   └── PcmResampler.kt                        # 16k/24k ↔ 48kHz 线性插值重采样与下抽取
 ├── engine/                                    # 音频处理核心流水线与声学安全保护
 │   ├── VoiceChangerPipeline.kt                # 三场景状态机（实时对话 / 实时翻译 / 录音发送）
-│   ├── RemoteTranslationPipeline.kt           # 白名单下行内录 → 外语实时翻译 → 字幕 / 可选播报
+│   ├── RemoteTranslationPipeline.kt           # 白名单下行只读内录 → 外语实时翻译 → 悬浮双语字幕
 │   ├── HostMicCapture.kt                      # Root 模式宿主物理麦克风 16kHz 采集
 │   ├── LocalAudioPlayers.kt                   # SmoothPreviewPlayer（试听）与 LocalMonitorPlayer（耳返）
 │   └── HeadsetAudioGuard.kt                   # 耳机连接感知与外放防回声硬保护
@@ -79,11 +79,9 @@ com.phantomvoice.app
 1. **上行虚拟麦克风轨（`MIX_ROLE_INJECTOR` + `ROUTE_FLAG_LOOP_BACK`）**：
    - 规则限定 `RULE_MATCH_UID` 仅匹配用户勾选的第三方应用 UID（硬排除 `< 10000` 系统进程、本应用与隔离应用）；
    - 当目标 App 打开麦克风录音时，系统 AudioFlinger 自动将其输入路由到本虚拟轨，子进程持续将合成的 48kHz 立体声 PCM16（空闲期输出 -78 dBFS 舒适底噪）注入其中。
-2. **下行白名单播放内录轨（`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER` / 可选通话纯回环）**：
+2. **下行白名单播放内录轨（`MIX_ROLE_PLAYERS` + `ROUTE_FLAG_LOOP_BACK_AND_RENDER`）**：
    - 仅在「实时翻译」且开启「听对方」时动态激活；
-   - 默认以 `LOOP_BACK_AND_RENDER` 捕获白名单目标应用的全部 4 类下行音轨（通话/游戏/媒体/未知）并保持原声正常渲染；若用户在佩戴耳机且配置完整译文密钥时开启「翻译对方声音」，音频桥底层将「译文播报捕获」与「消通话原声」彻底解耦，在单条 `AudioPolicy` 内并发挂载双路下行捕获：
-     - **Mix 2A（通话纯回环）**：仅匹配 `USAGE_VOICE_COMMUNICATION` 并采用纯 `ROUTE_FLAG_LOOP_BACK`，自动消除微信/QQ/Discord 等通话原声防叠音；
-     - **Mix 2B（游戏/媒体只读回环）**：匹配 `USAGE_GAME` / `USAGE_MEDIA` / `USAGE_UNKNOWN` 并采用 `ROUTE_FLAG_LOOP_BACK_AND_RENDER`，完整保留王者荣耀等游戏的音效与原声，同时照常捕获走媒体/游戏轨输出的队友语音；两路经 `DualCaptureSourceArbitrator` 按 1× 节拍仲裁送入下行翻译链路，若个别 ROM 不支持 3 轨并发则自动安全回退全 4 轨只读捕获（绝不牺牲游戏捕获）；子进程通过 `remoteOriginalMuted` 回报真实策略状态，若内录轨初始化/运行期失效、本地播放器连续写入异常或下行译文连续失败 2 次，自动降级恢复对方原声防持续失声。
+   - 始终以 `ROUTE_FLAG_LOOP_BACK_AND_RENDER` 只读捕获白名单目标应用的通话 / 媒体 / 未分类下行音轨（主动排除 `USAGE_GAME` 游戏引擎音轨，避免游戏英雄台词、系统播报与打斗音效污染字幕），100% 保留对方原声与游戏脚步声无损直出，同时抽样为 16kHz 单声道回传宿主送入极速纯字幕下行链路（同传 2.0 固定 `s2t` 纯字幕，方舟纯文字转译，零下行语音合成开销与延迟）。
 3. **系统事件感知、真实就绪与自动退让**：
    - 子进程仅在注入轨与必要物理麦就绪后才上报 `state="running"`，宿主同步使用取消安全的资源交接（防启动途中取消泄漏孤儿进程）；
    - 通过 `AudioRecordingCallback` 实时感知白名单目标应用开录/停录及同时开麦数量（驱动「录音发送」自动灌注、提前松手即时中止与多目标同时开麦防串台）；
@@ -151,18 +149,16 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    APP["白名单目标 App 下行播放音频"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER\n原声照常外放/入耳"]
+    APP["白名单目标 App 下行播放音频"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER（排除 USAGE_GAME）\n原声与脚步声无损直出"]
     CAP -->|"48k → 16kHz 回传"| REM["RemoteTranslationPipeline"]
     REM -->|"引擎 A：方舟"| R1["豆包 ASR（中英流式 / 非中英多语路由）\n→ 方舟翻译 → 译给我看语种"]
-    REM -->|"引擎 B：同传 2.0"| R2["同声传译 2.0（仅字幕 s2t / 播报 s2s）"]
+    REM -->|"引擎 B：同传 2.0"| R2["同声传译 2.0（固定 s2t 极速纯字幕）"]
     R1 --> SUB["SubtitleOverlayController\n点击穿透双语字幕条"]
     R2 --> SUB
-    R1 -. "可选（仅连耳机开启）" .-> SPK["豆包 TTS 3.0 耳机轻播报\n+ 350ms 尾音回声门控"]
-    R2 -. "可选（s2s 直出音频）" .-> SPK
 ```
 
 ### 3.3 声学安全保护与并发事务保障
-- **实际音轨路由硬保护（`HeadsetAudioGuard` + `LocalMonitorPlayer`）**：实时对话与实时翻译场景仅在检测到耳机输出时允许开启耳返或对方译文播报；`LocalMonitorPlayer` 使用块级代次队列（`TaggedAudioChunk`）与非阻塞静音保活，彻底杜绝 `flush()` 并发死锁、残留旧块写出或新首块被吞；挂载 `AudioRouting.OnRoutingChangedListener` 实时校验 `AudioTrack.routedDevice`，一旦实际路由回落到内置扬声器/听筒立即熔断清缓存并回写状态；耳机拔出经 800ms 防抖确认后自动强制关闭并同步持久化。
+- **实际音轨路由硬保护（`HeadsetAudioGuard` + `LocalMonitorPlayer`）**：实时对话与实时翻译场景仅在检测到耳机输出时允许开启耳返；`LocalMonitorPlayer` 使用块级代次队列（`TaggedAudioChunk`）与非阻塞静音保活，彻底杜绝 `flush()` 并发死锁、残留旧块写出或新首块被吞；挂载 `AudioRouting.OnRoutingChangedListener` 实时校验 `AudioTrack.routedDevice`，一旦实际路由回落到内置扬声器/听筒立即熔断清缓存并回写状态；耳机拔出经 800ms 防抖确认后自动强制关闭耳返并同步持久化。
 - **录音发送事务一致性**：新录制或文字合成请求在本地校验前先同步撤销旧稿 `READY` 自动待发资格；识别链路通过 `AsrEndReason` 严格校验收到服务端 `isFinal` 终包后才允许自动转正待发；所有提交、清空与再备操作均受 `activeStagedOwnerSeq` 事务所有权临界区保护，并区分自然灌完与保留旧稿状态。
 - **双向翻译同代保序与多语种协议**：12 个非中英语种在 `bigmodel_nostream` 首包显式携带官方 `audio.language`；上下行管线均具备同配置代次 `turnSeq` 有界保序门控（默认 `1800ms` 上限），防止网络抖动导致倒序播报或原译字幕错配；切换方舟语种时立即取消在途 OkHttp 请求，避免旧请求阻塞新句；悬浮字幕按真实字幕事件序号驱动 10s 自动淡出，新错误优先显示不被旧译文遮挡。
 - **录音发送外放耳返**：灌注音频直接走 `r_submix` 虚拟轨且严格隔离真实麦克风透传，外放与耳机全状态允许安全耳返监听。
@@ -202,4 +198,4 @@ flowchart LR
   - 运行态遥测、耳机状态、字幕与引擎状态由 `PhantomRuntimeHub` 聚合为不可变 `RuntimeSnapshot`，同步驱动 Compose 主界面、悬浮球与双语字幕条。
 - **三页保活与焦点管理**：
   - `MainScreen` 采用三页保活 + `graphicsLayer` 满帧切换，配合 `MainActivity` 的 `adjustResize|stateAlwaysHidden`、`ON_STOP` / 切页 / 滑动 / 关抽屉统一失焦收键盘与 `imePadding()`，确保输入体验连贯利落。
-- **测试覆盖**：`app/src/test` 包含 **86 项**单元测试与集成回归用例（85 项离线确定性运行 + 1 项按环境变量触发的实网云端延迟冒烟测试），覆盖二进制协议负向边界、双路下行内录源仲裁（通话纯回环优先 + 游戏媒体轨无缝兜底）、Shizuku 进程存活 Binder 异常兼容、流式起播防断粮与后句晚到 2.5s 轮询止损、双机自测半双工门控（含原声直通门控、松手不依赖新帧即时收尾、热开自测切断旧回合、轻声短句不受回声尾窗阻塞及拔耳机统一停播）、语音条事务所有权与目标应用 UID 绑定（本地校验解除旧稿、ASR 缺终包拒绝自动待发、晚提交隔离、多目标 2→1 与跨应用切换/手动停止解除自动待发、闭麦解除自动待发、清稿联动清字幕与 MCP 专属 `requestToken` 隔离取消）、录音发送真麦隔离、上下行跨语种与同代保序及同会话多句清旧译文、方舟可取消请求与 TTL 回退、12 语种 ASR `audio.language` 载荷校验、同传 2.0 `auto→zh/en`、播放器块级代次 `flush` 与输出故障回执触发自动恢复原声、耳机实际路由守卫、悬浮球反向动画连续性、诊断状态细分与字幕错误优先展示及 MCP `Origin`/鉴权/歧义移除/回执/溢出防护。
+- **测试覆盖**：`app/src/test` 包含 **82 项**单元测试与集成回归用例（81 项离线确定性运行 + 1 项按环境变量触发的实网云端延迟冒烟测试），覆盖二进制协议负向边界、Shizuku 进程存活 Binder 异常兼容、流式起播防断粮与后句晚到 2.5s 轮询止损、双机自测半双工门控（含原声直通门控、松手不依赖新帧即时收尾、热开自测切断旧回合、轻声短句不受回声尾窗阻塞）、语音条事务所有权与目标应用 UID 绑定（本地校验解除旧稿、ASR 缺终包拒绝自动待发、晚提交隔离、多目标 2→1 与跨应用切换/手动停止解除自动待发、闭麦解除自动待发、清稿联动清字幕与 MCP 专属 `requestToken` 隔离取消）、录音发送真麦隔离、上下行跨语种与同代保序及同会话多句清旧译文、方舟可取消请求与 TTL 回退、12 语种 ASR `audio.language` 载荷校验、同传 2.0 `auto→zh/en` 及下行固定 `s2t` 纯字幕、播放器块级代次 `flush` 边界、耳机耳返路由守卫、悬浮球反向动画连续性、诊断状态细分与字幕错误优先展示及 MCP `Origin`/鉴权/歧义移除/回执/溢出防护。

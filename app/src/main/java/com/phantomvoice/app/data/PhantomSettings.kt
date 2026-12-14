@@ -153,18 +153,14 @@ data class PhantomSettings(
     val translationSourceLang: String = "zh",
     /** 实时翻译目标语种代码（如 "en" / "ja" / "ko" / "zh"）。 */
     val translationTargetLang: String = "en",
-    /** 实时翻译二期：开启白名单 App 播放回环内录，将对方外语实时译为悬浮双语字幕（默认关闭）。 */
+    /** 实时翻译二期：开启白名单 App 播放回环内录，保留对方原声并实时输出悬浮双语字幕（默认关闭）。 */
     val remoteListenEnabled: Boolean = false,
-    /** 是否在屏幕上显示听对方悬浮双语字幕条（默认开启；关闭后不弹悬浮字幕，可纯靠耳机播报或抽屉查看）。 */
+    /** 是否在屏幕上显示听对方悬浮双语字幕条（默认开启；关闭后不弹悬浮字幕，可在抽屉内查看译文）。 */
     val remoteSubtitleOverlayEnabled: Boolean = true,
     /** 听对方字幕的源语种（方舟支持 "auto" 多语自动识别，同传 2.0 自动回落具体语种如 "en"）。 */
     val remoteSourceLang: String = "auto",
     /** 听对方字幕的译出目标语种（默认译为中文 "zh" 供自己阅读）。 */
     val remoteTargetLang: String = "zh",
-    /** 实时翻译二期：接收对方语音时是否额外合成中文语音播报到耳机（默认关闭，免合成直出字幕不挡脚步声）。 */
-    val remoteSpeakTranslation: Boolean = false,
-    /** 可选：开启耳机语音播报对方译文时，屏蔽白名单通话轨（USAGE_VOICE_COMMUNICATION）对方原声以防叠音（默认关闭）。 */
-    val remoteMuteOriginalVoice: Boolean = false,
     /** 底层音频桥授权后端：Root（KernelSU）或免 Root Shizuku。 */
     val bridgeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
     /** 悬浮双语字幕条默认点击穿透不挡游戏操作，设为 false 可临时拖动调整字幕位置。 */

@@ -7,15 +7,15 @@ import com.phantomvoice.app.data.SceneMode
 
 /**
  * 耳机连接检测与外放防回声硬保护策略（单一事实来源）：
- * - 实时对话 / 实时翻译：未连接耳机时硬禁止开启「耳返」与「翻译对方声音」，杜绝外放串麦啸叫/循环互译；
- * - 录音发送：灌注走虚拟声卡且不采物理麦，外放开耳返完全安全无回声，任何状态均允许开启耳返。
+ * - 实时对话 / 实时翻译：未连接耳机时硬禁止开启「耳返」，杜绝外放串麦啸叫；
+ * - 录音发送：灌注走虚拟声卡且不采物理麦，外放开耳返完全安全无回声，任何状态均允许开启耳返；
+ * - 实时翻译下行（听对方）始终保留对方原声无损直出并仅展示极速悬浮双语字幕，不合成外放语音，零耳机门槛。
  */
 object HeadsetAudioGuard {
 
     const val TIP_MONITOR_NEEDS_HEADSET = "变声发给对方不受影响 · 仅监听耳返需佩戴耳机防啸叫"
-    const val TIP_REMOTE_SPEAK_NEEDS_HEADSET = "双语字幕可正常使用 · 翻译对方声音需佩戴耳机（或开启双机自测）"
     const val TIP_MONITOR_OPENED = "耳返已开 · 监听你发出的声音"
-    const val TIP_SELF_TEST_ENABLED = "双机自测已开 · 按住主屏我发言，松手自动听另一部手机"
+    const val TIP_SELF_TEST_ENABLED = "双机自测已开 · 按住主屏我发言，松手自动听另一部手机出字幕"
     const val TIP_SELF_TEST_DISABLED = "已退出双机自测 · 恢复正常全双工实时翻译"
 
     fun isTranslateSelfTestActive(settings: PhantomSettings): Boolean =
@@ -54,31 +54,7 @@ object HeadsetAudioGuard {
     fun canEnableMonitor(sceneMode: SceneMode, headsetConnected: Boolean): Boolean =
         sceneMode == SceneMode.RECORD_SEND || headsetConnected
 
-    /** 当前耳机或单人双机自测（半双工闭麦听对方）状态下是否允许开启「对方译文语音播报」。 */
-    fun canEnableRemoteSpeak(headsetConnected: Boolean, selfTestEnabled: Boolean = false): Boolean =
-        headsetConnected || selfTestEnabled
-
-    /** 核验当前下行译文播报所需的云端密钥是否配置完整（防止上行闭麦跳过预检后误入无译文纯回环，修复 C01）。 */
-    fun isDownlinkVoiceTranslationConfigured(settings: PhantomSettings): Boolean =
-        when (settings.translationEngine) {
-            com.phantomvoice.app.translation.TranslationEngineType.LIVE_INTERPRET_2 ->
-                settings.effectiveLiveInterpret2Config().isConfigured()
-            com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION ->
-                settings.effectiveAsrConfig().isConfigured() &&
-                    settings.arkTranslation.isConfigured() &&
-                    settings.effectiveTtsConfig().isConfigured()
-        }
-
-    /** 仅当连着耳机且处于实时翻译 + 听对方 + 开启语音播报 + 下行译文播报配置完整 + 用户显式开启消原声时，才屏蔽对方通话原声。 */
-    fun shouldMuteRemoteOriginalVoice(settings: PhantomSettings, headsetConnected: Boolean): Boolean =
-        headsetConnected &&
-            settings.sceneMode == SceneMode.TRANSLATE &&
-            settings.remoteListenEnabled &&
-            settings.remoteSpeakTranslation &&
-            settings.remoteMuteOriginalVoice &&
-            isDownlinkVoiceTranslationConfigured(settings)
-
-    /** 代码层硬保护清洗：未连耳机且未开半双工自测时复位对方播报；切出实时翻译或关闭听对方时自动关闭双机自测；关闭对方播报时同步复位消原声。 */
+    /** 代码层硬保护清洗：非录音发送场景未连耳机时复位耳返；切出实时翻译或关闭听对方时自动关闭双机自测。 */
     fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {
         val nextSelfTest = settings.translateSelfTestEnabled &&
             settings.sceneMode == SceneMode.TRANSLATE &&
@@ -88,40 +64,14 @@ object HeadsetAudioGuard {
         } else {
             false
         }
-        val nextRemoteSpeak = if (canEnableRemoteSpeak(headsetConnected, nextSelfTest)) {
-            settings.remoteSpeakTranslation
-        } else {
-            false
-        }
-        val nextMuteOriginal = if (nextRemoteSpeak && headsetConnected) settings.remoteMuteOriginalVoice else false
         if (nextSelfTest == settings.translateSelfTestEnabled &&
-            nextMonitor == settings.localMonitorEnabled &&
-            nextRemoteSpeak == settings.remoteSpeakTranslation &&
-            nextMuteOriginal == settings.remoteMuteOriginalVoice
+            nextMonitor == settings.localMonitorEnabled
         ) {
             return settings
         }
         return settings.copy(
             translateSelfTestEnabled = nextSelfTest,
             localMonitorEnabled = nextMonitor,
-            remoteSpeakTranslation = nextRemoteSpeak,
-            remoteMuteOriginalVoice = nextMuteOriginal,
-        )
-    }
-
-    /**
-     * 耳机真实断开事件专用清洗（修复 D01）：
-     * - 无论是否处于双机自测，拔掉耳机一律先暂停「翻译对方声音」并恢复对方原声通路，防止声音突然从扬声器外放；
-     * - 若用户在自测下确实希望外放播报，可再手动重新点开一次。
-     */
-    fun sanitizeOnHeadsetDisconnected(settings: PhantomSettings): PhantomSettings {
-        val base = sanitizeSettings(settings, headsetConnected = false)
-        if (!base.remoteSpeakTranslation && !base.remoteMuteOriginalVoice) {
-            return base
-        }
-        return base.copy(
-            remoteSpeakTranslation = false,
-            remoteMuteOriginalVoice = false,
         )
     }
 }

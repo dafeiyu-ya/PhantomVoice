@@ -61,11 +61,9 @@ internal fun RemoteListenSheetOverlay(
     visible: Boolean,
     settings: PhantomSettings,
     runtime: RuntimeSnapshot,
-    headsetConnected: Boolean,
     onToggleRemoteListen: () -> Unit,
     onPickRemoteSourceLang: () -> Unit,
     onPickRemoteTargetLang: () -> Unit,
-    onToggleRemoteVoice: () -> Unit,
     onToggleSubtitleOverlay: () -> Unit,
     onToggleSubtitleLock: () -> Unit,
     onToggleSelfTest: () -> Unit,
@@ -75,8 +73,6 @@ internal fun RemoteListenSheetOverlay(
     val remoteOn = settings.remoteListenEnabled
     val subtitleOverlayOn = settings.remoteSubtitleOverlayEnabled
     val selfTestOn = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
-    val canVoiceTranslate = HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected, selfTestOn)
-    val voiceTranslateOn = settings.remoteSpeakTranslation && canVoiceTranslate
     val unlocked = !settings.subtitleOverlayTouchLocked
 
     val (effRemoteSrc, effRemoteTgt) = remember(
@@ -259,65 +255,12 @@ internal fun RemoteListenSheetOverlay(
 
         Spacer(Modifier.height(10.dp))
 
-        // 区块 2：极简两项独立开关（翻译对方声音 + 悬浮字幕）
+        // 区块 2：悬浮双语字幕（始终无损保留对方原声与游戏音效，支持独立开关与自由拖动）
         PaperCard(contentPadding = PaddingValues(horizontal = 15.dp, vertical = 12.dp)) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // 行 1：翻译对方声音（开启即直接听译文并自动替换通话原声；关闭即听原声）
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = "翻译对方声音",
-                            color = if (canVoiceTranslate) InkMain else InkSub,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            text = when {
-                                voiceTranslateOn && !headsetConnected && selfTestOn ->
-                                    "双机自测外放播报中，按住发言时自动静音"
-                                voiceTranslateOn && !HeadsetAudioGuard.isDownlinkVoiceTranslationConfigured(settings) ->
-                                    "请先配置完整翻译与语音密钥后生效"
-                                voiceTranslateOn ->
-                                    "耳机里直接听翻译后的语音（不消游戏音）"
-                                headsetConnected ->
-                                    "开启后直接听翻译后的语音，替换对方原声"
-                                selfTestOn ->
-                                    "双机自测下可外放播报对方译文"
-                                else ->
-                                    "需佩戴耳机开启，直接听翻译后的语音"
-                            },
-                            color = InkFaint,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Switch(
-                        checked = voiceTranslateOn,
-                        onCheckedChange = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onToggleRemoteVoice()
-                        },
-                        colors = warmSwitchColors(),
-                    )
-                }
-
-                HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
-
-                // 行 2：悬浮双语字幕（支持独立开关 + 开启时可解锁拖动位置）
                 val canAdjustSubtitle = runtime.runState == EngineRunState.RUNNING && remoteOn && subtitleOverlayOn
                 val effectiveUnlocked = unlocked && canAdjustSubtitle
                 Row(
@@ -339,9 +282,9 @@ internal fun RemoteListenSheetOverlay(
                         )
                         Text(
                             text = when {
-                                !subtitleOverlayOn -> "已关闭，屏幕不显示字幕条"
+                                !subtitleOverlayOn -> "已关闭，保留对方原声（可在本页查看译文）"
                                 effectiveUnlocked -> "拖动屏幕字幕条，点锁定完成"
-                                else -> "屏幕上显示对方双语字幕"
+                                else -> "保留对方原声，屏幕上显示实时双语字幕"
                             },
                             color = InkFaint,
                             fontSize = 11.sp,

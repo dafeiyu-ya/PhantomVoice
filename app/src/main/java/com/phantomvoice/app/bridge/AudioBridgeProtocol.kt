@@ -114,7 +114,6 @@ data class BridgeTelemetry(
     val activeTargetRecCount: Int = 0,
     val targetRecDevice: String = "-",
     val remoteCaptureReady: Boolean = false,
-    val remoteOriginalMuted: Boolean = false,
     val bridgeUid: Int = 0,
     val error: String = "",
 )

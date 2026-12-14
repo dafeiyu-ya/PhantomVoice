@@ -475,11 +475,9 @@ fun PhantomMainScreen(
             visible = showRemoteListenSheet,
             settings = settings,
             runtime = runtime,
-            headsetConnected = headsetConnected,
             onToggleRemoteListen = { viewModel.toggleRemoteListen() },
             onPickRemoteSourceLang = { languagePickerKind = LanguagePickerKind.REMOTE_SOURCE },
             onPickRemoteTargetLang = { languagePickerKind = LanguagePickerKind.REMOTE_TARGET },
-            onToggleRemoteVoice = { showTransientTip(viewModel.toggleRemoteVoiceTranslation()) },
             onToggleSubtitleOverlay = { showTransientTip(viewModel.toggleRemoteSubtitleOverlay()) },
             onToggleSubtitleLock = { showTransientTip(viewModel.toggleSubtitleTouchLock()) },
             onToggleSelfTest = { showTransientTip(viewModel.toggleTranslateSelfTest()) },
@@ -1313,7 +1311,7 @@ private fun ConsoleTab(
             if (runtime.telemetry.targetRecording) "已感知目标应用开录" else "在目标应用中开始录音即 0ms 自动灌入"
         isRecord -> "先预录或输入文字合成，再无空白灌入目标应用"
         selfTestActive -> if (selfTestSpeaking) {
-            "对方下行与播报已暂停 · 说完松手立即译出并闭麦防回声"
+            "对方字幕监听已暂停 · 说完松手立即译出并闭麦防回声"
         } else {
             "本机物理麦已关闭 · 直接对另一部手机说话，或按住下方发言"
         }
@@ -2109,7 +2107,6 @@ private fun ConsoleTab(
                                 RemoteListenSummaryRow(
                                     settings = settings,
                                     runtime = runtime,
-                                    headsetConnected = headsetConnected,
                                     onOpenSheet = onOpenRemoteListenSheet,
                                 )
                                 HorizontalDivider(
@@ -2421,12 +2418,10 @@ private fun SlidingSceneTabBar(
 private fun RemoteListenSummaryRow(
     settings: PhantomSettings,
     runtime: RuntimeSnapshot,
-    headsetConnected: Boolean,
     onOpenSheet: () -> Unit,
 ) {
     val remoteOn = settings.remoteListenEnabled
     val selfTestOn = HeadsetAudioGuard.isTranslateSelfTestActive(settings)
-    val voiceOn = settings.remoteSpeakTranslation && HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected, selfTestOn)
     val hasRemoteErr = remoteOn && runtime.remoteLastError.isNotBlank()
     val (effRemoteSrc, effRemoteTgt) = remember(
         settings.remoteSourceLang,
@@ -2502,14 +2497,11 @@ private fun RemoteListenSummaryRow(
                 Text(
                     text = when {
                         hasRemoteErr -> "下行异常 · 点此查看"
-                        !remoteOn -> "听对方译文 · 点此开启"
-                        selfTestOn && voiceOn && !settings.remoteSubtitleOverlayEnabled -> "双机自测 · 翻译声音（字幕关）"
-                        selfTestOn && voiceOn -> "双机自测 · 翻译声音"
+                        !remoteOn -> "保留原声出字幕 · 点此开启"
+                        selfTestOn && !settings.remoteSubtitleOverlayEnabled -> "双机自测 · 字幕已关"
                         selfTestOn -> "双机自测 · 悬浮字幕"
-                        voiceOn && !settings.remoteSubtitleOverlayEnabled -> "翻译声音 · 字幕已关"
-                        voiceOn -> "翻译声音 · 悬浮字幕"
-                        !settings.remoteSubtitleOverlayEnabled -> "悬浮字幕已关 · 点此调整"
-                        else -> "悬浮字幕 · 点此调整"
+                        !settings.remoteSubtitleOverlayEnabled -> "原声直出 · 字幕已关"
+                        else -> "原声直出 · 悬浮字幕"
                     },
                     color = if (hasRemoteErr) Rust else InkFaint,
                     fontSize = 11.sp,

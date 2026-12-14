@@ -35,7 +35,6 @@ data class RuntimeSnapshot(
     val remoteTargetLang: String = "zh",
     val remoteListenEnabled: Boolean = false,
     val remoteSubtitleOverlayEnabled: Boolean = true,
-    val remoteSpeakTranslation: Boolean = false,
     val translateSelfTestEnabled: Boolean = false,
     val selfTestUserSpeaking: Boolean = false,
     val subtitleOverlayTouchLocked: Boolean = true,

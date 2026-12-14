@@ -102,11 +102,9 @@ class PhantomMcpToolExecutor(
                     .put("ark_configured", settings.arkTranslation.isConfigured())
                     .put("live_interpret_2_configured", settings.effectiveLiveInterpret2Config().isConfigured())
                     .put("remote_listen_enabled", settings.remoteListenEnabled)
+                    .put("remote_subtitle_overlay_enabled", settings.remoteSubtitleOverlayEnabled)
                     .put("remote_source_lang", settings.remoteSourceLang)
                     .put("remote_target_lang", settings.remoteTargetLang)
-                    .put("remote_speak_translation", settings.remoteSpeakTranslation)
-                    .put("remote_mute_original_voice", settings.remoteMuteOriginalVoice)
-                    .put("remote_original_muted", runtime.telemetry.remoteOriginalMuted)
                     .put("remote_capture_ready", runtime.telemetry.remoteCaptureReady)
                     .put("last_latency_ms", runtime.metrics.lastTranslationLatencyMs)
                     .apply {
@@ -839,19 +837,6 @@ class PhantomMcpToolExecutor(
         val audioManager = context.getSystemService(AudioManager::class.java)
         val headsetConnected = audioManager != null && HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
 
-        var nextRemoteSpeak = current.remoteSpeakTranslation
-        if (args.has("remote_speak_translation") && !args.isNull("remote_speak_translation")) {
-            val wantSpeak = args.optBoolean("remote_speak_translation")
-            if (wantSpeak && !HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected)) {
-                return McpToolCallResult(
-                    text = "${HeadsetAudioGuard.TIP_REMOTE_SPEAK_NEEDS_HEADSET}（当前未检测到耳机连接）。",
-                    isError = true,
-                ) to null
-            }
-            nextRemoteSpeak = wantSpeak
-            changes.add("播报对方译文 → ${if (nextRemoteSpeak) "开启" else "关闭（仅字幕）"}")
-        }
-
         var nextVoiceMode = current.voiceMode
         if (args.has("voice_mode") && !args.isNull("voice_mode")) {
             val raw = args.optString("voice_mode", "").trim().lowercase()
@@ -1016,7 +1001,6 @@ class PhantomMcpToolExecutor(
         val hasRemoteLangArg = hasTrEngineArg ||
             (args.has("remote_source_lang") && !args.isNull("remote_source_lang")) ||
             (args.has("remote_target_lang") && !args.isNull("remote_target_lang"))
-        val hasRemoteSpeakArg = args.has("remote_speak_translation") && !args.isNull("remote_speak_translation")
 
         val patchTransform: (PhantomSettings) -> PhantomSettings = { latest ->
             val mergedTargets = (latest.targetPackages + addSet) - removeSet
@@ -1036,7 +1020,6 @@ class PhantomMcpToolExecutor(
                     remoteListenEnabled = if (hasRemoteListenArg) nextRemoteListen else latest.remoteListenEnabled,
                     remoteSourceLang = if (hasRemoteLangArg) resolvedRemSrc else latest.remoteSourceLang,
                     remoteTargetLang = if (hasRemoteLangArg) resolvedRemTgt else latest.remoteTargetLang,
-                    remoteSpeakTranslation = if (hasRemoteSpeakArg) nextRemoteSpeak else latest.remoteSpeakTranslation,
                 ),
                 headsetConnected = headsetConnected,
             )

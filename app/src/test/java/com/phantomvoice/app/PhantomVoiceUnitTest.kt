@@ -129,26 +129,6 @@ class PhantomVoiceUnitTest {
         assertFalse(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE))
         assertFalse(HeadsetAudioGuard.isHeadsetDeviceType(AudioDeviceInfo.TYPE_REMOTE_SUBMIX))
         assertTrue(HeadsetAudioGuard.isActualRouteSafeForHeadsetGuard(null))
-
-        val base = PhantomSettings(
-            sceneMode = SceneMode.TRANSLATE,
-            remoteListenEnabled = true,
-            remoteSpeakTranslation = true,
-            remoteMuteOriginalVoice = true,
-            doubaoAsr = DoubaoEndpointConfig(apiKey = "k-speech"),
-            arkTranslation = ArkTranslationConfig(apiKey = "k-ark"),
-        )
-        assertTrue(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base, headsetConnected = true))
-        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base, headsetConnected = false))
-        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(sceneMode = SceneMode.REALTIME_CHAT), headsetConnected = true))
-        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(remoteSpeakTranslation = false), headsetConnected = true))
-        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(remoteListenEnabled = false), headsetConnected = true))
-        // C01：下行译文/语音密钥缺失时禁止进入纯回环屏蔽对方原声
-        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(arkTranslation = ArkTranslationConfig()), headsetConnected = true))
-        assertFalse(HeadsetAudioGuard.shouldMuteRemoteOriginalVoice(base.copy(doubaoAsr = DoubaoEndpointConfig()), headsetConnected = true))
-        val sanitized = HeadsetAudioGuard.sanitizeSettings(base, headsetConnected = false)
-        assertFalse(sanitized.remoteSpeakTranslation)
-        assertFalse(sanitized.remoteMuteOriginalVoice)
     }
 
     @Test
@@ -303,14 +283,14 @@ class PhantomVoiceUnitTest {
     @Test
     fun settingsBackwardCompatibleWithLegacyV1JsonAndSceneModeDefaults() {
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-        // 模拟旧版含历史废弃字段（shareCredentials / legacyAuth / recordAutoInjectOnTargetRecord / antiFeedbackGateEnabled）的 JSON
-        val legacyJson = """{"shareCredentials":true,"recordAutoInjectOnTargetRecord":true,"antiFeedbackGateEnabled":true,"speakerId":"zh_female_vv_uranus_bigtts","endpointSilenceMs":400}"""
+        // 模拟旧版含历史废弃字段（含 v2.2.11 之前的 remoteSpeakTranslation / remoteMuteOriginalVoice）的 JSON，确保无缝向前兼容
+        val legacyJson = """{"shareCredentials":true,"recordAutoInjectOnTargetRecord":true,"antiFeedbackGateEnabled":true,"remoteSpeakTranslation":true,"remoteMuteOriginalVoice":true,"speakerId":"zh_female_vv_uranus_bigtts","endpointSilenceMs":400}"""
         val decoded = json.decodeFromString<PhantomSettings>(legacyJson)
         assertEquals(SceneMode.REALTIME_CHAT, decoded.sceneMode)
         assertTrue(decoded.vibrateOnInjectDone)
         assertTrue(decoded.realtimeIncrementalEnabled)
         assertFalse(decoded.remoteListenEnabled)
-        assertFalse(decoded.remoteSpeakTranslation)
+        assertTrue(decoded.remoteSubtitleOverlayEnabled)
         assertTrue(decoded.subtitleOverlayTouchLocked)
         assertFalse(decoded.mcpServerEnabled)
         assertFalse(decoded.mcpOverlayKeepAlive)
@@ -656,37 +636,31 @@ class PhantomVoiceUnitTest {
 
     @Test
     fun headsetAudioGuardEnforcesHardSpeakerProtectionAcrossAllScenes() {
-        // 未连接耳机：实时对话与实时翻译硬禁止开启耳返与对方语音播报；录音发送允许外放耳返
+        // 未连接耳机：实时对话与实时翻译硬禁止开启耳返；录音发送允许外放耳返
         assertFalse(HeadsetAudioGuard.canEnableMonitor(SceneMode.REALTIME_CHAT, headsetConnected = false))
         assertFalse(HeadsetAudioGuard.canEnableMonitor(SceneMode.TRANSLATE, headsetConnected = false))
         assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.RECORD_SEND, headsetConnected = false))
-        assertFalse(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = false))
 
-        // 已连接耳机：三模式耳返与对方语音播报全部放行
+        // 已连接耳机：三模式耳返全部放行
         assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.REALTIME_CHAT, headsetConnected = true))
         assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.TRANSLATE, headsetConnected = true))
         assertTrue(HeadsetAudioGuard.canEnableMonitor(SceneMode.RECORD_SEND, headsetConnected = true))
-        assertTrue(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = true))
 
-        // 代码层清洗：外放从录音发送切回实时翻译时，自动关闭耳返与对方播报
+        // 代码层清洗：外放从录音发送切回实时翻译时，自动关闭耳返
         val rawTranslate = PhantomSettings(
             sceneMode = SceneMode.TRANSLATE,
             localMonitorEnabled = true,
-            remoteSpeakTranslation = true,
         )
         val cleanedTranslate = HeadsetAudioGuard.sanitizeSettings(rawTranslate, headsetConnected = false)
         assertFalse(cleanedTranslate.localMonitorEnabled)
-        assertFalse(cleanedTranslate.remoteSpeakTranslation)
 
-        // 代码层清洗：录音发送未连耳机时保留耳返，仅关闭对方播报
+        // 代码层清洗：录音发送未连耳机时保留耳返
         val rawRecord = PhantomSettings(
             sceneMode = SceneMode.RECORD_SEND,
             localMonitorEnabled = true,
-            remoteSpeakTranslation = true,
         )
         val cleanedRecord = HeadsetAudioGuard.sanitizeSettings(rawRecord, headsetConnected = false)
         assertTrue(cleanedRecord.localMonitorEnabled)
-        assertFalse(cleanedRecord.remoteSpeakTranslation)
 
         // 已连接耳机时原样保留
         assertEquals(rawTranslate, HeadsetAudioGuard.sanitizeSettings(rawTranslate, headsetConnected = true))
@@ -1008,31 +982,6 @@ class PhantomVoiceUnitTest {
     }
 
     @Test
-    fun headsetGuardResetsMuteOriginalVoiceWhenRemoteSpeakDisabledEvenWithHeadset() {
-        val withSpeakOn = PhantomSettings(
-            sceneMode = SceneMode.TRANSLATE,
-            remoteListenEnabled = true,
-            remoteSpeakTranslation = true,
-            remoteMuteOriginalVoice = true,
-        )
-        // 佩戴耳机且开启播报时保留消原声
-        val kept = HeadsetAudioGuard.sanitizeSettings(withSpeakOn, headsetConnected = true)
-        assertTrue(kept.remoteSpeakTranslation)
-        assertTrue(kept.remoteMuteOriginalVoice)
-
-        // 即使仍佩戴耳机，只要外部（如 MCP）关闭了播报，必须同步复位消原声，防止配置脱节
-        val speakTurnedOff = withSpeakOn.copy(remoteSpeakTranslation = false)
-        val cleaned = HeadsetAudioGuard.sanitizeSettings(speakTurnedOff, headsetConnected = true)
-        assertFalse(cleaned.remoteSpeakTranslation)
-        assertFalse(cleaned.remoteMuteOriginalVoice)
-
-        // 断开耳机时两者一并关闭
-        val unplugged = HeadsetAudioGuard.sanitizeSettings(withSpeakOn, headsetConnected = false)
-        assertFalse(unplugged.remoteSpeakTranslation)
-        assertFalse(unplugged.remoteMuteOriginalVoice)
-    }
-
-    @Test
     fun doubaoAsrConfigPayloadIncludesOfficialLanguageTagForAll12NonZhEnLanguages() {
         val expectedMap = mapOf(
             "ja" to "ja-JP",
@@ -1202,79 +1151,40 @@ class PhantomVoiceUnitTest {
     }
 
     @Test
-    fun headsetGuardSupportsHalfDuplexSelfTestSpeakerPlaybackAndCleansUpOnExit() {
-        // 正常实时翻译无耳机时：不允许外放播报对方译文
-        assertFalse(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = false, selfTestEnabled = false))
-        // 半双工单人双机自测无耳机时：允许外放播报对方译文（因采麦与播报互斥），但仍禁止耳返与屏蔽原声
-        assertTrue(HeadsetAudioGuard.canEnableRemoteSpeak(headsetConnected = false, selfTestEnabled = true))
-
+    fun headsetGuardCleansUpSelfTestOnSceneOrListenExitAndDisablesSpeakerMonitor() {
         val selfTestSettings = PhantomSettings(
             sceneMode = SceneMode.TRANSLATE,
             remoteListenEnabled = true,
-            remoteSpeakTranslation = true,
-            remoteMuteOriginalVoice = true,
             localMonitorEnabled = true,
             translateSelfTestEnabled = true,
         )
         val sanitizedInSelfTest = HeadsetAudioGuard.sanitizeSettings(selfTestSettings, headsetConnected = false)
         assertTrue("自测模式保留开启", sanitizedInSelfTest.translateSelfTestEnabled)
-        assertTrue("自测模式无耳机时允许保留对方译文播报", sanitizedInSelfTest.remoteSpeakTranslation)
         assertFalse("自测模式无耳机时仍禁止实时耳返防按住说话啸叫", sanitizedInSelfTest.localMonitorEnabled)
-        assertFalse("无耳机时不激活屏蔽对方原声", sanitizedInSelfTest.remoteMuteOriginalVoice)
 
-        // 切出实时翻译场景时：自动关闭双机自测并复位无耳机对方播报
+        // 切出实时翻译场景时：自动关闭双机自测
         val leftScene = HeadsetAudioGuard.sanitizeSettings(
             sanitizedInSelfTest.copy(sceneMode = SceneMode.REALTIME_CHAT),
             headsetConnected = false,
         )
         assertFalse("切出实时翻译必须自动关闭双机自测", leftScene.translateSelfTestEnabled)
-        assertFalse("退出自测且无耳机时必须自动关闭对方播报", leftScene.remoteSpeakTranslation)
 
-        // 手动退出双机自测且无耳机时：同步复位对方播报
-        val exitedSelfTest = HeadsetAudioGuard.sanitizeSettings(
-            sanitizedInSelfTest.copy(translateSelfTestEnabled = false),
-            headsetConnected = false,
-        )
-        assertFalse(exitedSelfTest.translateSelfTestEnabled)
-        assertFalse(exitedSelfTest.remoteSpeakTranslation)
-
-        // 关闭「听对方」总开关时：必须同步退出双机自测并复位无耳机外放播报，绝不残留闭麦态
+        // 关闭「听对方」总开关时：必须同步退出双机自测，绝不残留闭麦态
         val disabledRemoteListen = HeadsetAudioGuard.sanitizeSettings(
             sanitizedInSelfTest.copy(remoteListenEnabled = false),
             headsetConnected = false,
         )
         assertFalse("关闭听对方总开关必须自动退出双机自测", disabledRemoteListen.translateSelfTestEnabled)
-        assertFalse("关闭听对方后无耳机必须同步复位对方播报", disabledRemoteListen.remoteSpeakTranslation)
 
-        // 悬浮字幕独立开关默认开启，关闭后不影响耳机翻译对方声音
-        val audioOnlySettings = PhantomSettings(
+        // 悬浮字幕独立开关可关闭，不影响听对方与耳机状态
+        val hiddenOverlaySettings = PhantomSettings(
             sceneMode = SceneMode.TRANSLATE,
             remoteListenEnabled = true,
             remoteSubtitleOverlayEnabled = false,
-            remoteSpeakTranslation = true,
-            remoteMuteOriginalVoice = true,
         )
-        val sanitizedAudioOnly = HeadsetAudioGuard.sanitizeSettings(audioOnlySettings, headsetConnected = true)
-        assertFalse(sanitizedAudioOnly.remoteSubtitleOverlayEnabled)
-        assertTrue(sanitizedAudioOnly.remoteSpeakTranslation)
-        assertTrue(sanitizedAudioOnly.remoteMuteOriginalVoice)
-    }
-
-    @Test
-    fun audit4_D01_headsetDisconnectAlwaysPausesRemoteSpeakEvenInSelfTest() {
-        val selfTestWithHeadset = PhantomSettings(
-            sceneMode = SceneMode.TRANSLATE,
-            remoteListenEnabled = true,
-            remoteSpeakTranslation = true,
-            remoteMuteOriginalVoice = true,
-            localMonitorEnabled = true,
-            translateSelfTestEnabled = true,
-        )
-        val afterUnplug = HeadsetAudioGuard.sanitizeOnHeadsetDisconnected(selfTestWithHeadset)
-        assertTrue("拔耳机保留双机自测本身，不打断对讲态", afterUnplug.translateSelfTestEnabled)
-        assertFalse("D01：拔耳机必须暂停翻译对方声音，防止突然外放且保证与 UI 提示一致", afterUnplug.remoteSpeakTranslation)
-        assertFalse("拔耳机必须恢复对方原声通路", afterUnplug.remoteMuteOriginalVoice)
-        assertFalse("拔耳机必须关闭实时耳返防啸叫", afterUnplug.localMonitorEnabled)
+        val sanitizedHidden = HeadsetAudioGuard.sanitizeSettings(hiddenOverlaySettings, headsetConnected = true)
+        assertFalse(sanitizedHidden.remoteSubtitleOverlayEnabled)
+        assertTrue(sanitizedHidden.remoteListenEnabled)
     }
 
     @Test
@@ -1309,34 +1219,34 @@ class PhantomVoiceUnitTest {
     }
 
     @Test
-    fun dualCaptureArbitratorRoutesGameMediaWhenCommIdleAndPrioritizesCommDuringVoip() {
-        val arb = com.phantomvoice.app.bridge.DualCaptureSourceArbitrator(
-            commActiveRmsThreshold = 40,
-            commPriorityHoldMs = 2_500L,
+    fun orbSubtitleToggleStopsDownlinkNormallyAndKeepsSelfTestAlive() {
+        // 普通模式：关闭状态短按「字幕」-> 同时开启听对方与悬浮字幕
+        val off = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = false,
+            remoteSubtitleOverlayEnabled = true,
         )
+        assertEquals(Triple(true, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(off))
 
-        // 1. 王者荣耀等游戏场景：通话纯回环轨（comm）持续静音（RMS=0），媒体/游戏只读轨必须 100% 放行，绝不失聪
-        assertFalse(arb.shouldEmitCommFrame(commRms = 0, nowMs = 1_000L))
-        assertTrue(arb.shouldEmitMediaFrame(nowMs = 1_000L))
-        assertFalse(arb.shouldEmitCommFrame(commRms = 12, nowMs = 1_500L))
-        assertTrue(arb.shouldEmitMediaFrame(nowMs = 1_500L))
+        // 普通模式：已开启字幕时短按「字幕」-> 同步停掉下行监听（避免后台空跑云端识别耗额度）
+        val normalOn = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteSubtitleOverlayEnabled = true,
+            subtitleOverlayTouchLocked = false,
+        )
+        assertEquals(Triple(false, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(normalOn))
 
-        // 2. 微信/QQ/Discord 语音通话触发（comm RMS >= 40）：通话轨立即接管，媒体轨让出防叠帧或游戏音效污染
-        assertTrue(arb.shouldEmitCommFrame(commRms = 680, nowMs = 2_000L))
-        assertFalse(arb.shouldEmitMediaFrame(nowMs = 2_020L))
-
-        // 3. 通话句尾停顿 1.0s（仍在 2.5s 保持窗内）：继续由通话轨送出尾段静默帧让 VAD 干脆收句
-        assertTrue(arb.shouldEmitCommFrame(commRms = 0, nowMs = 3_000L))
-        assertFalse(arb.shouldEmitMediaFrame(nowMs = 3_000L))
-
-        // 4. 超过 2.5s 静默后切回游戏：通话轨让出，媒体/游戏只读轨无缝恢复驱动
-        assertFalse(arb.shouldEmitCommFrame(commRms = 0, nowMs = 4_600L))
-        assertTrue(arb.shouldEmitMediaFrame(nowMs = 4_600L))
-
-        // 5. 关闭内录重置后立即恢复默认状态
-        assertTrue(arb.shouldEmitCommFrame(commRms = 500, nowMs = 5_000L))
-        arb.reset()
-        assertFalse(arb.shouldEmitCommFrame(commRms = 0, nowMs = 5_100L))
-        assertTrue(arb.shouldEmitMediaFrame(nowMs = 5_100L))
+        // 双机自测模式：短按「字幕」只切换悬浮字幕显隐，绝不误关听对方或退出双机自测
+        val selfTestOn = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            remoteListenEnabled = true,
+            remoteSubtitleOverlayEnabled = true,
+            translateSelfTestEnabled = true,
+            subtitleOverlayTouchLocked = false,
+        )
+        assertEquals(Triple(true, false, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(selfTestOn))
+        val selfTestHidden = selfTestOn.copy(remoteSubtitleOverlayEnabled = false, subtitleOverlayTouchLocked = true)
+        assertEquals(Triple(true, true, true), com.phantomvoice.app.service.VoiceChangerService.resolveOrbSubtitleToggle(selfTestHidden))
     }
 }

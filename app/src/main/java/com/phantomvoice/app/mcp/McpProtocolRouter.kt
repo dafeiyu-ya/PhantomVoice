@@ -401,10 +401,9 @@ class McpProtocolRouter(
                                 enumValues = listOf("ark", "live_interpret_2"),
                             ),
                         )
-                        .put("remote_listen", prop("boolean", "可选是否开启听对方双语悬浮字幕（仅白名单应用内录，默认纯字幕不合成语音）"))
+                        .put("remote_listen", prop("boolean", "可选是否开启听对方双语悬浮字幕（仅白名单应用只读内录，完整保留对方原声）"))
                         .put("remote_source_lang", prop("string", "可选听对方源语种代码（方舟支持 auto 多语自动识别，或指定 en / ja / ko / ru 等）"))
                         .put("remote_target_lang", prop("string", "可选听对方译出给我看的语种代码（默认 zh，可设 en / ja / ko 等任意目标语种）"))
-                        .put("remote_speak_translation", prop("boolean", "可选是否同时语音播报对方译文（默认 false）"))
                         .put(
                             "voice_mode",
                             prop(
@@ -461,10 +460,9 @@ class McpProtocolRouter(
                                 enumValues = listOf("ark", "live_interpret_2"),
                             ),
                         )
-                        .put("remote_listen", prop("boolean", "开启或关闭听对方双语悬浮字幕（白名单应用零 Hook 内录）"))
+                        .put("remote_listen", prop("boolean", "开启或关闭听对方双语悬浮字幕（白名单应用零 Hook 只读内录，保留对方原声）"))
                         .put("remote_source_lang", prop("string", "听对方源语种代码（方舟默认 auto 通吃多国队友，也可指定 en / ja / ko / ru 等）"))
                         .put("remote_target_lang", prop("string", "听对方译出给我看的语种代码（默认 zh，可设 en / ja / ko 等任意目标语种）"))
-                        .put("remote_speak_translation", prop("boolean", "开启或关闭播报对方译文语音（默认 false，仅显示字幕不挡游戏声音）"))
                         .put(
                             "voice_mode",
                             prop(

@@ -115,13 +115,12 @@ class SubtitleOverlayController(
         } else {
             TranslationLanguages.shortPairLabel(remoteSrc, remoteTgt)
         }
-        val speakTag = if (snapshot.remoteSpeakTranslation) " · 播报开" else ""
         headerText?.text = if (!locked) {
-            "拖动调整位置 · 轻点锁定 · 对方 $pairLabel$speakTag"
+            "拖动调整位置 · 轻点锁定 · 对方 $pairLabel"
         } else if (snapshot.remoteListeningActive) {
-            "正在听对方 · $pairLabel$speakTag"
+            "正在听对方 · $pairLabel"
         } else {
-            "对方字幕 · $pairLabel$speakTag"
+            "对方字幕 · $pairLabel"
         }
         headerText?.setTextColor(if (!locked) TERRACOTTA else INK_MUTED)
 

@@ -115,7 +115,7 @@ internal fun LanguagePickerSheetOverlay(
                         "「自动识别」适合中/英混排发言；若对方主要说日/韩/俄等语种，手动指定可自动切至多语识别接口"
                     }
                     LanguagePickerKind.REMOTE_TARGET ->
-                        "对方发言将实时译为该语种显示在悬浮字幕（戴耳机可开播报）"
+                        "对方发言将实时译为该语种显示在悬浮字幕（保留对方原声）"
                 },
                 color = InkFaint,
                 fontSize = 11.5.sp,

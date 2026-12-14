@@ -180,7 +180,6 @@ class AudioBridgeHost private constructor(
             context: Context,
             targetUids: List<Int>,
             backendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
-            muteRemoteCommVoice: Boolean = false,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -188,14 +187,12 @@ class AudioBridgeHost private constructor(
                 BridgeBackendMode.ROOT_KSU -> startRootBridge(
                     context = context,
                     targetUids = targetUids,
-                    muteRemoteCommVoice = muteRemoteCommVoice,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
                 BridgeBackendMode.SHIZUKU -> startShizukuBridge(
                     context = context,
                     targetUids = targetUids,
-                    muteRemoteCommVoice = muteRemoteCommVoice,
                     onCellularCallYield = onCellularCallYield,
                     onUnexpectedExit = onUnexpectedExit,
                 )
@@ -205,7 +202,6 @@ class AudioBridgeHost private constructor(
         private fun startShizukuBridge(
             context: Context,
             targetUids: List<Int>,
-            muteRemoteCommVoice: Boolean,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -231,7 +227,6 @@ class AudioBridgeHost private constructor(
                 val bootstrap = JSONObject()
                     .put("transport", "stdio")
                     .put("captureMicInChild", true)
-                    .put("muteRemoteCommVoice", muteRemoteCommVoice)
                     .put("authToken", authToken)
                     .put("expectedHostUid", Process.myUid())
                     .put("targetUids", JSONArray(safeTargets))
@@ -304,7 +299,6 @@ class AudioBridgeHost private constructor(
         private fun startRootBridge(
             context: Context,
             targetUids: List<Int>,
-            muteRemoteCommVoice: Boolean,
             onCellularCallYield: () -> Unit,
             onUnexpectedExit: (String) -> Unit,
         ): AudioBridgeHost {
@@ -346,7 +340,6 @@ class AudioBridgeHost private constructor(
                 val bootstrap = JSONObject()
                     .put("transport", "socket")
                     .put("captureMicInChild", false)
-                    .put("muteRemoteCommVoice", muteRemoteCommVoice)
                     .put("socketName", socketName)
                     .put("authToken", authToken)
                     .put("expectedHostUid", Process.myUid())
@@ -511,7 +504,6 @@ class AudioBridgeHost private constructor(
                                         activeTargetRecCount = obj.optInt("activeTargetRecCount", 0),
                                         targetRecDevice = obj.optString("targetRecDevice", "-"),
                                         remoteCaptureReady = obj.optBoolean("remoteCaptureReady", false),
-                                        remoteOriginalMuted = obj.optBoolean("remoteOriginalMuted", false),
                                         bridgeUid = obj.optInt("bridgeUid", bridgeUid),
                                         error = obj.optString("error", ""),
                                     )
