@@ -186,6 +186,10 @@ data class PhantomSettings(
     val sceneMode: SceneMode = SceneMode.REALTIME_CHAT,
     /** 录音发送模式下，整段变声音频灌入完成后轻震提醒松手。 */
     val vibrateOnInjectDone: Boolean = true,
+    /** 录音发送模式是否开启「变声翻译」（火山方舟翻译 + 豆包 3.0 声线，默认关闭）。 */
+    val recordTranslateEnabled: Boolean = false,
+    /** 录音发送模式「变声翻译」目标语种代码（独立于实时翻译，默认英语 "en"）。 */
+    val recordTargetLang: String = "en",
     /** 实时对话模式下启用增量分句提前合成（边说边变，大幅降低首句延迟）。 */
     val realtimeIncrementalEnabled: Boolean = true,
     /** 是否开启本机回环 MCP 服务（供大肥鱼等本地 AI Agent 联动控制幻声AI）。 */

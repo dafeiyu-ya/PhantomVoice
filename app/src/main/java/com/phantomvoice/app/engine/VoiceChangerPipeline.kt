@@ -13,6 +13,7 @@ import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
 import com.phantomvoice.app.translation.RealtimeSpeechTranslationEngine
 import com.phantomvoice.app.translation.TextTranslationEngine
 import com.phantomvoice.app.translation.TranslationEngineType
+import com.phantomvoice.app.translation.TranslationLanguages
 import com.phantomvoice.app.translation.TranslationRequest
 import com.phantomvoice.app.translation.TranslationResult
 import com.phantomvoice.app.translation.VolcArkTranslationEngine
@@ -76,6 +77,8 @@ data class PipelineMetrics(
     // 录音发送模式（SceneMode.RECORD_SEND）专属遥测
     val stagedState: StagedClipState = StagedClipState.IDLE,
     val stagedText: String = "",
+    /** 录音发送开启「变声翻译」时经方舟译出的目标语种正文；关闭翻译时为空字符串。 */
+    val stagedTranslatedText: String = "",
     val stagedDurationMs: Int = 0,
     val stagedRemainingMs: Int = 0,
     val stagedRecordingMs: Int = 0,
@@ -113,6 +116,7 @@ private class StreamingSpeechTurn(
 private data class StagedClip(
     val clipId: Long,
     val text: String,
+    val translatedText: String = "",
     val speakerId: String,
     val pcm24k: ByteArray,
     val durationMs: Int,
@@ -1030,10 +1034,12 @@ class VoiceChangerPipeline(
             _metrics.update {
                 it.copy(
                     asrActive = false,
+                    translatingActive = false,
                     ttsActive = false,
                     vadSpeaking = false,
                     stagedState = disarmedState,
                     stagedText = prev?.text.orEmpty(),
+                    stagedTranslatedText = prev?.translatedText.orEmpty(),
                     stagedDurationMs = prev?.durationMs ?: 0,
                     stagedRemainingMs = 0,
                     stagedRecordingMs = 0,
@@ -1068,6 +1074,13 @@ class VoiceChangerPipeline(
             settleStagedFailure(reqSeq, "请先在「设置 → 豆包语音服务」填入火山引擎 API Key")
             return
         }
+        if (settings.recordTranslateEnabled &&
+            !settings.arkTranslation.isConfigured() &&
+            translationEngine is VolcArkTranslationEngine
+        ) {
+            settleStagedFailure(reqSeq, "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key")
+            return
+        }
 
         val ch = Channel<ByteArray>(capacity = 512)
         val recordJob: Job
@@ -1083,11 +1096,14 @@ class VoiceChangerPipeline(
             _metrics.update {
                 it.copy(
                     stagedState = StagedClipState.RECORDING,
+                    stagedText = "",
+                    stagedTranslatedText = "",
                     stagedRecordingMs = 0,
                     stagedRequestSeq = reqSeq,
                     stagedRequestToken = "",
                     stagedCompletedNaturally = false,
                     asrActive = true,
+                    translatingActive = false,
                     liveSubtitle = "",
                     lastError = "",
                 )
@@ -1245,6 +1261,13 @@ class VoiceChangerPipeline(
             settleStagedFailure(reqSeq, "请先在「设置 → 豆包语音服务」填入火山引擎 API Key")
             return false
         }
+        if (effectiveSettings.recordTranslateEnabled &&
+            !effectiveSettings.arkTranslation.isConfigured() &&
+            translationEngine is VolcArkTranslationEngine
+        ) {
+            settleStagedFailure(reqSeq, "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key")
+            return false
+        }
         val synthJob: Job
         synchronized(stagedLock) {
             if (activeStagedOwnerSeq != reqSeq) return false
@@ -1252,11 +1275,13 @@ class VoiceChangerPipeline(
                 it.copy(
                     stagedState = StagedClipState.SYNTHESIZING,
                     stagedText = cleaned,
+                    stagedTranslatedText = "",
                     stagedRemainingMs = 0,
                     stagedRequestSeq = reqSeq,
                     stagedRequestToken = normToken,
                     stagedCompletedNaturally = false,
-                    ttsActive = true,
+                    translatingActive = effectiveSettings.recordTranslateEnabled,
+                    ttsActive = !effectiveSettings.recordTranslateEnabled,
                     lastError = "",
                 )
             }
@@ -1329,6 +1354,7 @@ class VoiceChangerPipeline(
                 it.copy(
                     stagedState = StagedClipState.READY,
                     stagedText = clip.text,
+                    stagedTranslatedText = clip.translatedText,
                     stagedDurationMs = dur,
                     stagedRemainingMs = dur,
                     stagedHasClip = clip.pcm24k.isNotEmpty(),
@@ -1364,6 +1390,7 @@ class VoiceChangerPipeline(
             _metrics.update {
                 it.copy(
                     asrActive = false,
+                    translatingActive = false,
                     ttsActive = false,
                     vadSpeaking = false,
                     // R04：清空语音条时同步清理实时字幕/最近播报引用，防止切回实时对话页残留已清空正文
@@ -1371,6 +1398,7 @@ class VoiceChangerPipeline(
                     lastSpokenClause = "",
                     stagedState = StagedClipState.IDLE,
                     stagedText = "",
+                    stagedTranslatedText = "",
                     stagedDurationMs = 0,
                     stagedRemainingMs = 0,
                     stagedRecordingMs = 0,
@@ -1388,7 +1416,10 @@ class VoiceChangerPipeline(
     }
 
     /** 开始将缓存好的变声语音条按实时节拍灌入 `r_submix`。 */
-    fun startInjectStagedClip(triggeredByTargetApp: Boolean = false) {
+    fun startInjectStagedClip(
+        triggeredByTargetApp: Boolean = false,
+        targetUid: Int = 0,
+    ) {
         if (modeFlow.value != VoiceMode.AI_CHANGE || settingsFlow.value.sceneMode != SceneMode.RECORD_SEND) return
         val clip: StagedClip
         val injectOwnerSeq: Long
@@ -1396,6 +1427,9 @@ class VoiceChangerPipeline(
         val injectJob: Job
         synchronized(stagedLock) {
             val curState = _metrics.value.stagedState
+            if (triggeredByTargetApp && curState != StagedClipState.READY) {
+                return
+            }
             if (curState == StagedClipState.INJECTING ||
                 curState == StagedClipState.RECORDING ||
                 curState == StagedClipState.SYNTHESIZING
@@ -1408,6 +1442,12 @@ class VoiceChangerPipeline(
             totalMs = clip.durationMs.coerceAtLeast(100)
             injectOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
             activeStagedOwnerSeq = injectOwnerSeq
+            if (triggeredByTargetApp) {
+                activeInjectTargetUid = targetUid
+                if (targetUid > 0) {
+                    boundAutoInjectTargetUid = targetUid
+                }
+            }
             stagedPreviewPlayer?.stopImmediately()
             stagedPreviewPlayer = null
             stagedPreviewJob?.cancel()
@@ -1547,8 +1587,14 @@ class VoiceChangerPipeline(
     }
 
     /** 停止正在进行的灌入；若 `rearmForRetry=true`（如微信上滑取消/提前松手），保留原目标应用绑定并回退 READY，仅允许同一应用重试。 */
-    fun stopInjectStagedClip(rearmForRetry: Boolean) {
-        synchronized(stagedLock) {
+    fun stopInjectStagedClip(
+        rearmForRetry: Boolean,
+        onlyIfInjecting: Boolean = false,
+    ) {
+        val shouldFlush = synchronized(stagedLock) {
+            if (onlyIfInjecting && _metrics.value.stagedState != StagedClipState.INJECTING) {
+                return@synchronized false
+            }
             activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
             stagedInjectJob?.cancel()
             stagedInjectJob = null
@@ -1573,6 +1619,7 @@ class VoiceChangerPipeline(
                     ttsActive = false,
                     stagedState = nextState,
                     stagedText = clip?.text.orEmpty(),
+                    stagedTranslatedText = clip?.translatedText.orEmpty(),
                     stagedDurationMs = clip?.durationMs ?: 0,
                     stagedRemainingMs = if (rearmForRetry && clip != null) clip.durationMs else 0,
                     stagedHasClip = clip != null,
@@ -1581,9 +1628,12 @@ class VoiceChangerPipeline(
                     stagedCompletedNaturally = false,
                 )
             }
+            true
         }
-        onClearQueue()
-        monitorPlayer.flush()
+        if (shouldFlush) {
+            onClearQueue()
+            monitorPlayer.flush()
+        }
     }
 
     /** 响应子进程感知到的白名单目标 App 录音状态变化（零 Hook `AudioRecordingCallback`）。 */
@@ -1596,57 +1646,68 @@ class VoiceChangerPipeline(
         if (settings.sceneMode != SceneMode.RECORD_SEND) return
         if (modeFlow.value != VoiceMode.AI_CHANGE) return
 
-        val curState = _metrics.value.stagedState
-        if (recording) {
-            if (curState == StagedClipState.INJECTING) {
-                // R01：灌入途中若出现第二个白名单应用同时开麦，或录音目标 UID 发生替换，立即中止灌入并解除自动待发防串台
-                val uidSwitched = activeInjectTargetUid > 0 && targetUid > 0 && targetUid != activeInjectTargetUid
-                if (ambiguousMultipleTargets || uidSwitched) {
-                    Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=$ambiguousMultipleTargets prevUid=$activeInjectTargetUid newUid=$targetUid")
-                    stopInjectStagedClip(rearmForRetry = false)
-                    _metrics.update {
-                        it.copy(
-                            lastError = if (ambiguousMultipleTargets) {
-                                "灌入途中检测到多个白名单应用同时开麦，已中止灌入防串台（草稿已保留）"
-                            } else {
-                                "灌入途中检测到录音目标应用变更，已中止本次灌入（草稿已保留）"
-                            },
-                        )
+        val action = synchronized(stagedLock) {
+            val curState = _metrics.value.stagedState
+            if (recording) {
+                when (curState) {
+                    StagedClipState.INJECTING -> {
+                        val uidSwitched = activeInjectTargetUid > 0 && targetUid > 0 && targetUid != activeInjectTargetUid
+                        when {
+                            ambiguousMultipleTargets -> "ABORT_MULTI"
+                            uidSwitched -> "ABORT_UID:$activeInjectTargetUid"
+                            else -> "NONE"
+                        }
                     }
+                    StagedClipState.READY -> when {
+                        ambiguousMultipleTargets -> "DISARM_MULTI"
+                        boundAutoInjectTargetUid > 0 && targetUid > 0 && targetUid != boundAutoInjectTargetUid ->
+                            "DISARM_SWITCH:$boundAutoInjectTargetUid"
+                        else -> "START_INJECT"
+                    }
+                    else -> "NONE"
                 }
-                return
+            } else {
+                // 只要尚未自然灌完（仍处于 INJECTING），无论语音条多短，目标 App 提前停止录音都必须立刻中止并回退 READY，
+                // 严禁继续补完残余尾段或误报 DONE/震动（修复 B2），且锁内强校验防自然 DONE 后被并发复活！
+                if (curState == StagedClipState.INJECTING) "EARLY_REARM" else "NONE"
             }
-            if (curState == StagedClipState.READY) {
-                // A02/A04 硬保护：多白名单应用同时开麦时立即解除自动待发（退回 DONE 保留草稿），避免 2→1 回落时自动误发进另一个应用
-                if (ambiguousMultipleTargets) {
-                    Log.w(TAG, "STAGED_INJECT_DISARMED_AMBIGUOUS_MULTI_TARGET")
-                    stopInjectStagedClip(rearmForRetry = false)
-                    _metrics.update {
-                        it.copy(lastError = "检测到多个白名单应用同时在录音，已暂停自动灌入防串台（草稿已保留，关闭多余应用后点「再备」即可）")
-                    }
-                    return
+        }
+
+        when {
+            action == "ABORT_MULTI" -> {
+                Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=true newUid=$targetUid")
+                stopInjectStagedClip(rearmForRetry = false, onlyIfInjecting = true)
+                _metrics.update {
+                    it.copy(lastError = "灌入途中检测到多个白名单应用同时开麦，已中止灌入防串台（草稿已保留）")
                 }
-                // A02 硬保护：应用 A 提前松手保留重试资格后，若切到了另一个应用 B 开麦，立即解除自动待发防误发
-                if (boundAutoInjectTargetUid > 0 && targetUid > 0 && targetUid != boundAutoInjectTargetUid) {
-                    Log.w(TAG, "STAGED_INJECT_DISARMED_TARGET_SWITCH boundUid=$boundAutoInjectTargetUid newUid=$targetUid")
-                    stopInjectStagedClip(rearmForRetry = false)
-                    _metrics.update {
-                        it.copy(lastError = "检测到切换到了其他应用，已取消自动灌入防误发（草稿已保留，需要发送请点「再备」）")
-                    }
-                    return
-                }
-                activeInjectTargetUid = targetUid
-                if (targetUid > 0) {
-                    boundAutoInjectTargetUid = targetUid
-                }
-                startInjectStagedClip(triggeredByTargetApp = true)
             }
-        } else {
-            // 只要尚未自然灌完（仍处于 INJECTING），无论语音条多短，目标 App 提前停止录音都必须立刻中止并回退 READY，
-            // 严禁继续补完残余尾段或误报 DONE/震动（修复 B2）！
-            if (curState == StagedClipState.INJECTING) {
+            action.startsWith("ABORT_UID:") -> {
+                Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=false prevUid=${action.substringAfter(':')} newUid=$targetUid")
+                stopInjectStagedClip(rearmForRetry = false, onlyIfInjecting = true)
+                _metrics.update {
+                    it.copy(lastError = "灌入途中检测到录音目标应用变更，已中止本次灌入（草稿已保留）")
+                }
+            }
+            action == "DISARM_MULTI" -> {
+                Log.w(TAG, "STAGED_INJECT_DISARMED_AMBIGUOUS_MULTI_TARGET")
+                stopInjectStagedClip(rearmForRetry = false)
+                _metrics.update {
+                    it.copy(lastError = "检测到多个白名单应用同时在录音，已暂停自动灌入防串台（草稿已保留，关闭多余应用后点「再备」即可）")
+                }
+            }
+            action.startsWith("DISARM_SWITCH:") -> {
+                Log.w(TAG, "STAGED_INJECT_DISARMED_TARGET_SWITCH boundUid=${action.substringAfter(':')} newUid=$targetUid")
+                stopInjectStagedClip(rearmForRetry = false)
+                _metrics.update {
+                    it.copy(lastError = "检测到切换到了其他应用，已取消自动灌入防误发（草稿已保留，需要发送请点「再备」）")
+                }
+            }
+            action == "START_INJECT" -> {
+                startInjectStagedClip(triggeredByTargetApp = true, targetUid = targetUid)
+            }
+            action == "EARLY_REARM" -> {
                 Log.i(TAG, "STAGED_INJECT_ABORTED_EARLY remainingMs=${_metrics.value.stagedRemainingMs}")
-                stopInjectStagedClip(rearmForRetry = true)
+                stopInjectStagedClip(rearmForRetry = true, onlyIfInjecting = true)
             }
         }
     }
@@ -1664,6 +1725,60 @@ class VoiceChangerPipeline(
         }
         val ttsConfig = effectiveSettings.effectiveTtsConfig()
         val speakerId = effectiveSettings.speakerId
+        val wantTranslate = effectiveSettings.recordTranslateEnabled
+        val targetLang = effectiveSettings.recordTargetLang.trim().ifEmpty { "en" }
+        var ttsInputText = text
+        var committedTranslatedText = ""
+
+        if (wantTranslate) {
+            if (!effectiveSettings.arkTranslation.isConfigured() &&
+                translationEngine is VolcArkTranslationEngine
+            ) {
+                settleStagedFailure(reqSeq, "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key")
+                return
+            }
+            synchronized(stagedLock) {
+                if (activeStagedOwnerSeq != reqSeq) return
+                _metrics.update {
+                    it.copy(
+                        stagedState = StagedClipState.SYNTHESIZING,
+                        stagedText = text,
+                        stagedTranslatedText = "",
+                        liveSubtitle = text,
+                        translatingActive = true,
+                        ttsActive = false,
+                        lastError = "",
+                    )
+                }
+            }
+            val translated = try {
+                translationEngine.translate(
+                    TranslationRequest(
+                        text = text,
+                        sourceLang = TranslationLanguages.AUTO,
+                        targetLang = targetLang,
+                    ),
+                ).translatedText.trim()
+            } catch (te: TimeoutCancellationException) {
+                Log.w(TAG, "STAGED_TR_TIMEOUT: ${te.message}")
+                settleStagedFailure(reqSeq, "语音条翻译超时，请重试")
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "STAGED_TR_ERR: ${t.message}")
+                settleStagedFailure(reqSeq, t.message ?: "语音条翻译失败")
+                return
+            }
+            if (activeStagedOwnerSeq != reqSeq) return
+            if (translated.isEmpty()) {
+                settleStagedFailure(reqSeq, "翻译结果为空，请重试")
+                return
+            }
+            ttsInputText = translated
+            committedTranslatedText = translated
+        }
+
         val startAt = System.currentTimeMillis()
         var firstChunkMs = 0L
         var overflowed = false
@@ -1675,19 +1790,21 @@ class VoiceChangerPipeline(
                 it.copy(
                     stagedState = StagedClipState.SYNTHESIZING,
                     stagedText = text,
+                    stagedTranslatedText = committedTranslatedText,
                     liveSubtitle = text,
+                    translatingActive = false,
                     ttsActive = true,
                     lastError = "",
                 )
             }
         }
-        Log.i(TAG, "STAGED_TTS_START reqSeq=$reqSeq chars=${text.length} speaker=$speakerId")
+        Log.i(TAG, "STAGED_TTS_START reqSeq=$reqSeq chars=${ttsInputText.length} translated=$wantTranslate target=$targetLang speaker=$speakerId")
 
         try {
             invokeTtsStream(
                 config = ttsConfig,
                 speakerId = speakerId,
-                text = text,
+                text = ttsInputText,
                 onAudio24k = { chunk ->
                     if (activeStagedOwnerSeq != reqSeq) return@invokeTtsStream
                     if (firstChunkMs == 0L) {
@@ -1724,6 +1841,7 @@ class VoiceChangerPipeline(
                 val committed = StagedClip(
                     clipId = newClipId,
                     text = text,
+                    translatedText = committedTranslatedText,
                     speakerId = speakerId,
                     pcm24k = pcm,
                     durationMs = durationMs,
@@ -1736,10 +1854,12 @@ class VoiceChangerPipeline(
                 Log.i(TAG, "STAGED_TTS_READY reqSeq=$reqSeq clipId=$newClipId bytes=${pcm.size} durationMs=$durationMs firstMs=$firstChunkMs")
                 _metrics.update {
                     it.copy(
+                        translatingActive = false,
                         ttsActive = false,
-                        lastSpokenClause = text,
+                        lastSpokenClause = ttsInputText,
                         stagedState = StagedClipState.READY,
                         stagedText = text,
+                        stagedTranslatedText = committedTranslatedText,
                         stagedDurationMs = durationMs,
                         stagedRemainingMs = durationMs,
                         stagedHasClip = true,
@@ -1763,7 +1883,7 @@ class VoiceChangerPipeline(
         } finally {
             synchronized(stagedLock) {
                 if (activeStagedOwnerSeq == reqSeq) {
-                    _metrics.update { it.copy(ttsActive = false) }
+                    _metrics.update { it.copy(translatingActive = false, ttsActive = false) }
                 }
             }
         }
@@ -1798,10 +1918,12 @@ class VoiceChangerPipeline(
             _metrics.update {
                 it.copy(
                     asrActive = false,
+                    translatingActive = false,
                     ttsActive = false,
                     vadSpeaking = false,
                     stagedState = stableState,
                     stagedText = clip?.text.orEmpty(),
+                    stagedTranslatedText = clip?.translatedText.orEmpty(),
                     stagedDurationMs = clip?.durationMs ?: 0,
                     stagedRemainingMs = if (stableState == StagedClipState.READY && clip != null) clip.durationMs else 0,
                     stagedRecordingMs = 0,
@@ -2254,6 +2376,15 @@ class VoiceChangerPipeline(
                 translatingActive = false,
                 vadSpeaking = false,
                 stagedState = stableState,
+                stagedText = clip?.text.orEmpty(),
+                stagedTranslatedText = clip?.translatedText.orEmpty(),
+                stagedDurationMs = clip?.durationMs ?: 0,
+                stagedRemainingMs = if (stableState == StagedClipState.READY && clip != null) clip.durationMs else 0,
+                stagedRecordingMs = 0,
+                stagedHasClip = clip != null,
+                stagedClipId = clip?.clipId ?: 0L,
+                stagedSpeakerId = clip?.speakerId.orEmpty(),
+                stagedCompletedNaturally = if (stableState == StagedClipState.DONE && clip != null) stagedCompletedNaturally else false,
             )
         }
     }

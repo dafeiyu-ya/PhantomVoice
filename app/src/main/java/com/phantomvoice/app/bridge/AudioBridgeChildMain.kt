@@ -350,7 +350,9 @@ object AudioBridgeChildMain {
         val injectorTrackRef = AtomicReference<AudioTrack?>(null)
         val micRecordRef = AtomicReference<AudioRecord?>(null)
         val remoteRecordRef = AtomicReference<AudioRecord?>(null)
-        val remoteRecLock = Any()
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+        val remoteRecLock = java.lang.Object()
+        var remoteReadInProgress = false
         val remoteRecGeneration = AtomicLong(0L)
         val remoteCaptureReadyFlag = AtomicBoolean(false)
         val muteOriginalActiveFlag = AtomicBoolean(false)
@@ -410,6 +412,11 @@ object AudioBridgeChildMain {
             synchronized(remoteRecLock) {
                 val oldRec = remoteRecordRef.getAndSet(null)
                 runCatching { oldRec?.stop() }
+                // 等待 remoteCaptureThread 从阻塞 read() 退出后再 release，彻底消除原生并发释放竞态
+                val waitDeadline = System.currentTimeMillis() + 300L
+                while (remoteReadInProgress && System.currentTimeMillis() < waitDeadline) {
+                    runCatching { remoteRecLock.wait(25L) }
+                }
                 runCatching { oldRec?.release() }
                 val oldPolicy = remotePolicyRef.getAndSet(null)
                 if (oldPolicy != null) {
@@ -862,9 +869,30 @@ object AudioBridgeChildMain {
                         recordingNow = true
                     }
 
-                    val readShorts = runCatching {
-                        rec.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
-                    }.getOrDefault(-1)
+                    val canRead = synchronized(remoteRecLock) {
+                        if (!running.get() || !remoteCaptureActive.get() ||
+                            remoteRecGeneration.get() != currentGen || remoteRecordRef.get() !== rec
+                        ) {
+                            false
+                        } else {
+                            remoteReadInProgress = true
+                            true
+                        }
+                    }
+                    if (!canRead) {
+                        recordingNow = false
+                        continue
+                    }
+                    val readShorts = try {
+                        runCatching {
+                            rec.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
+                        }.getOrDefault(-1)
+                    } finally {
+                        synchronized(remoteRecLock) {
+                            remoteReadInProgress = false
+                            remoteRecLock.notifyAll()
+                        }
+                    }
                     if (readShorts <= 0) {
                         if (!running.get()) break
                         val stoppedOrSwapped = !remoteCaptureActive.get() ||
@@ -1030,8 +1058,8 @@ object AudioBridgeChildMain {
 
             // 先停守护线程与监听回调，再注销系统策略与并发放行，杜绝退出瞬间重下发 a11y 白名单
             running.set(false)
-            callGuard?.interrupt()
-            runCatching { callGuard?.join(300) }
+            callGuard.interrupt()
+            runCatching { callGuard.join(300) }
             recCallback?.let { cb -> runCatching { audioManager.unregisterAudioRecordingCallback(cb) } }
             recCallback = null
             cleanupSystemPolicies()
@@ -1059,12 +1087,18 @@ object AudioBridgeChildMain {
             val micRecToRelease = micRecordRef.getAndSet(null)
             runCatching { micRecToRelease?.stop() }
             runCatching { micRecToRelease?.release() }
-            val remoteRecToRelease = synchronized(remoteRecLock) { remoteRecordRef.getAndSet(null) }
-            runCatching { remoteRecToRelease?.stop() }
+            val remoteRecToRelease = synchronized(remoteRecLock) {
+                val r = remoteRecordRef.getAndSet(null)
+                runCatching { r?.stop() }
+                val waitDeadline = System.currentTimeMillis() + 250L
+                while (remoteReadInProgress && System.currentTimeMillis() < waitDeadline) {
+                    runCatching { remoteRecLock.wait(25L) }
+                }
+                r
+            }
             runCatching { remoteRecToRelease?.release() }
             closeTransport()
             stdinWatcher?.interrupt()
-            callGuard?.interrupt()
         }
     }
 

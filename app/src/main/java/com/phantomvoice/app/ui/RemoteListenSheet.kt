@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.phantomvoice.app.data.PhantomSettings
+import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.engine.HeadsetAudioGuard
 import com.phantomvoice.app.service.EngineRunState
 import com.phantomvoice.app.service.RuntimeSnapshot
@@ -62,6 +63,7 @@ internal fun RemoteListenSheetOverlay(
     settings: PhantomSettings,
     runtime: RuntimeSnapshot,
     headsetConnected: Boolean,
+    hasOverlayPermission: Boolean = true,
     onToggleRemoteListen: () -> Unit,
     onPickRemoteSourceLang: () -> Unit,
     onPickRemoteTargetLang: () -> Unit,
@@ -311,7 +313,11 @@ internal fun RemoteListenSheetOverlay(
 
                 HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
 
-                val canAdjustSubtitle = runtime.runState == EngineRunState.RUNNING && remoteOn && subtitleOverlayOn
+                val canAdjustSubtitle = runtime.runState == EngineRunState.RUNNING &&
+                    settings.sceneMode == SceneMode.TRANSLATE &&
+                    remoteOn &&
+                    subtitleOverlayOn &&
+                    hasOverlayPermission
                 val effectiveUnlocked = unlocked && canAdjustSubtitle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -333,14 +339,15 @@ internal fun RemoteListenSheetOverlay(
                         Text(
                             text = when {
                                 !subtitleOverlayOn && remoteOn && dubbingOn -> "已关闭，仅听译文语音"
-                                !subtitleOverlayOn -> "已关闭，可在本页查看译文"
+                                !subtitleOverlayOn -> "已关闭，可在下方查看译文"
+                                !hasOverlayPermission -> "需先授予悬浮窗权限才能显示"
                                 effectiveUnlocked -> "拖动字幕条调整，点锁定完成"
                                 else -> "屏幕显示对方双语字幕"
                             },
                             color = InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }

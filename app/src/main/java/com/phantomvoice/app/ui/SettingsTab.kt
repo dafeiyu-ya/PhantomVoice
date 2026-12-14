@@ -110,6 +110,13 @@ import kotlinx.coroutines.delay
 // Tab 3：编辑式分章设置（统一 L1 棉纸卡片 + API 智能折叠 + 专属手册与诊断）
 // =============================================================================
 
+internal enum class SettingsFocusTarget {
+    NONE,
+    DOUBAO_API,
+    TRANSLATION_ENGINE,
+    DIAGNOSTICS,
+}
+
 @Composable
 internal fun SettingsTab(
     settings: PhantomSettings,
@@ -126,7 +133,8 @@ internal fun SettingsTab(
     liveInterpret2TestBusy: Boolean,
     hasOverlayPermission: Boolean,
     hasBatteryWhitelist: Boolean,
-    initialExpandDiagnostics: Boolean,
+    focusTarget: SettingsFocusTarget = SettingsFocusTarget.NONE,
+    focusRequestNonce: Int = 0,
     onUpdate: ((PhantomSettings) -> PhantomSettings) -> Unit,
     onResetCorruptedSettings: () -> Unit,
     onSwitchBackendMode: (BridgeBackendMode) -> Unit,
@@ -269,17 +277,30 @@ internal fun SettingsTab(
     var portDraft by remember(settings.mcpServerPort) { mutableStateOf(settings.mcpServerPort.toString()) }
     var copiedHint by remember { mutableStateOf("") }
     var aboutCopiedHint by remember { mutableStateOf("") }
-    var showDiagnostics by remember(initialExpandDiagnostics) { mutableStateOf(initialExpandDiagnostics) }
+    var showDiagnostics by remember { mutableStateOf(focusTarget == SettingsFocusTarget.DIAGNOSTICS) }
+    var doubaoSectionY by remember { mutableIntStateOf(0) }
+    var translationSectionY by remember { mutableIntStateOf(0) }
     var diagnosticsSectionY by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(initialExpandDiagnostics) {
-        if (initialExpandDiagnostics) {
-            showDiagnostics = true
-            delay(180L)
-            val targetY = (diagnosticsSectionY - 24).coerceAtLeast(0)
-            if (targetY > 0) {
-                scrollState.animateScrollTo(targetY)
-            }
+    LaunchedEffect(focusRequestNonce, focusTarget) {
+        if (focusTarget == SettingsFocusTarget.NONE) return@LaunchedEffect
+        when (focusTarget) {
+            SettingsFocusTarget.DOUBAO_API -> apiExpanded = true
+            SettingsFocusTarget.TRANSLATION_ENGINE -> arkExpanded = true
+            SettingsFocusTarget.DIAGNOSTICS -> showDiagnostics = true
+            SettingsFocusTarget.NONE -> Unit
+        }
+        // 等待 EditorialExpandEnter（220ms）完成，确保 scrollState.maxValue 充分撑开后精准滚动到位
+        delay(260L)
+        val rawY = when (focusTarget) {
+            SettingsFocusTarget.DOUBAO_API -> doubaoSectionY
+            SettingsFocusTarget.TRANSLATION_ENGINE -> translationSectionY
+            SettingsFocusTarget.DIAGNOSTICS -> diagnosticsSectionY
+            SettingsFocusTarget.NONE -> 0
+        }
+        val targetY = (rawY - 24).coerceAtLeast(0)
+        if (targetY > 0) {
+            scrollState.animateScrollTo(targetY)
         }
     }
 
@@ -550,34 +571,38 @@ internal fun SettingsTab(
 
                 WarmSwitchRow(
                     title = "悬浮球",
-                    subtitle = if (hasOverlayPermission) "单击展开 · 长按贴边 · 点空白收起" else "未授予悬浮窗权限",
+                    subtitle = when {
+                        !settings.floatingOverlayEnabled -> "已关闭，可随时重新开启"
+                        hasOverlayPermission -> "单击展开 · 长按贴边 · 点空白收起"
+                        else -> "未授予悬浮窗权限"
+                    },
                     checked = settings.floatingOverlayEnabled,
                     onCheckedChange = { on -> onUpdate { it.copy(floatingOverlayEnabled = on) } },
                 )
-                if (!hasOverlayPermission) {
-                    OutlinedButton(
-                        onClick = {
-                            val intent = Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                "package:${context.packageName}".toUri(),
-                            )
-                            runCatching { context.startActivity(intent) }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(0.75.dp, Terracotta.copy(alpha = 0.55f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                    ) {
-                        Text("开启悬浮窗权限", color = Terracotta, fontSize = 12.sp)
-                    }
-                }
                 AnimatedVisibility(
                     visible = settings.floatingOverlayEnabled,
                     enter = EditorialExpandEnter,
                     exit = EditorialExpandExit,
                 ) {
                     Column {
+                        if (!hasOverlayPermission) {
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        "package:${context.packageName}".toUri(),
+                                    )
+                                    runCatching { context.startActivity(intent) }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(0.75.dp, Terracotta.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                            ) {
+                                Text("开启悬浮窗权限", color = Terracotta, fontSize = 12.sp)
+                            }
+                        }
                         CardInsetDivider()
                         WarmSwitchRow(
                             title = "贴边液态吸附",
@@ -998,7 +1023,11 @@ internal fun SettingsTab(
         }
 
         // 03 · 豆包语音服务（已配置默认折叠为精致摘要行，未配置自动展开）
-        Column {
+        Column(
+            modifier = Modifier.onGloballyPositioned { coords ->
+                doubaoSectionY = coords.positionInParent().y.toInt()
+            },
+        ) {
             SectionEyebrow("03 · 豆包语音服务")
             PaperCard(contentPadding = PaddingValues(0.dp)) {
                 Row(
@@ -1032,7 +1061,7 @@ internal fun SettingsTab(
                             )
                             Text(
                                 text = if (apiExpanded) "语音识别与合成" else "点击配置密钥或试听",
-                                color = InkSub,
+                                color = InkFaint,
                                 fontSize = 11.5.sp,
                             )
                         }
@@ -1117,7 +1146,11 @@ internal fun SettingsTab(
         }
 
         // 04 · 翻译引擎（双引擎热切：火山方舟翻译 + 3.0 声线 ↔ 豆包同声传译 2.0 原声复刻）
-        Column {
+        Column(
+            modifier = Modifier.onGloballyPositioned { coords ->
+                translationSectionY = coords.positionInParent().y.toInt()
+            },
+        ) {
             val isAst2Selected = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
             SectionEyebrow("04 · 翻译引擎")
             PaperCard(contentPadding = PaddingValues(0.dp)) {
@@ -1272,7 +1305,11 @@ internal fun SettingsTab(
                             if (translationTestStatus.isNotBlank()) {
                                 Text(
                                     text = translationTestStatus,
-                                    color = if (translationTestStatus.startsWith("连通正常")) Sage else Terracotta,
+                                    color = when {
+                                        translationTestStatus.startsWith("连通正常") -> Sage
+                                        translationTestStatus.startsWith("正在") -> InkSub
+                                        else -> Rust
+                                    },
                                     fontSize = 12.sp,
                                     lineHeight = 17.sp,
                                 )
@@ -1366,7 +1403,11 @@ internal fun SettingsTab(
                             if (liveInterpret2TestStatus.isNotBlank()) {
                                 Text(
                                     text = liveInterpret2TestStatus,
-                                    color = if (liveInterpret2TestStatus.startsWith("连通正常")) Sage else Terracotta,
+                                    color = when {
+                                        liveInterpret2TestStatus.startsWith("连通正常") -> Sage
+                                        liveInterpret2TestStatus.startsWith("正在") -> InkSub
+                                        else -> Rust
+                                    },
                                     fontSize = 12.sp,
                                     lineHeight = 17.sp,
                                 )
@@ -1438,7 +1479,7 @@ internal fun SettingsTab(
                             Text(
                                 text = when {
                                     mcpRuntime.lastError.isNotBlank() -> mcpRuntime.lastError
-                                    needsBatteryExempt -> "建议开启后台保活 · 点击查看"
+                                    needsBatteryExempt -> if (mcpExpanded) "未开启后台保活" else "建议开启后台保活 · 点击查看"
                                     mcpRuntime.running && !mcpExpanded -> "运行中 :${mcpRuntime.port} · 点击配置"
                                     mcpRuntime.running -> "运行中 · 127.0.0.1:${mcpRuntime.port}"
                                     else -> "供本地 AI 助手语音控制本应用"

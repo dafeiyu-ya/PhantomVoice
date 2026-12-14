@@ -203,7 +203,11 @@ internal fun VoicePickerSheetOverlay(
                 if (previewStatus.isNotBlank()) {
                     Text(
                         text = previewStatus,
-                        color = Terracotta,
+                        color = when {
+                            previewStatus.startsWith("试听完成") || previewStatus.startsWith("试听播放中") -> Sage
+                            previewStatus.startsWith("正在") -> InkSub
+                            else -> Rust
+                        },
                         fontSize = 11.5.sp,
                         modifier = Modifier.padding(bottom = 8.dp),
                     )
@@ -255,14 +259,20 @@ internal fun VoicePickerSheetOverlay(
                         )
                     }
                     if (query.isNotEmpty()) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "清空搜索",
-                            tint = InkFaint,
+                        Box(
                             modifier = Modifier
-                                .size(15.dp)
-                                .warmTapClickable { queryState.clearText() },
-                        )
+                                .clip(CircleShape)
+                                .warmTapClickable { queryState.clearText() }
+                                .padding(6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清空搜索",
+                                tint = InkFaint,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
                     }
                 }
 
@@ -565,6 +575,7 @@ private fun CustomVoiceManageRow(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -575,11 +586,14 @@ private fun CustomVoiceManageRow(
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 Text(
                     text = DoubaoVoicePresets.resourceIdLabel(custom.resourceId),
                     color = if (selected) Terracotta else InkSub,
                     fontSize = 10.sp,
+                    maxLines = 1,
+                    softWrap = false,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (selected) PaperSheet.copy(alpha = 0.8f) else PaperLinen)

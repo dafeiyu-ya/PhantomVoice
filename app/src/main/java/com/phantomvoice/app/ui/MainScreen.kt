@@ -113,6 +113,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -219,7 +220,8 @@ fun PhantomMainScreen(
     if (languagePickerKind != null) {
         lastLanguagePickerKind = languagePickerKind!!
     }
-    var openDiagnosticsInSettings by remember { mutableStateOf(false) }
+    var settingsFocusTarget by remember { mutableStateOf(SettingsFocusTarget.NONE) }
+    var settingsFocusNonce by remember { mutableIntStateOf(0) }
     var hasOverlayPerm by remember { mutableStateOf(viewModel.hasOverlayPermission()) }
     var hasBatteryWhitelist by remember { mutableStateOf(viewModel.isIgnoringBatteryOptimizations()) }
     var toastTipVisible by remember { mutableStateOf(false) }
@@ -272,7 +274,7 @@ fun PhantomMainScreen(
     fun switchTab(target: Int) {
         if (target == selectedTab) return
         dismissInputFocus()
-        if (target != 2) openDiagnosticsInSettings = false
+        if (target != 2) settingsFocusTarget = SettingsFocusTarget.NONE
         prevTab = selectedTab
         slideDirection = if (target > selectedTab) 1f else -1f
         selectedTab = target
@@ -286,6 +288,12 @@ fun PhantomMainScreen(
                 prevTab = target
             }
         }
+    }
+
+    fun openSettingsSection(section: SettingsFocusTarget) {
+        settingsFocusTarget = section
+        settingsFocusNonce++
+        switchTab(2)
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -375,10 +383,14 @@ fun PhantomMainScreen(
                         onStop = { viewModel.stopEngine() },
                         onSelectSceneMode = { viewModel.selectSceneMode(it) },
                         onSelectMode = { viewModel.selectMode(it) },
-                        onOpenVoicePicker = { showVoicePicker = true },
+                        onOpenVoicePicker = {
+                            viewModel.stopTtsPreview(clearStatus = true)
+                            showVoicePicker = true
+                        },
                         onOpenRemoteListenSheet = { showRemoteListenSheet = true },
                         onPickSourceLang = { languagePickerKind = LanguagePickerKind.MY_SOURCE },
                         onPickTargetLang = { languagePickerKind = LanguagePickerKind.MY_TARGET },
+                        onPickRecordTargetLang = { languagePickerKind = LanguagePickerKind.RECORD_TARGET },
                         onSwapLanguages = { viewModel.swapTranslationLanguages() },
                         onStartRecordClip = { viewModel.startRecordClip() },
                         onFinishRecordClip = { viewModel.finishRecordClip() },
@@ -387,11 +399,9 @@ fun PhantomMainScreen(
                         onRearmStagedClip = { viewModel.rearmStagedClip() },
                         onClearStagedClip = { viewModel.clearStagedClip() },
                         onGoApps = { switchTab(1) },
-                        onGoSettings = { switchTab(2) },
-                        onGoDiagnostics = {
-                            openDiagnosticsInSettings = true
-                            switchTab(2)
-                        },
+                        onGoDoubaoSettings = { openSettingsSection(SettingsFocusTarget.DOUBAO_API) },
+                        onGoTranslationSettings = { openSettingsSection(SettingsFocusTarget.TRANSLATION_ENGINE) },
+                        onGoDiagnostics = { openSettingsSection(SettingsFocusTarget.DIAGNOSTICS) },
                     )
                 }
 
@@ -423,7 +433,8 @@ fun PhantomMainScreen(
                             liveInterpret2TestBusy = liveInterpret2TestBusy,
                             hasOverlayPermission = hasOverlayPerm,
                             hasBatteryWhitelist = hasBatteryWhitelist,
-                            initialExpandDiagnostics = openDiagnosticsInSettings,
+                            focusTarget = settingsFocusTarget,
+                            focusRequestNonce = settingsFocusNonce,
                             onUpdate = { viewModel.updateSettings(it) },
                             onResetCorruptedSettings = {
                                 viewModel.resetCorruptedSettings { ok ->
@@ -473,11 +484,11 @@ fun PhantomMainScreen(
             previewStatus = previewStatus,
             previewBusy = previewBusy,
             onSelectVoice = { id ->
-                viewModel.stopTtsPreview()
+                viewModel.stopTtsPreview(clearStatus = true)
                 viewModel.updateSettings { it.copy(speakerId = id) }
             },
             onSaveCustomVoice = { origId, name, speakerId, resourceId ->
-                viewModel.stopTtsPreview()
+                viewModel.stopTtsPreview(clearStatus = true)
                 val conflictErr = viewModel.saveCustomVoice(origId, name, speakerId, resourceId)
                 if (conflictErr != null) {
                     showTransientTip(conflictErr)
@@ -488,7 +499,7 @@ fun PhantomMainScreen(
             },
             onTestPreview = { viewModel.testTtsPreview() },
             onDismiss = {
-                viewModel.stopTtsPreview()
+                viewModel.stopTtsPreview(clearStatus = true)
                 showVoicePicker = false
             },
         )
@@ -499,6 +510,7 @@ fun PhantomMainScreen(
             settings = settings,
             runtime = runtime,
             headsetConnected = headsetConnected,
+            hasOverlayPermission = hasOverlayPerm,
             onToggleRemoteListen = { viewModel.toggleRemoteListen() },
             onPickRemoteSourceLang = { languagePickerKind = LanguagePickerKind.REMOTE_SOURCE },
             onPickRemoteTargetLang = { languagePickerKind = LanguagePickerKind.REMOTE_TARGET },
@@ -523,6 +535,7 @@ fun PhantomMainScreen(
                 settings.translationEngine,
             ).first
             LanguagePickerKind.REMOTE_TARGET -> TranslationLanguages.normalizeTarget(settings.remoteTargetLang)
+            LanguagePickerKind.RECORD_TARGET -> TranslationLanguages.normalizeTarget(settings.recordTargetLang)
         }
         val activeTargetForAutoCheck = when (activeKind) {
             LanguagePickerKind.MY_SOURCE -> settings.translationTargetLang
@@ -535,6 +548,10 @@ fun PhantomMainScreen(
             engineType = settings.translationEngine,
             pairedTargetCode = activeTargetForAutoCheck,
             selectedCode = activeSelectedCode,
+            recordTranslateEnabled = settings.recordTranslateEnabled,
+            arkKeyConfigured = settings.arkTranslation.isConfigured(),
+            onToggleRecordTranslate = { enabled -> viewModel.setRecordTranslateEnabled(enabled) },
+            onGoConfigureArkKey = { openSettingsSection(SettingsFocusTarget.TRANSLATION_ENGINE) },
             onSelect = { code ->
                 val curKind = languagePickerKind ?: return@LanguagePickerSheetOverlay
                 when (curKind) {
@@ -542,6 +559,7 @@ fun PhantomMainScreen(
                     LanguagePickerKind.MY_TARGET -> viewModel.setTranslationTargetLang(code)
                     LanguagePickerKind.REMOTE_SOURCE -> viewModel.setRemoteSourceLang(code)
                     LanguagePickerKind.REMOTE_TARGET -> viewModel.setRemoteTargetLang(code)
+                    LanguagePickerKind.RECORD_TARGET -> viewModel.setRecordTargetLang(code)
                 }
             },
             onDismiss = { languagePickerKind = null },
@@ -1174,6 +1192,7 @@ private fun ConsoleTab(
     onOpenRemoteListenSheet: () -> Unit,
     onPickSourceLang: () -> Unit,
     onPickTargetLang: () -> Unit,
+    onPickRecordTargetLang: () -> Unit,
     onSwapLanguages: () -> Unit,
     onStartRecordClip: () -> Unit,
     onFinishRecordClip: () -> Unit,
@@ -1182,7 +1201,8 @@ private fun ConsoleTab(
     onRearmStagedClip: () -> Unit,
     onClearStagedClip: () -> Unit,
     onGoApps: () -> Unit,
-    onGoSettings: () -> Unit,
+    onGoDoubaoSettings: () -> Unit,
+    onGoTranslationSettings: () -> Unit,
     onGoDiagnostics: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1219,23 +1239,30 @@ private fun ConsoleTab(
             lastSyncedExternalPage = targetSettingPage
         }
     }
-    // 仅在用户手势滑动落定到与外部状态不同的页面时回写业务层（避免外部刚切场景时被旧 settledPage 反向覆盖）
-    LaunchedEffect(pagerState.settledPage) {
-        val settled = pagerState.settledPage
-        if (settled != lastSyncedExternalPage) {
-            lastSyncedExternalPage = settled
-            val pageMode = pageToScene(settled)
-            if (settings.sceneMode != pageMode) {
-                onSelectSceneMode(pageMode)
+    // 在手势/翻页动画彻底落定后校验可见页与业务场景一致，消除外部切页被手势拉回原页导致的永久脱节
+    LaunchedEffect(pagerState) {
+        var wasScrolling = false
+        androidx.compose.runtime.snapshotFlow { pagerState.isScrollInProgress to pagerState.settledPage }
+            .collect { (scrolling, settled) ->
+                if (scrolling) {
+                    wasScrolling = true
+                } else if (wasScrolling) {
+                    wasScrolling = false
+                    lastSyncedExternalPage = settled
+                    val pageMode = pageToScene(settled)
+                    if (settings.sceneMode != pageMode) {
+                        onSelectSceneMode(pageMode)
+                    }
+                }
             }
-        }
     }
 
     val pagerProgress = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 2f)
     // 三段声道条在「实时对话(0)」与「实时翻译(1)」均保持展示，滑向「录音发送(2)」时 1:1 丝滑收起
     val channelStripExpansion = (2f - pagerProgress).coerceIn(0f, 1f)
-    // 独立「听对方」卡片仅在「实时翻译(1)」展示，左右滑动切模式时 1:1 跟手展开/收起
-    val translateCardExpansion = (1f - abs(pagerProgress - 1f)).coerceIn(0f, 1f)
+    // 底部配置卡上行槽位：在「实时对话(0)」收起，「实时翻译(1)」展示「听对方」，「录音发送(2)」无缝过渡为「变声翻译」
+    val topConfigRowExpansion = pagerProgress.coerceIn(0f, 1f)
+    val recordConfigBlend = (pagerProgress - 1f).coerceIn(0f, 1f)
     val activePage = pagerProgress.roundToInt().coerceIn(0, 2)
     val isTranslate = activePage == 1
     val isRecord = activePage == 2
@@ -1246,7 +1273,8 @@ private fun ConsoleTab(
     val isRunning = runtime.runState == EngineRunState.RUNNING
     val isAst2 = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
     val needsKey = !(isTranslate && isAst2) && !settings.effectiveAsrConfig().isConfigured()
-    val needsTranslationKey = isTranslate && !settings.isActiveTranslationConfigured()
+    val needsTranslationKey = (isTranslate && !settings.isActiveTranslationConfigured()) ||
+        (isRecord && settings.recordTranslateEnabled && !settings.arkTranslation.isConfigured())
     val needsApps = settings.targetPackages.isEmpty()
 
     val m = runtime.metrics
@@ -1273,10 +1301,16 @@ private fun ConsoleTab(
     val tgtLangLabel = remember(effectiveOutTargetCode) {
         TranslationLanguages.displayName(effectiveOutTargetCode)
     }
+    val recordTargetCode = remember(settings.recordTargetLang) {
+        TranslationLanguages.normalizeTarget(settings.recordTargetLang)
+    }
+    val recordTgtLabel = remember(recordTargetCode) {
+        TranslationLanguages.displayName(recordTargetCode)
+    }
 
     val targetRimColor = when {
         !isActive -> Hairline
-        runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL || (!isRecord && settings.voiceMode == VoiceMode.MUTE) -> InkFaint
+        runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL || settings.voiceMode == VoiceMode.MUTE -> InkFaint
         !isRecord && settings.voiceMode == VoiceMode.PASSTHROUGH -> Ochre
         isRecord && m.stagedState == StagedClipState.RECORDING -> Rust
         isRecord && (m.stagedState == StagedClipState.READY || m.stagedState == StagedClipState.DONE) -> Sage
@@ -1291,7 +1325,7 @@ private fun ConsoleTab(
 
     val emblemSpinMs = when {
         !isTabVisible -> 0
-        !isActive || (!isRecord && settings.voiceMode == VoiceMode.MUTE) || runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> 0
+        !isActive || settings.voiceMode == VoiceMode.MUTE || runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> 0
         isRecord && m.stagedState == StagedClipState.SYNTHESIZING -> 2600
         isRecord && m.stagedState == StagedClipState.RECORDING -> 3800
         isRecord && m.stagedState == StagedClipState.INJECTING -> 4400
@@ -1315,7 +1349,7 @@ private fun ConsoleTab(
         isRecord -> when (m.stagedState) {
             StagedClipState.IDLE -> "准备就绪"
             StagedClipState.RECORDING -> "正在录音 · ${formatSeconds(m.stagedRecordingMs)}"
-            StagedClipState.SYNTHESIZING -> "正在合成声线…"
+            StagedClipState.SYNTHESIZING -> if (m.translatingActive) "正在译为${recordTgtLabel}…" else "正在合成声线…"
             StagedClipState.READY -> "已备好 · ${formatSeconds(m.stagedDurationMs)}"
             StagedClipState.INJECTING -> "正在灌入 · 剩 ${formatSeconds(m.stagedRemainingMs)}"
             StagedClipState.DONE -> if (m.stagedCompletedNaturally) "灌入完成 · 可松手" else "上次语音已保留"
@@ -1333,14 +1367,19 @@ private fun ConsoleTab(
 
     val heroSub = when {
         runtime.runState == EngineRunState.ERROR -> runtime.statusMessage
+        runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL -> "系统通话期间自动暂停，挂断后自动恢复"
         !isRunning -> when {
+            isRecord && settings.recordTranslateEnabled -> "变声翻译（${recordTgtLabel}）· 预录或文字合成后自动灌入"
             isRecord -> "先预录或文字合成，开录时自动灌入"
             isTranslate && isAst2 -> "同声传译 2.0 · 原声复刻"
             isTranslate -> "实时双向翻译 · 支持 3.0 声线"
             else -> "实时语音变声 · 自动隔离系统通话"
         }
+        settings.voiceMode == VoiceMode.MUTE -> "已暂停向目标应用发送语音 · 点击解除闭麦"
+        !isRecord && settings.voiceMode == VoiceMode.PASSTHROUGH -> "直通本机麦克风原声 · 不做 AI 处理"
         isRecord && m.stagedState == StagedClipState.READY ->
             if (runtime.telemetry.targetRecording) "已检测到目标应用录音" else "到目标应用按住录音即可自动灌入"
+        isRecord && settings.recordTranslateEnabled -> "变声翻译 · 译为${recordTgtLabel}"
         isRecord -> "支持预录人声或文字合成"
         isTranslate -> {
             val pair = TranslationLanguages.shortPairLabel(effectiveOutSourceCode, effectiveOutTargetCode)
@@ -1354,29 +1393,30 @@ private fun ConsoleTab(
         else -> if (m.firstAudioLatencyMs > 0) "开口即变声 · 首包 ${m.firstAudioLatencyMs}ms" else "开口即变声 · 待机中"
     }
 
-    // U04：按屏幕密度将水平拖动与快甩阈值换算为 dp，消除高分屏裸像素过于敏感的问题
+    // U04：按密度与真实时间速度（VelocityTracker）判定快甩，兼容 60Hz/120Hz/240Hz 高刷屏
     val anchoredSwipeModifier = Modifier.pointerInput(pagerState) {
         val distanceThresholdPx = 42.dp.toPx()
-        val flickDeltaThresholdPx = 8.dp.toPx()
+        val flickVelocityThresholdPx = 420.dp.toPx()
+        val velocityTracker = VelocityTracker()
         var totalDrag = 0f
-        var lastDelta = 0f
         var startPage = 0
         detectHorizontalDragGestures(
             onDragStart = {
                 totalDrag = 0f
-                lastDelta = 0f
                 startPage = pagerState.currentPage
+                velocityTracker.resetTracking()
             },
-            onHorizontalDrag = { _, dragAmount ->
+            onHorizontalDrag = { change, dragAmount ->
                 totalDrag += dragAmount
-                lastDelta = dragAmount
+                velocityTracker.addPosition(change.uptimeMillis, Offset(totalDrag, 0f))
                 pagerScope.launch { pagerState.scrollBy(-dragAmount) }
             },
             onDragEnd = {
+                val vx = velocityTracker.calculateVelocity().x
                 val curFrac = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 2f)
                 val target = when {
-                    lastDelta < -flickDeltaThresholdPx || totalDrag < -distanceThresholdPx -> (startPage + 1).coerceAtMost(2)
-                    lastDelta > flickDeltaThresholdPx || totalDrag > distanceThresholdPx -> (startPage - 1).coerceAtLeast(0)
+                    vx < -flickVelocityThresholdPx || totalDrag < -distanceThresholdPx -> (startPage + 1).coerceAtMost(2)
+                    vx > flickVelocityThresholdPx || totalDrag > distanceThresholdPx -> (startPage - 1).coerceAtLeast(0)
                     else -> curFrac.roundToInt().coerceIn(0, 2)
                 }
                 pagerScope.launch { pagerState.animateScrollToPage(target) }
@@ -1403,6 +1443,9 @@ private fun ConsoleTab(
                 OverlayTextInputActivity.EXTRA_ENGINE_RUNNING,
                 runtime.runState == EngineRunState.RUNNING,
             )
+            if (settings.recordTranslateEnabled) {
+                putExtra(OverlayTextInputActivity.EXTRA_TRANSLATE_TARGET_LABEL, recordTgtLabel)
+            }
         }
         runCatching { context.startActivity(intent) }
     }
@@ -1658,15 +1701,15 @@ private fun ConsoleTab(
                                 color = Terracotta,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                modifier = Modifier.warmTapClickable(onClick = onGoSettings),
+                                modifier = Modifier.warmTapClickable(onClick = onGoDoubaoSettings),
                             )
                         } else if (needsTranslationKey) {
                             Text(
-                                if (isAst2) "去配同传 2.0 →" else "去填方舟 Key →",
+                                if (isTranslate && isAst2) "去配同传 2.0 →" else "去填方舟 Key →",
                                 color = Terracotta,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                modifier = Modifier.warmTapClickable(onClick = onGoSettings),
+                                modifier = Modifier.warmTapClickable(onClick = onGoTranslationSettings),
                             )
                         }
                         if (needsApps) {
@@ -1739,6 +1782,9 @@ private fun ConsoleTab(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .padding(end = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
@@ -1752,13 +1798,18 @@ private fun ConsoleTab(
                                     fontSize = 11.sp,
                                     letterSpacing = 1.2.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                                 if (cardIsTranslate) {
                                     Text(
                                         text = if (isAst2) "· 同传 2.0" else "· 方舟",
                                         color = InkFaint.copy(alpha = 0.85f),
                                         fontSize = 11.sp,
-                                        modifier = Modifier.warmTapClickable(onClick = onGoSettings),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.warmTapClickable(onClick = onGoTranslationSettings),
                                     )
                                 }
                             }
@@ -1778,12 +1829,15 @@ private fun ConsoleTab(
                                         color = InkMain,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(7.dp))
                                             .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
                                                 onPickSourceLang()
                                             }
-                                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                                            .padding(horizontal = 5.dp, vertical = 3.dp),
                                     )
                                     Box(
                                         modifier = Modifier
@@ -1808,12 +1862,15 @@ private fun ConsoleTab(
                                         color = Terracotta,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(7.dp))
                                             .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.72f) {
                                                 onPickTargetLang()
                                             }
-                                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                                            .padding(horizontal = 5.dp, vertical = 3.dp),
                                     )
                                 }
                             } else {
@@ -1821,9 +1878,9 @@ private fun ConsoleTab(
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    // 仅引擎运行中展示「文字合成」入口（待命态彻底隐藏，启动后平滑浮现）
+                                    // 仅引擎运行且非闭麦态展示「文字合成」入口（待命或闭麦态平滑隐藏，杜绝点进后被拒）
                                     AnimatedVisibility(
-                                        visible = cardIsRecord && isRunning,
+                                        visible = cardIsRecord && isRunning && settings.voiceMode == VoiceMode.AI_CHANGE,
                                         enter = fadeIn(tween(180)),
                                         exit = fadeOut(tween(140)),
                                     ) {
@@ -1931,6 +1988,42 @@ private fun ConsoleTab(
                                         )
                                     }
                                 }
+                            } else if (cardIsRecord && displayError.isBlank() && m.stagedText.isNotBlank() &&
+                                (m.stagedTranslatedText.isNotBlank() || (m.stagedState == StagedClipState.SYNTHESIZING && m.translatingActive))
+                            ) {
+                                val clipVoiceNote = if (m.stagedHasClip &&
+                                    m.stagedSpeakerId.isNotBlank() &&
+                                    m.stagedSpeakerId != settings.speakerId
+                                ) {
+                                    "（已备声线：${DoubaoVoicePresets.displayName(m.stagedSpeakerId, settings.customVoices)}）"
+                                } else {
+                                    ""
+                                }
+                                SelectionContainer(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(vertical = 1.dp),
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = if (clipVoiceNote.isNotEmpty()) "$clipVoiceNote ${m.stagedText}" else m.stagedText,
+                                            color = InkSub,
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = m.stagedTranslatedText.ifBlank { "正在译为${recordTgtLabel}…" },
+                                            color = if (m.stagedTranslatedText.isNotBlank()) InkMain else InkFaint,
+                                            fontSize = 14.sp,
+                                            lineHeight = 19.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             } else {
                                 val quoteText = when {
                                     displayError.isNotBlank() -> displayError
@@ -1949,9 +2042,9 @@ private fun ConsoleTab(
                                     !cardIsRecord && !cardIsTranslate && m.liveSubtitle.isNotBlank() -> m.liveSubtitle
                                     cardIsTranslate && !settings.isActiveTranslationConfigured() ->
                                         if (isAst2) {
-                                            "请先在「设置 → 豆包语音 / 翻译引擎」填入火山引擎 API Key。"
+                                            "请先在「设置 → 03 / 04」填写同传 2.0 密钥。"
                                         } else {
-                                            "请先在「设置 → 翻译引擎」填入火山方舟 API Key。"
+                                            "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key。"
                                         }
                                     cardIsTranslate && !isRunning ->
                                         if (isAst2) {
@@ -1961,10 +2054,20 @@ private fun ConsoleTab(
                                         }
                                     cardIsTranslate ->
                                         "开口说${srcLangLabel}，这里会显示实时双语字幕。"
+                                    cardIsRecord && settings.recordTranslateEnabled && !settings.arkTranslation.isConfigured() ->
+                                        "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key。"
                                     cardIsRecord && !isRunning ->
-                                        "先启动变声，再预录或文字合成，去目标应用按住录音即可灌入。"
+                                        if (settings.recordTranslateEnabled) {
+                                            "先启动变声，再预录或文字合成，将译为${recordTgtLabel}并用当前声线灌入。"
+                                        } else {
+                                            "先启动变声，再预录或文字合成，去目标应用按住录音即可灌入。"
+                                        }
                                     cardIsRecord ->
-                                        "点「开始预录」或「文字合成」，备好后去目标应用按住录音即可灌入。"
+                                        if (settings.recordTranslateEnabled) {
+                                            "点「开始预录」或「文字合成」，将自动译为${recordTgtLabel}并合成当前声线。"
+                                        } else {
+                                            "点「开始预录」或「文字合成」，备好后去目标应用按住录音即可灌入。"
+                                        }
                                     !isRunning ->
                                         "先启动变声，开口说话后这里会显示实时识别字幕。"
                                     else ->
@@ -2064,7 +2167,8 @@ private fun ConsoleTab(
                 val ast2VoiceCloneActive = isTranslate && isAst2
                 PaperCard(contentPadding = PaddingValues(0.dp)) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        // 实时翻译专属上行：「听对方」摘要行 + 一键开关 + 点击滑出底部暖纸抽屉
+                        // 实时翻译（「听对方」）与录音发送（「变声翻译」）共用上行配置槽位：
+                        // 实时对话→实时翻译 1:1 丝滑展开；实时翻译↔录音发送保持等高零抖动横向轻淡过渡。
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2073,23 +2177,56 @@ private fun ConsoleTab(
                                     val placeable = measurable.measure(
                                         constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity),
                                     )
-                                    val visibleH = (placeable.height * translateCardExpansion).roundToInt().coerceAtLeast(0)
+                                    val visibleH = (placeable.height * topConfigRowExpansion).roundToInt().coerceAtLeast(0)
                                     layout(placeable.width, visibleH) {
                                         if (visibleH > 0) {
                                             placeable.placeRelativeWithLayer(0, 0) {
-                                                alpha = ((translateCardExpansion - 0.14f) / 0.86f).coerceIn(0f, 1f)
-                                                translationY = -6.dp.toPx() * (1f - translateCardExpansion)
+                                                alpha = ((topConfigRowExpansion - 0.14f) / 0.86f).coerceIn(0f, 1f)
+                                                translationY = -6.dp.toPx() * (1f - topConfigRowExpansion)
                                             }
                                         }
                                     }
                                 },
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
-                                RemoteListenSummaryRow(
-                                    settings = settings,
-                                    runtime = runtime,
-                                    onOpenSheet = onOpenRemoteListenSheet,
-                                )
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    // 错峰淡出/淡入（0..0.42 淡出，0.50..1.0 淡入），彻底消除左右滑动中段叠字重影
+                                    if (recordConfigBlend < 0.48f) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .graphicsLayer {
+                                                    alpha = (1f - recordConfigBlend / 0.42f).coerceIn(0f, 1f)
+                                                    translationX = -8.dp.toPx() * (recordConfigBlend / 0.42f).coerceIn(0f, 1f)
+                                                },
+                                        ) {
+                                            RemoteListenSummaryRow(
+                                                settings = settings,
+                                                runtime = runtime,
+                                                enabled = recordConfigBlend < 0.35f,
+                                                onOpenSheet = onOpenRemoteListenSheet,
+                                            )
+                                        }
+                                    }
+                                    if (recordConfigBlend > 0.48f) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .graphicsLayer {
+                                                    val p = ((recordConfigBlend - 0.50f) / 0.50f).coerceIn(0f, 1f)
+                                                    alpha = p
+                                                    translationX = 8.dp.toPx() * (1f - p)
+                                                },
+                                        ) {
+                                            RecordTranslateSummaryRow(
+                                                settings = settings,
+                                                targetLabel = recordTgtLabel,
+                                                enabled = recordConfigBlend > 0.65f,
+                                                onOpenSheet = onPickRecordTargetLang,
+                                            )
+                                        }
+                                    }
+                                }
                                 HorizontalDivider(
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                     thickness = 0.6.dp,
@@ -2098,72 +2235,87 @@ private fun ConsoleTab(
                             }
                         }
 
-                        // 常驻下行：「AI 声线」摘要行（点击弹出暖纸声线选择抽屉）
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .warmTapClickable(
-                                    pressedScale = 0.985f,
-                                    pressedAlpha = 0.78f,
-                                    onClick = if (ast2VoiceCloneActive) onGoSettings else onOpenVoicePicker,
-                                )
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        // 常驻下行：「AI 声线 / 同传声线」摘要行（平滑过渡，杜绝硬跳）
+                        AnimatedContent(
+                            targetState = ast2VoiceCloneActive,
+                            transitionSpec = {
+                                fadeIn(tween(180, easing = EditorialEaseOut)) togetherWith fadeOut(tween(120))
+                            },
+                            label = "voice_summary_row_transition",
+                        ) { showAst2Clone ->
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .warmTapClickable(
+                                        pressedScale = 0.985f,
+                                        pressedAlpha = 0.78f,
+                                        onClick = if (showAst2Clone) onGoTranslationSettings else onOpenVoicePicker,
+                                    )
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (ast2VoiceCloneActive) Sage else Terracotta),
-                                )
-                                Text(
-                                    text = if (ast2VoiceCloneActive) "同传声线" else "AI 声线",
-                                    color = InkSub,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    letterSpacing = 0.5.sp,
-                                )
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.End,
-                                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(
-                                        text = if (ast2VoiceCloneActive) "原声复刻" else currentVoiceName,
-                                        fontFamily = FontFamily.Serif,
-                                        color = InkMain,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(if (showAst2Clone) Sage else Terracotta),
                                     )
                                     Text(
-                                        text = if (ast2VoiceCloneActive) {
-                                            "同传 2.0 · 点击切换引擎"
-                                        } else {
-                                            "豆包 3.0 · $currentVoiceTag"
-                                        },
-                                        color = InkFaint,
-                                        fontSize = 11.sp,
+                                        text = if (showAst2Clone) "同传声线" else "AI 声线",
+                                        color = InkSub,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        letterSpacing = 0.5.sp,
                                         maxLines = 1,
+                                        softWrap = false,
                                     )
                                 }
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                    contentDescription = if (ast2VoiceCloneActive) "切换翻译引擎" else "选择声线",
-                                    tint = InkFaint,
-                                    modifier = Modifier.size(18.dp),
-                                )
+
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .padding(start = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        horizontalAlignment = Alignment.End,
+                                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                                    ) {
+                                        Text(
+                                            text = if (showAst2Clone) "原声复刻" else currentVoiceName,
+                                            fontFamily = FontFamily.Serif,
+                                            color = InkMain,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = if (showAst2Clone) {
+                                                "同传 2.0 · 点击切换引擎"
+                                            } else {
+                                                "豆包 3.0 · $currentVoiceTag"
+                                            },
+                                            color = InkFaint,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                        contentDescription = if (showAst2Clone) "切换翻译引擎" else "选择声线",
+                                        tint = InkFaint,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -2220,10 +2372,10 @@ private fun ConsoleTab(
 private fun StartingShimmerPill() {
     val infinite = rememberInfiniteTransition(label = "start_shimmer")
     val sweep by infinite.animateFloat(
-        initialValue = -0.6f,
-        targetValue = 1.6f,
+        initialValue = -0.2f,
+        targetValue = 1.2f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1350, easing = EditorialEaseOut),
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
         label = "start_shimmer_sweep",
@@ -2344,7 +2496,7 @@ private fun WavyVoiceEmblem(
         }
     }
 
-    // 启动就绪瞬间荡出一圈克制的陶土涟漪
+    // 启动就绪瞬间荡出一圈克制的陶土涟漪（若中途停止/报错立即复位 1f，绝不留静止残影）
     val rippleProgress = remember { Animatable(1f) }
     var prevRunning by remember { mutableStateOf(isRunning) }
     LaunchedEffect(isRunning) {
@@ -2354,6 +2506,8 @@ private fun WavyVoiceEmblem(
                 targetValue = 1f,
                 animationSpec = tween(durationMillis = 720, easing = EditorialEaseOut),
             )
+        } else if (!isRunning) {
+            rippleProgress.snapTo(1f)
         }
         prevRunning = isRunning
     }
@@ -2521,6 +2675,7 @@ private fun SlidingSceneTabBar(
 private fun RemoteListenSummaryRow(
     settings: PhantomSettings,
     runtime: RuntimeSnapshot,
+    enabled: Boolean = true,
     onOpenSheet: () -> Unit,
 ) {
     val remoteOn = settings.remoteListenEnabled
@@ -2546,6 +2701,7 @@ private fun RemoteListenSummaryRow(
         modifier = Modifier
             .fillMaxWidth()
             .warmTapClickable(
+                enabled = enabled,
                 pressedScale = 0.985f,
                 pressedAlpha = 0.78f,
                 onClick = onOpenSheet,
@@ -2580,10 +2736,14 @@ private fun RemoteListenSummaryRow(
         }
 
         Row(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .padding(start = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(
+                modifier = Modifier.weight(1f, fill = false),
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
@@ -2614,6 +2774,102 @@ private fun RemoteListenSummaryRow(
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = "打开听对方设置",
+                tint = InkFaint,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 底部暖纸分组卡内的「变声翻译」摘要行（录音发送专属）：
+ * - 与「听对方」及「AI 声线」保持 100% 镜像对称（左：色点 + 标题；右：摘要 + 箭头），
+ *   点击整行弹出暖纸「预录变声翻译」开关与语种抽屉。
+ */
+@Composable
+private fun RecordTranslateSummaryRow(
+    settings: PhantomSettings,
+    targetLabel: String,
+    enabled: Boolean = true,
+    onOpenSheet: () -> Unit,
+) {
+    val trOn = settings.recordTranslateEnabled
+    val missingArkKey = trOn && !settings.arkTranslation.isConfigured()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .warmTapClickable(
+                enabled = enabled,
+                pressedScale = 0.985f,
+                pressedAlpha = 0.78f,
+                onClick = onOpenSheet,
+            )
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            missingArkKey -> Rust
+                            trOn -> Sage
+                            else -> InkFaint.copy(alpha = 0.45f)
+                        },
+                    ),
+            )
+            Text(
+                text = "变声翻译",
+                color = InkSub,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 0.5.sp,
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .padding(start = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f, fill = false),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = if (trOn) "译为$targetLabel" else "已关闭",
+                    fontFamily = FontFamily.Serif,
+                    color = if (trOn) InkMain else InkSub,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = when {
+                        missingArkKey -> "需先填方舟 Key"
+                        trOn -> "自动识别 · 译后变声"
+                        else -> "原语种合成 · 点击开启"
+                    },
+                    color = if (missingArkKey) Rust else InkFaint,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = "打开预录翻译设置",
                 tint = InkFaint,
                 modifier = Modifier.size(18.dp),
             )

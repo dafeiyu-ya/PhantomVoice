@@ -6,13 +6,13 @@
 
 </div>
 
-> 本文档严格对应 **v2.3.5** 最新代码实现，面向希望理解零 Hook 双独立 AudioPolicy 音频桥、双后端 IPC、双向实时翻译链路、三层悬浮球架构与本地 MCP 服务的开发者。
+> 本文档严格对应 **v2.4.0** 最新代码实现，面向希望理解零 Hook 双独立 AudioPolicy 音频桥、双后端 IPC、双向实时翻译与录音变声翻译链路、Android 16+ 原生实况通知、三层悬浮球架构与本地 MCP 服务的开发者。
 
 ---
 
 ## 1. 模块分层与包结构
 
-整个项目为单模块 Android 应用（Kotlin + Jetpack Compose + Kotlin Coroutines，最小支持 Android 14 / API 34，`arm64-v8a`），按职责清晰划分为 9 个包：
+整个项目为单模块 Android 应用（Kotlin + Jetpack Compose + Kotlin Coroutines，`minSdk 34` / `compileSdk 37 (minorApiLevel 2)` / `targetSdk 37`，支持 Android 14–17，`arm64-v8a`），按职责清晰划分为 9 个包：
 
 ```text
 com.phantomvoice.app
@@ -36,14 +36,15 @@ com.phantomvoice.app
 │   ├── TranslationModels.kt                   # 语种规范化、双向语种对解析与统一接口模型
 │   ├── VolcArkTranslationEngine.kt            # 引擎 A：火山方舟 doubao-seed-translation（并行预取保序）
 │   └── VolcLiveInterpret2Engine.kt            # 引擎 B：豆包同声传译 2.0（纯 Protobuf WebSocket 原声复刻）
-├── service/                                   # 前台编排服务与状态总线
+├── service/                                   # 前台编排服务、实况通知与状态总线
 │   ├── VoiceChangerService.kt                 # 主前台服务：统筹音频桥、流水线、浮窗与来电退让
+│   ├── LiveUpdateNotificationHelper.kt        # Android 16+ 标准 AOSP 实况通知（Promoted Ongoing / ProgressStyle）
 │   ├── PhantomRuntimeHub.kt                   # 跨界面/服务单向响应状态快照（RuntimeSnapshot）
 │   └── StartPreflightGuard.kt                 # 启动前白名单 / 密钥 / Shizuku / Root / 麦克风预检
 ├── overlay/                                   # 独立 WindowManager 悬浮交互层
-│   ├── FloatingOverlayController.kt           # 三层解耦波浪悬浮球（微标窗 / 面板窗 / 固定圆球窗）
-│   ├── SubtitleOverlayController.kt           # 点击穿透暖纸双语悬浮字幕条（支持解锁拖动定位）
-│   └── OverlayTextInputActivity.kt            # 暖纸多行文字合成浮卡（含 3.0 情感标签快插）
+│   ├── FloatingOverlayController.kt           # 三层解耦波浪悬浮球（微标窗 / 面板窗 / 固定圆球窗 + 可选展开音效）
+│   ├── SubtitleOverlayController.kt           # 自适应紧凑点击穿透暖纸双语悬浮字幕条（支持解锁拖动定位）
+│   └── OverlayTextInputActivity.kt            # 暖纸多行文字合成浮卡（实时同步翻译态 + 3.0 情感标签快插）
 ├── mcp/                                       # 本地回环 MCP 服务（AI Agent 语音联动）
 │   ├── McpServerService.kt                    # 独立轻量待命服务与可选 1px 透明防冻结锚点
 │   ├── LocalMcpHttpServer.kt                  # 纯标准库 127.0.0.1 HTTP 服务端 + 常量时间 Token 校验
@@ -63,7 +64,7 @@ com.phantomvoice.app
     ├── ManualScreen.kt                        # 内置 4 章可滑动使用手册与原理图解
     ├── VoicePickerSheet.kt                    # 音色抽屉、自定义 3.0 音色编辑器与内嵌试听
     ├── RemoteListenSheet.kt                   # 听对方下行监听配置抽屉
-    ├── LanguagePickerSheet.kt                 # 四类双向语种独立选择抽屉
+    ├── LanguagePickerSheet.kt                 # 5 类语种独立选择抽屉（含录音变声翻译目标语种与开关）
     ├── EditorialBottomSheet.kt                # 统一物理跟手下滑关闭暖纸抽屉容器
     ├── PhantomDesignTokens.kt                 # 色板、触控反馈与暖纸组件规范
     └── PhantomViewModel.kt                    # UI 状态编排、预检、试听与连通性测试
@@ -131,8 +132,8 @@ flowchart TD
     M["物理麦克风 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\n双门限迟滞 VAD + 400ms 开口预卷 + 外放回声门控"]
     VAD -->|"原声透传"| INJ["AudioBridgeHost\n24k/16k → 48kHz 注入"]
     VAD -->|"闭麦静音"| SIL["静音 / 舒适底噪"]
-    VAD -->|"实时对话 / 录音发送"| ASR["豆包流式 ASR\nBigModel Async"]
-    ASR --> SPLIT["增量分句发射器\nIncrementalClauseEmitter"]
+    VAD -->|"实时对话 / 录音发送（含可选变声翻译）"| ASR["豆包流式 ASR\nBigModel Async"]
+    ASR --> SPLIT["增量分句发射器 / 预录可选方舟翻译\nIncrementalClauseEmitter / VolcArk"]
     SPLIT --> TTS["豆包 TTS 3.0 持久连接池\n69 款内置 + 自定义复刻"]
 
     VAD -->|"实时翻译 · 引擎 A（方舟）"| ASR2["豆包 ASR（中英流式 / 多语句级路由）"]
@@ -163,7 +164,7 @@ flowchart LR
 
 ### 3.3 声学安全保护与并发事务保障
 - **实际音轨路由硬保护（`HeadsetAudioGuard` + `LocalMonitorPlayer`）**：实时对话与实时翻译场景仅在检测到耳机输出时允许开启耳返；`LocalMonitorPlayer` 使用块级代次队列（`TaggedAudioChunk`）与非阻塞静音保活，彻底杜绝 `flush()` 并发死锁、残留旧块写出或新首块被吞；挂载 `AudioRouting.OnRoutingChangedListener` 实时校验 `AudioTrack.routedDevice`，一旦实际路由回落到内置扬声器/听筒立即熔断清缓存并回写状态；耳机拔出经 800ms 防抖确认后自动强制关闭耳返并同步持久化。
-- **录音发送事务一致性**：新录制或文字合成请求在本地校验前先同步撤销旧稿 `READY` 自动待发资格；识别链路通过 `AsrEndReason` 严格校验收到服务端 `isFinal` 终包后才允许自动转正待发；所有提交、清空与再备操作均受 `activeStagedOwnerSeq` 事务所有权临界区保护，并区分自然灌完与保留旧稿状态。
+- **录音发送事务一致性与变声翻译**：新录制或文字合成请求在本地校验前先同步撤销旧稿 `READY` 自动待发资格；识别链路通过 `AsrEndReason` 严格校验收到服务端 `isFinal` 终包后才允许自动转正待发；开启「变声翻译」时，预录识别文本与文字合成均经 `VolcArkTranslationEngine` 自动识别源语译为独立目标语种（`recordTargetLang`）后交由当前 3.0 声线合成，同时保留原译双语状态；所有提交、清空、再备与目标应用录音回调均在 `stagedLock` 与 `activeStagedOwnerSeq` 事务边界内原子校验，严禁已自然灌完片段在并发停录时复活回 `READY`。
 - **双向翻译同代保序与多语种协议**：12 个非中英语种在 `bigmodel_nostream` 首包显式携带官方 `audio.language`；上下行管线均具备同配置代次 `turnSeq` 有界保序门控（默认 `1800ms` 上限），防止网络抖动导致倒序播报或原译字幕错配；切换方舟语种时立即取消在途 OkHttp 请求，避免旧请求阻塞新句；悬浮字幕按真实字幕事件序号驱动 10s 自动淡出，新错误优先显示不被旧译文遮挡。
 - **录音发送外放耳返**：灌注音频直接走 `r_submix` 虚拟轨且严格隔离真实麦克风透传，外放与耳机全状态允许安全耳返监听。
 
@@ -175,11 +176,13 @@ flowchart LR
 
 | 层级 | 窗口句柄 | 尺寸与属性 | 职责 |
 | :--- | :--- | :--- | :--- |
-| **Z=3（最顶层）** | `orbWindow` | **终身固定 `64dp × 64dp`** | 承载 5 瓣呼吸波浪球（`WavyOrbView`）与长按隐藏侧边微标（`EdgeDockPeekView`）；展开、收起、抽屉开关全程 **0 次 `relayoutWindow`**，支持跟手满屏拖拽、2D 临界阻尼弹簧贴边与可选「屏幕边缘液态引力」 |
-| **Z=2（中层）** | `panelWindow` | 展开前一次性预分配 `300dp × (76dp + 自适应抽屉高)` | 承载单一暖棉纸波浪云控制条与音色/语种滚动抽屉（`WavyPanelLayout`）；横竖屏按真实上下可用空间自动决策方向与抽屉高度，开关抽屉全程纯 GPU 120Hz 形变，0 次窗口尺寸重排 |
-| **Z=1（最底层）** | `badgeWindow` | `68dp × 28dp`，`FLAG_NOT_TOUCHABLE` | 独立承载球体正下方 0.00px 居中的暖纸状态微胶囊（带状态主色圆点），展开淡出、收起淡入，完全穿透点击 |
+| **Z=3（最顶层）** | `orbWindow` | **终身固定 `64dp × 64dp`** | 承载 5 瓣呼吸自转波浪球（`WavyOrbView`）与长按隐藏侧边微标（`EdgeDockPeekView`）；展开、收起、抽屉开关全程 **0 次 `relayoutWindow`**，支持跟手满屏拖拽、2D 临界阻尼弹簧贴边、可选「贴边液态吸附」与「点击展开音效」（`SoundPool` 仅在显示且正常响铃模式下按需加载播放） |
+| **Z=2（中层）** | `panelWindow` | 展开前一次性预分配 `316dp × (76dp + 自适应抽屉高)` | 承载单一暖棉纸波浪云控制条与音色/语种滚动抽屉（`WavyPanelLayout`，实时翻译与录音发送复用语种抽屉）；横竖屏按真实上下可用空间自动决策方向与抽屉高度，开关抽屉全程纯 GPU 120Hz 形变，0 次窗口尺寸重排 |
+| **Z=1（最底层）** | `badgeWindow` | `68dp × 28dp`，`FLAG_NOT_TOUCHABLE` | 独立承载球体正下方 0.00px 居中的纯文字暖纸状态微胶囊，展开淡出、收起淡入，完全穿透点击 |
 
-**单波浪云视觉融合**：展开进度 `morphX` 通过同一 VSync 回调同时驱动 `panelWindow` 与 `orbWindow`；`orbWindow` 在 `0 → 0.30` 进度内平滑收敛外波浪、外阴影与边缘引力为纯净圆形内嵌头像，将唯一波浪外轮廓无缝交接给底层 `panelWindow`；开合中途反向时通过缓动反函数无缝映射当前视觉进度，消除单帧形变跳变。
+**单波浪云视觉融合**：展开进度 `morphX` 与抽屉高度 `morphY` 采用二阶速度保持物理弹簧在同一 VSync 回调中驱动 `panelWindow` 与 `orbWindow`；`orbWindow` 在 `0 → 0.30` 进度内平滑收敛外波浪、外阴影与边缘引力为纯净圆形内嵌头像，将唯一波浪外轮廓无缝交接给底层 `panelWindow`，开合中途任意反向均保持速度连续零跳变。
+
+**Android 16+ 原生实况通知（`service/LiveUpdateNotificationHelper.kt`）**：在 Android 16 (API 36) 及以上通过纯 AOSP 标准 API（`POST_PROMOTED_NOTIFICATIONS`、`Notification.EXTRA_REQUEST_PROMOTED_ONGOING`、`setShortCriticalText`、`Notification.ProgressStyle`）构建静默实况胶囊，实时展示声道状态、翻译语种、录音变声翻译与灌入进度，并附带快捷操作；低版本或关闭开关时自动降级为常规静默前台通知。
 
 ---
 
@@ -202,4 +205,5 @@ flowchart LR
   - 运行态遥测、耳机状态、字幕与引擎状态由 `PhantomRuntimeHub` 聚合为不可变 `RuntimeSnapshot`，同步驱动 Compose 主界面、悬浮球与双语字幕条。
 - **三页保活与焦点管理**：
   - `MainScreen` 采用三页保活 + `graphicsLayer` 满帧切换，配合 `MainActivity` 的 `adjustResize|stateAlwaysHidden`、`ON_STOP` / 切页 / 滑动 / 关抽屉统一失焦收键盘与 `imePadding()`，确保输入体验连贯利落。
-- **测试覆盖**：`app/src/test` 包含完整的单元测试与集成回归用例（离线确定性运行 + 1 项按环境变量触发的实网云端延迟冒烟测试），覆盖二进制协议负向边界、Shizuku 跨进程安全退出与存活判定、流式起播防断粮与后句晚到 2.5s 轮询止损、语音条事务所有权与目标应用 UID 绑定（本地校验解除旧稿、ASR 缺终包拒绝自动待发、晚提交隔离、多目标 2→1 与跨应用切换/手动停止解除自动待发、闭麦解除自动待发、清稿联动清字幕与 MCP 专属 `requestToken` 隔离取消）、录音发送真麦隔离、上下行跨语种与同代保序及同会话多句清旧译文、4 轨下行拾音多选与静音原声策略、统一语种归一化规则、方舟可取消请求与 TTL 回退、12 语种 ASR `audio.language` 载荷校验、同传 2.0 `auto→zh/en` 及 `CancelSession` 编码、播放器块级代次 `flush` 边界、耳机耳返与下行播报路由守卫、悬浮球反向动画连续性、诊断状态细分与字幕错误优先展示及 MCP `Origin`/鉴权/歧义移除/回执/溢出防护。
+- **状态同步与字幕自适应**：`SubtitleOverlayController` 按横竖屏与折叠屏宽度自适应 `WRAP_CONTENT`（上限 76% 屏宽 / 320dp），锁定态自动隐藏顶栏眉标，仅在新句切换时柔和淡入（流式逐字扩展零频闪）；`OverlayTextInputActivity` 实时订阅 `PhantomRuntimeHub.snapshot`，输入期间通过悬浮球切换翻译或音色时自动同步。
+- **测试覆盖**：`app/src/test` 包含 **100+** 项确定性离线单元测试与集成回归用例（另含 1 项按环境变量触发的实网云端延迟冒烟测试），覆盖二进制协议负向边界、Shizuku 跨进程安全退出与存活判定、流式起播防断粮与后句晚到 2.5s 轮询止损、语音条事务所有权与目标应用 UID 绑定（含自然灌完与并发停录防复活保护、录音变声翻译双语状态与孤立目标语种）、录音发送真麦隔离、上下行跨语种与同代保序及同会话多句清旧译文、4 轨下行拾音多选与静音原声策略、统一语种归一化规则、方舟可取消请求与 TTL 回退、12 语种 ASR `audio.language` 载荷校验、同传 2.0 `auto→zh/en` 及 `CancelSession` 编码、播放器块级代次 `flush` 边界、耳机耳返与下行播报路由守卫、Android 16+ 实况通知文案与去重键、悬浮球反向动画连续性、诊断状态细分与字幕错误优先展示及 MCP `Origin`/鉴权/歧义移除/回执/溢出/变声翻译校验防护。

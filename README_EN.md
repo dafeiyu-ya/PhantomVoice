@@ -55,7 +55,7 @@
 | :--- | :--- | :--- |
 | **Realtime Chat** (Default) | Game voice chat & VoIP calls | Low-latency streaming voice conversion with instant hot-switch between `AI Voice / Passthrough / Mute` |
 | **Live Translation** | International gaming & cross-language calls | Switch seamlessly between **Volcengine Ark + 69 Doubao 3.0 Voices** (ZH/EN streaming auto-detect + 12 explicit language routes) and **Seed LiveInterpret 2.0** (end-to-end voice cloning); defaults to lossless original audio + click-through bilingual subtitles, with optional headset-only **Translate Remote Voice** (hardware-mutes selected downlink tracks while leaving unselected `USAGE_GAME` footsteps untouched) |
-| **Record & Send** | Voice messages (WeChat / QQ / Telegram) | Voice pre-recording or **Text-to-Voice** with quick-insert emotion tags (`[chuckle]`, `[sigh]`, `[whisper]`, etc.); automatically injects when the target app starts recording, with ear-monitor and haptic completion feedback |
+| **Record & Send** | Voice messages (WeChat / QQ / Telegram) | Voice pre-recording or **Text-to-Voice** with quick-insert emotion tags (`[chuckle]`, `[sigh]`, `[whisper]`, etc.), plus optional **Voice-Changing Translation** (auto-detects source language, translates via Volcengine Ark into 14 target languages, and speaks with the selected Doubao 3.0 voice — switchable from both the main console and floating orb); automatically injects when the target app starts recording, with ear-monitor and haptic completion feedback |
 
 ### 2. Zero-Hook · Non-Root & Root Backends
 - **No App Injection**: No Xposed, LSPosed, Zygisk, or Frida required. System partitions stay read-only, affecting only whitelisted apps.
@@ -66,9 +66,10 @@
 - Ships with **69 Doubao 3.0 voices** (Mandarin female/male, regional dialects, and English) with instant inline preview.
 - Save persistent **custom 3.0 voices & voice-cloning presets** without losing them when switching built-in voices.
 
-### 4. Warm Paper UI & Floating Wavy Orb
-- Editorial warm-paper design with terracotta accents, swipe-to-dismiss sheets, and a built-in 4-chapter interactive guide.
-- 5-petal breathing floating orb morphs into a unified wavy-cloud panel, adapts expansion direction to portrait/landscape space, glides freely on drag with spring edge snapping, and offers an optional **Screen-Edge Liquid Gravity** toggle in Settings.
+### 4. Warm Paper UI, Floating Wavy Orb & Android 16+ Live Updates
+- Editorial warm-paper design with terracotta accents, swipe-to-dismiss sheets, adaptive compact bilingual subtitle overlay (auto-hides header when locked), and a built-in 4-chapter interactive guide.
+- 5-petal spinning floating orb morphs via a 2nd-order velocity-preserving spring into a unified wavy-cloud panel, adapts expansion direction to portrait/landscape space, glides freely on drag with spring edge snapping, and offers optional **Edge Liquid Gravity** and **Orb Tap Sound** toggles in Settings.
+- **Android 16+ Standard Live Updates**: Pure AOSP Promoted Ongoing Notifications (zero vendor SDKs) showing status-bar pill state, translation language, and Record & Send progress (`Notification.ProgressStyle`) with quick actions.
 
 ### 5. Local MCP Voice Control (Optional)
 - Built-in local-only MCP server (disabled by default, protected by a random Bearer token) enabling local AI agents to control voice modes, voices, translation, and previews.

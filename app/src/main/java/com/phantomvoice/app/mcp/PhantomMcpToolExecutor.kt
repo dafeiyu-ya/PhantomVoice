@@ -28,6 +28,8 @@ import com.phantomvoice.app.service.PhantomRuntimeHub
 import com.phantomvoice.app.service.VoiceChangerService
 import com.phantomvoice.app.translation.TranslationEngineType
 import com.phantomvoice.app.translation.TranslationLanguages
+import com.phantomvoice.app.translation.TranslationRequest
+import com.phantomvoice.app.translation.VolcArkTranslationEngine
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -101,6 +103,8 @@ class PhantomMcpToolExecutor(
                     .put("pair_label", TranslationLanguages.shortPairLabel(settings.translationSourceLang, settings.translationTargetLang))
                     .put("ark_configured", settings.arkTranslation.isConfigured())
                     .put("live_interpret_2_configured", settings.effectiveLiveInterpret2Config().isConfigured())
+                    .put("record_translate_enabled", settings.recordTranslateEnabled)
+                    .put("record_target_lang", TranslationLanguages.normalizeTarget(settings.recordTargetLang))
                     .put("remote_listen_enabled", settings.remoteListenEnabled)
                     .put("remote_voice_dubbing_enabled", settings.remoteVoiceDubbingEnabled)
                     .put("remote_subtitle_overlay_enabled", settings.remoteSubtitleOverlayEnabled)
@@ -128,6 +132,9 @@ class PhantomMcpToolExecutor(
                     .apply {
                         if (includeTranscript) {
                             put("text", runtime.metrics.stagedText)
+                            if (runtime.metrics.stagedTranslatedText.isNotBlank()) {
+                                put("translated_text", runtime.metrics.stagedTranslatedText)
+                            }
                         }
                     },
             )
@@ -152,7 +159,11 @@ class PhantomMcpToolExecutor(
         val sceneLabel = when (settings.sceneMode) {
             SceneMode.REALTIME_CHAT -> "实时对话"
             SceneMode.TRANSLATE -> "实时翻译（${TranslationLanguages.shortPairLabel(settings.translationSourceLang, settings.translationTargetLang)}）"
-            SceneMode.RECORD_SEND -> "录音发送"
+            SceneMode.RECORD_SEND -> if (settings.recordTranslateEnabled) {
+                "录音发送（变声翻译 → ${TranslationLanguages.displayName(TranslationLanguages.normalizeTarget(settings.recordTargetLang))}）"
+            } else {
+                "录音发送"
+            }
         }
         val modeLabel = when (settings.voiceMode) {
             VoiceMode.AI_CHANGE -> "AI 变声"
@@ -631,10 +642,28 @@ class PhantomMcpToolExecutor(
             )
         }
         val currentSettings = settingsStore.current()
-        val ttsConfig = currentSettings.effectiveTtsConfig()
-        if (!ttsConfig.isConfigured()) {
+        // H03：在入口一次解析并锁定不可变目标 speakerId，先用模拟配置做全量密钥校验，绝不在失败前改写全局音色或切场景
+        val resolvedTargetSpeakerId = if (requestedVoice.isNotEmpty()) {
+            val resolved = resolveVoice(requestedVoice, currentSettings.customVoices)
+                ?: return McpToolCallResult(
+                    text = "未找到匹配的豆包 3.0 音色：「$requestedVoice」。请先调用 list_voices 查看可用音色。",
+                    isError = true,
+                )
+            resolved.id
+        } else {
+            currentSettings.speakerId
+        }
+        val effectivePrecheckSettings = currentSettings.copy(speakerId = resolvedTargetSpeakerId)
+        val effectiveTtsConfig = effectivePrecheckSettings.effectiveTtsConfig()
+        if (!effectiveTtsConfig.isConfigured()) {
             return McpToolCallResult(
-                text = "尚未在幻声AI「设置 → 豆包语音服务」填写火山引擎 API Key。",
+                text = "尚未在幻声AI「设置 → 03 · 豆包语音服务」填写火山引擎 API Key。",
+                isError = true,
+            )
+        }
+        if (currentSettings.recordTranslateEnabled && !currentSettings.arkTranslation.isConfigured()) {
+            return McpToolCallResult(
+                text = "当前已开启「录音发送 · 变声翻译」，但尚未在幻声AI「设置 → 04 · 翻译引擎」填写火山方舟 API Key。",
                 isError = true,
             )
         }
@@ -647,18 +676,12 @@ class PhantomMcpToolExecutor(
                 )
             }
         }
-        // H03：在入口一次解析并锁定不可变目标 speakerId，全流程仅使用该绑定值，杜绝并发切全局音色导致错绑另一音色
         val targetSpeakerId = if (requestedVoice.isNotEmpty()) {
-            val resolved = resolveVoice(requestedVoice, currentSettings.customVoices)
-                ?: return McpToolCallResult(
-                    text = "未找到匹配的豆包 3.0 音色：「$requestedVoice」。请先调用 list_voices 查看可用音色。",
-                    isError = true,
-                )
-            val voicePatch = applySettingsPatch(JSONObject().put("voice", resolved.id), allowEarMonitorWhenStopped = false)
+            val voicePatch = applySettingsPatch(JSONObject().put("voice", resolvedTargetSpeakerId), allowEarMonitorWhenStopped = false)
             if (voicePatch.isError) return voicePatch
-            resolved.id
+            resolvedTargetSpeakerId
         } else {
-            currentSettings.speakerId
+            resolvedTargetSpeakerId
         }
         val settings = settingsStore.current()
         val voiceName = DoubaoVoicePresets.displayName(targetSpeakerId, settings.customVoices)
@@ -737,9 +760,20 @@ class PhantomMcpToolExecutor(
                             .put("speaker_name", voiceName)
                             .put("duration_ms", p.stagedDurationMs)
                             .put("text", text)
+                            .put("translated", p.stagedTranslatedText.isNotBlank())
+                            .apply {
+                                if (p.stagedTranslatedText.isNotBlank()) {
+                                    put("translated_text", p.stagedTranslatedText)
+                                }
+                            }
                             .put("preview_requested", previewRequested)
+                        val translatedHint = if (p.stagedTranslatedText.isNotBlank()) {
+                            "（已译为：${p.stagedTranslatedText}）"
+                        } else {
+                            ""
+                        }
                         return McpToolCallResult(
-                            text = "已用「$voiceName」合成变声语音条（${durSec}s）并备好！现在切到目标应用按住说话即可自动灌入。",
+                            text = "已用「$voiceName」合成变声语音条（${durSec}s）${translatedHint}并备好！现在切到目标应用按住说话即可自动灌入。",
                             structuredContent = data,
                         )
                     }
@@ -770,13 +804,42 @@ class PhantomMcpToolExecutor(
             )
         }
 
-        // 若引擎未运行但用户勾选了 preview_locally：直接用豆包 3.0 合成并在本机平滑播报
+        // 若引擎未运行但用户勾选了 preview_locally：直接用已锁定目标音色的有效配置合成并在本机平滑播报
         if (previewLocally) {
+            val previewSettings = settings.copy(speakerId = targetSpeakerId)
+            val previewTtsConfig = previewSettings.effectiveTtsConfig()
+            var spokenText = text
+            var translatedText = ""
+            if (previewSettings.recordTranslateEnabled) {
+                val targetLang = TranslationLanguages.normalizeTarget(previewSettings.recordTargetLang)
+                val trResult = runCatching {
+                    VolcArkTranslationEngine(configProvider = { previewSettings.arkTranslation }).translate(
+                        TranslationRequest(
+                            text = text,
+                            sourceLang = TranslationLanguages.AUTO,
+                            targetLang = targetLang,
+                        ),
+                    )
+                }.getOrElse { err ->
+                    return McpToolCallResult(
+                        text = "变声翻译失败：${err.message ?: err.javaClass.simpleName}",
+                        isError = true,
+                    )
+                }
+                if (trResult.translatedText.isBlank()) {
+                    return McpToolCallResult(
+                        text = "变声翻译失败：未返回译文",
+                        isError = true,
+                    )
+                }
+                translatedText = trResult.translatedText.trim()
+                spokenText = translatedText
+            }
             val pcmOut = ByteArrayOutputStream(160 * 1024)
             DoubaoStreamingClients.synthesizePreview(
-                config = ttsConfig,
-                speakerId = settings.speakerId,
-                text = text,
+                config = previewTtsConfig,
+                speakerId = targetSpeakerId,
+                text = spokenText,
                 onAudio24k = { chunk ->
                     if (pcmOut.size() + chunk.size <= 24_000 * 2 * 40) {
                         pcmOut.write(chunk)
@@ -791,8 +854,9 @@ class PhantomMcpToolExecutor(
                 SmoothPreviewPlayer().playPcm24kMono(pcm)
             }
             val durSec = String.format(java.util.Locale.US, "%.1f", pcm.size / 48_000.0)
+            val trNote = if (translatedText.isNotBlank()) "（已译为：$translatedText）" else ""
             return McpToolCallResult(
-                text = "已用「$voiceName」在本机合成并播报完成（${durSec}s）。如需灌入微信/QQ 语音条，请先调用 start_voice_changer 启动变声引擎。",
+                text = "已用「$voiceName」在本机合成并播报完成（${durSec}s）${trNote}。如需灌入微信/QQ 语音条，请先调用 start_voice_changer 启动变声引擎。",
             )
         }
 
@@ -912,7 +976,8 @@ class PhantomMcpToolExecutor(
 
         fun parseStrictInt(key: String): Pair<Int?, McpToolCallResult?> {
             if (!args.has(key) || args.isNull(key)) return null to null
-            val v = args.opt(key)
+            val v: Any = args.opt(key)
+                ?: return null to McpToolCallResult(text = "参数 $key 类型错误：需要整数。", isError = true)
             // L02：窄化为 Int 前先在宽类型上校验有限性、整数语义与 Int 边界，禁止 64 位超大数静默截断绕回合理值
             return when (v) {
                 is Int -> v to null
@@ -946,6 +1011,26 @@ class PhantomMcpToolExecutor(
                 }
                 else -> null to McpToolCallResult(text = "参数 $key 类型错误：需要整数。", isError = true)
             }
+        }
+
+        var nextRecordTranslate = current.recordTranslateEnabled
+        val (parsedRecordTr, recordTrErr) = parseStrictBoolean("record_translate_enabled")
+        if (recordTrErr != null) return recordTrErr to null
+        if (parsedRecordTr != null) {
+            nextRecordTranslate = parsedRecordTr
+            changes.add("录音变声翻译 → ${if (nextRecordTranslate) "开启" else "关闭"}")
+        }
+
+        var nextRecordTgtLang = current.recordTargetLang
+        if (args.has("record_target_lang") && !args.isNull("record_target_lang")) {
+            val raw = args.optString("record_target_lang", "").trim().lowercase()
+            val found = TranslationLanguages.findByCode(raw)?.takeIf { it.code != TranslationLanguages.AUTO }
+                ?: return McpToolCallResult(
+                    text = "不支持的录音翻译目标语种代码：$raw（可选 en / zh / ja / ko / ru / es / fr / de 等）",
+                    isError = true,
+                ) to null
+            nextRecordTgtLang = found.code
+            changes.add("录音翻译目标语种 → ${found.nameZh}")
         }
 
         var nextRemoteListen = current.remoteListenEnabled
@@ -1195,6 +1280,8 @@ class PhantomMcpToolExecutor(
         val hasRemoteLangArg = hasTrEngineArg ||
             (args.has("remote_source_lang") && !args.isNull("remote_source_lang")) ||
             (args.has("remote_target_lang") && !args.isNull("remote_target_lang"))
+        val hasRecordTranslateArg = args.has("record_translate_enabled") && !args.isNull("record_translate_enabled")
+        val hasRecordTargetLangArg = args.has("record_target_lang") && !args.isNull("record_target_lang")
 
         val patchTransform: (PhantomSettings) -> PhantomSettings = { latest ->
             val mergedTargets = (latest.targetPackages + addSet) - removeSet
@@ -1231,6 +1318,8 @@ class PhantomMcpToolExecutor(
                     subtitleOverlayTouchLocked = finalSubtitleTouchLocked,
                     remoteSourceLang = if (hasRemoteLangArg) resolvedRemSrc else latest.remoteSourceLang,
                     remoteTargetLang = if (hasRemoteLangArg) resolvedRemTgt else latest.remoteTargetLang,
+                    recordTranslateEnabled = if (hasRecordTranslateArg) nextRecordTranslate else latest.recordTranslateEnabled,
+                    recordTargetLang = if (hasRecordTargetLangArg) nextRecordTgtLang else latest.recordTargetLang,
                 ),
                 headsetConnected = headsetConnected,
             )

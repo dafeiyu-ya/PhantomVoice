@@ -35,7 +35,6 @@ class SubtitleOverlayController(
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val density = context.resources.displayMetrics.density
 
     private var rootView: LinearLayout? = null
     private var rootParams: WindowManager.LayoutParams? = null
@@ -76,9 +75,7 @@ class SubtitleOverlayController(
             sourceText?.maxWidth = maxTextW
             translatedText?.maxWidth = maxTextW
             params.width = WindowManager.LayoutParams.WRAP_CONTENT
-            val minY = dpInt(36f)
-            val maxY = (bounds.height() * 0.78f).toInt().coerceAtLeast(minY)
-            params.y = loadSavedSubtitleY(bounds).coerceIn(minY, maxY)
+            params.y = clampSubtitleY(bounds, loadSavedSubtitleY(bounds))
             runCatching { wm.updateViewLayout(root, params) }
         }
     }
@@ -131,14 +128,20 @@ class SubtitleOverlayController(
 
         val trView = translatedText
         if (trView != null) {
-            val changed = display.primaryText != lastPrimaryText
-            lastPrimaryText = display.primaryText
-            trView.text = display.primaryText
+            val prevText = lastPrimaryText
+            val nextText = display.primaryText
+            val changed = nextText != prevText
+            lastPrimaryText = nextText
+            trView.text = nextText
             trView.setTextColor(if (display.isError) DANGER else INK_MAIN)
-            if (changed && shown) {
+            // 仅在切换新句子时柔和淡入；同一句流式逐字增量延伸时保持稳定零频闪
+            val isIncrementalGrowth = prevText.isNotEmpty() &&
+                nextText.length >= prevText.length &&
+                nextText.startsWith(prevText.take(minOf(4, prevText.length)))
+            if (changed && shown && prevText.isNotEmpty() && !isIncrementalGrowth) {
                 trView.animate().cancel()
-                trView.alpha = 0.45f
-                trView.animate().alpha(1f).setDuration(120L).start()
+                trView.alpha = 0.60f
+                trView.animate().alpha(1f).setDuration(130L).start()
             }
         }
 
@@ -209,7 +212,7 @@ class SubtitleOverlayController(
             gravity = Gravity.CENTER_HORIZONTAL
             maxLines = 1
             maxWidth = maxTextW
-            ellipsize = TextUtils.TruncateAt.END
+            ellipsize = TextUtils.TruncateAt.START
             setPadding(0, 0, 0, dpInt(1f))
             visibility = View.GONE
         }
@@ -218,7 +221,7 @@ class SubtitleOverlayController(
             setTextColor(INK_MAIN)
             gravity = Gravity.CENTER_HORIZONTAL
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            maxLines = 2
+            maxLines = 3
             maxWidth = maxTextW
             ellipsize = TextUtils.TruncateAt.END
             setLineSpacing(dp(1.5f), 1f)
@@ -228,8 +231,6 @@ class SubtitleOverlayController(
         container.addView(srcTv)
         container.addView(trTv)
 
-        val minY = dpInt(36f)
-        val maxInitY = (bounds.height() * 0.78f).toInt().coerceAtLeast(minY)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -241,7 +242,7 @@ class SubtitleOverlayController(
             windowAnimations = 0
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             x = 0
-            y = savedY.coerceIn(minY, maxInitY)
+            y = clampSubtitleY(bounds, savedY)
         }
 
         var downRawX = 0f
@@ -251,7 +252,13 @@ class SubtitleOverlayController(
         val touchSlop = dp(6f)
 
         container.setOnTouchListener { _, event ->
-            if (isTouchLocked) return@setOnTouchListener false
+            if (isTouchLocked) {
+                if (dragged) {
+                    dragged = false
+                    saveSubtitleY(screenBounds(), params.y)
+                }
+                return@setOnTouchListener false
+            }
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -267,14 +274,14 @@ class SubtitleOverlayController(
                         dragged = true
                     }
                     if (dragged) {
-                        val maxY = (screenBounds().height() * 0.82f).toInt().coerceAtLeast(dpInt(28f))
-                        params.y = (startY + dy.toInt()).coerceIn(dpInt(28f), maxY)
+                        params.y = clampSubtitleY(screenBounds(), startY + dy.toInt())
                         runCatching { wm.updateViewLayout(container, params) }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (dragged) {
+                        dragged = false
                         saveSubtitleY(screenBounds(), params.y)
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         onRequestLock()
@@ -309,6 +316,8 @@ class SubtitleOverlayController(
     private fun hideOnMain() {
         mainHandler.removeCallbacks(autoFadeRunnable)
         val view = rootView
+        translatedText?.animate()?.cancel()
+        view?.animate()?.cancel()
         rootView = null
         rootParams = null
         headerText = null
@@ -325,12 +334,20 @@ class SubtitleOverlayController(
 
     private fun screenBounds(): Rect = wm.currentWindowMetrics.bounds
 
+    private fun clampSubtitleY(bounds: Rect, yPx: Int): Int {
+        val minY = dpInt(28f)
+        val maxY = (bounds.height() * 0.82f).toInt().coerceAtLeast(minY)
+        return yPx.coerceIn(minY, maxY)
+    }
+
     private fun subtitleYKey(bounds: Rect): String =
         if (bounds.width() > bounds.height()) KEY_SUBTITLE_Y_LANDSCAPE else KEY_SUBTITLE_Y_PORTRAIT
 
     private fun loadSavedSubtitleY(bounds: Rect): Int {
         val key = subtitleYKey(bounds)
-        val defaultY = (bounds.height() * if (bounds.width() > bounds.height()) 0.09f else 0.14f).toInt()
+        val defaultY = (bounds.height() * if (bounds.width() > bounds.height()) 0.09f else 0.14f)
+            .toInt()
+            .coerceAtLeast(dpInt(28f))
         if (prefs.contains(key)) {
             return prefs.getInt(key, defaultY)
         }
@@ -350,8 +367,8 @@ class SubtitleOverlayController(
         return (outerMax - dpInt(22f)).coerceAtLeast(dpInt(140f))
     }
 
-    private fun dp(v: Float): Float = v * density
-    private fun dpInt(v: Float): Int = (v * density + 0.5f).toInt()
+    private fun dp(v: Float): Float = v * context.resources.displayMetrics.density
+    private fun dpInt(v: Float): Int = (v * context.resources.displayMetrics.density + 0.5f).toInt()
 
     internal data class SubtitleDisplay(
         val primaryText: String,

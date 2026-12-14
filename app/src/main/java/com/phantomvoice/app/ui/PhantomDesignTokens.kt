@@ -350,7 +350,8 @@ internal fun EditorialSegmentedBar(
                         .fillMaxHeight()
                         .warmTapClickable(pressedScale = 0.96f, pressedAlpha = 0.78f) {
                             onSelect(idx)
-                        },
+                        }
+                        .padding(horizontal = 4.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(

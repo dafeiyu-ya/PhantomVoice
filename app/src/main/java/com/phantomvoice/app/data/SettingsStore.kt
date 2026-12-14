@@ -94,5 +94,8 @@ class SettingsStore(private val context: Context) {
         endpointSilenceMs = settings.endpointSilenceMs.coerceIn(300, 2000),
         vadRmsThreshold = settings.vadRmsThreshold.coerceIn(80, 2000),
         mcpServerPort = settings.mcpServerPort.coerceIn(1024, 65535),
+        recordTargetLang = settings.recordTargetLang.trim().takeIf { code ->
+            com.phantomvoice.app.translation.TranslationLanguages.targetOptions.any { it.code == code }
+        } ?: "en",
     )
 }

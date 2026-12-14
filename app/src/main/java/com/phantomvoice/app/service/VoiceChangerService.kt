@@ -168,6 +168,8 @@ class VoiceChangerService : Service() {
             },
             onSwapTranslationLanguages = { swapTranslationLanguages() },
             onSelectTranslationTargetLang = { code -> selectTranslationTargetLang(code) },
+            onToggleRecordTranslate = { toggleRecordTranslateFromOverlay() },
+            onSelectRecordTargetLang = { code -> selectRecordTargetLangFromOverlay(code) },
             onSelectRemoteSourceLang = { code -> selectRemoteSourceLang(code) },
             onSelectRemoteTargetLang = { code -> selectRemoteTargetLang(code) },
             onTogglePreserveTimbre = { toggleLiveInterpret2PreserveTimbre() },
@@ -189,6 +191,8 @@ class VoiceChangerService : Service() {
         registerHeadsetProtection()
 
         scope.launch {
+            // 独立记录上一次已提交处理的下行捕获态，杜绝悬浮球乐观预写 settingsState.value 掩盖边沿跳变（绕过 M01/M03）
+            var lastCollectedWantRemoteCapture = false
             settingsStore.settingsFlow.collectLatest { rawSettings ->
                 val prev = settingsState.value
                 // 从原声透传切入「录音发送」时自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
@@ -220,6 +224,8 @@ class VoiceChangerService : Service() {
                         liveInterpret2PreserveTimbre = !settings.liveInterpret2.denoise,
                         translationSourceLang = settings.translationSourceLang,
                         translationTargetLang = settings.translationTargetLang,
+                        recordTranslateEnabled = settings.recordTranslateEnabled,
+                        recordTargetLang = settings.recordTargetLang,
                         remoteSourceLang = settings.remoteSourceLang,
                         remoteTargetLang = settings.remoteTargetLang,
                         remoteListenEnabled = settings.remoteListenEnabled,
@@ -232,7 +238,8 @@ class VoiceChangerService : Service() {
                     )
                 }
                 val wantRemoteCapture = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
-                val prevWantRemoteCapture = prev.sceneMode == SceneMode.TRANSLATE && prev.remoteListenEnabled
+                val prevWantRemoteCapture = lastCollectedWantRemoteCapture
+                lastCollectedWantRemoteCapture = wantRemoteCapture
                 dispatchRemoteCaptureEnabled(wantRemoteCapture)
                 if (!wantRemoteCapture && prevWantRemoteCapture) {
                     // M01：关闭听对方或切离实时翻译时同步失效下行在途回合与播报缓冲
@@ -633,6 +640,30 @@ class VoiceChangerService : Service() {
         updateNotification()
     }
 
+    private fun toggleRecordTranslateFromOverlay() {
+        val cur = settingsState.value
+        val next = !cur.recordTranslateEnabled
+        settingsState.value = cur.copy(recordTranslateEnabled = next)
+        scope.launch {
+            settingsStore.update { it.copy(recordTranslateEnabled = next) }
+        }
+        PhantomRuntimeHub.update { it.copy(recordTranslateEnabled = next) }
+        overlayController?.render(PhantomRuntimeHub.snapshot.value)
+        updateNotification()
+    }
+
+    private fun selectRecordTargetLangFromOverlay(code: String) {
+        val normalized = TranslationLanguages.normalizeTarget(code)
+        val cur = settingsState.value
+        settingsState.value = cur.copy(recordTranslateEnabled = true, recordTargetLang = normalized)
+        scope.launch {
+            settingsStore.update { it.copy(recordTranslateEnabled = true, recordTargetLang = normalized) }
+        }
+        PhantomRuntimeHub.update { it.copy(recordTranslateEnabled = true, recordTargetLang = normalized) }
+        overlayController?.render(PhantomRuntimeHub.snapshot.value)
+        updateNotification()
+    }
+
     private fun selectRemoteSourceLang(code: String) {
         val cur = settingsState.value
         val (nextSource, nextTarget) = TranslationLanguages.applySourceChange(
@@ -724,6 +755,16 @@ class VoiceChangerService : Service() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
                 putExtra(OverlayTextInputActivity.EXTRA_VOICE_NAME, voiceName)
                 putExtra(OverlayTextInputActivity.EXTRA_INITIAL_TEXT, initialText)
+                putExtra(
+                    OverlayTextInputActivity.EXTRA_ENGINE_RUNNING,
+                    snap.runState == EngineRunState.RUNNING,
+                )
+                if (snap.recordTranslateEnabled) {
+                    val targetLabel = TranslationLanguages.displayName(
+                        TranslationLanguages.normalizeTarget(snap.recordTargetLang),
+                    )
+                    putExtra(OverlayTextInputActivity.EXTRA_TRANSLATE_TARGET_LABEL, targetLabel)
+                }
             }
             startActivity(intent)
         }
@@ -852,6 +893,8 @@ class VoiceChangerService : Service() {
                     liveInterpret2PreserveTimbre = !settings.liveInterpret2.denoise,
                     translationSourceLang = settings.translationSourceLang,
                     translationTargetLang = settings.translationTargetLang,
+                    recordTranslateEnabled = settings.recordTranslateEnabled,
+                    recordTargetLang = settings.recordTargetLang,
                     remoteSourceLang = settings.remoteSourceLang,
                     remoteTargetLang = settings.remoteTargetLang,
                     remoteListenEnabled = settings.remoteListenEnabled,
@@ -859,7 +902,7 @@ class VoiceChangerService : Service() {
                     remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
                     subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
                     overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
-                        overlayTapSoundEnabled = settings.overlayTapSoundEnabled,
+                    overlayTapSoundEnabled = settings.overlayTapSoundEnabled,
                     bridgeBackendMode = settings.bridgeBackendMode,
                     mode = settings.voiceMode,
                     statusMessage = "正在拉起 $backendLabel 音频桥（白名单 ${uids.size} 个应用）…",
@@ -1690,6 +1733,8 @@ class VoiceChangerService : Service() {
                         liveInterpret2PreserveTimbre = !settingsState.value.liveInterpret2.denoise,
                         translationSourceLang = settingsState.value.translationSourceLang,
                         translationTargetLang = settingsState.value.translationTargetLang,
+                        recordTranslateEnabled = settingsState.value.recordTranslateEnabled,
+                        recordTargetLang = settingsState.value.recordTargetLang,
                         remoteSourceLang = settingsState.value.remoteSourceLang,
                         remoteTargetLang = settingsState.value.remoteTargetLang,
                         remoteListenEnabled = settingsState.value.remoteListenEnabled,

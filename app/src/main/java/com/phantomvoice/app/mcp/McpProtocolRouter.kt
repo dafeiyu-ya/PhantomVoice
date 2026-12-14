@@ -411,6 +411,8 @@ class McpProtocolRouter(
                         )
                         .put("translation_source_lang", prop("string", "可选实时翻译源语种代码（如 auto / zh / en / ja / ko）"))
                         .put("translation_target_lang", prop("string", "可选实时翻译目标语种代码（如 en / zh / ja / ko / ru / es / fr / de）"))
+                        .put("record_translate_enabled", prop("boolean", "可选是否开启「录音发送 · 变声翻译」（自动识别源语并译为目标语种后再用当前 3.0 声线合成）"))
+                        .put("record_target_lang", prop("string", "可选录音变声翻译目标语种代码（如 en / ja / ko / zh / fr / es 等）"))
                         .put(
                             "translation_engine",
                             prop(
@@ -472,6 +474,8 @@ class McpProtocolRouter(
                         )
                         .put("translation_source_lang", prop("string", "实时翻译源语种代码（如 auto / zh / en / ja / ko）"))
                         .put("translation_target_lang", prop("string", "实时翻译目标语种代码（如 en / zh / ja / ko / ru / es / fr / de）"))
+                        .put("record_translate_enabled", prop("boolean", "开启或关闭「录音发送 · 变声翻译」（预录与文字合成自动译为目标语种后变声）"))
+                        .put("record_target_lang", prop("string", "录音变声翻译目标语种代码（如 en / ja / ko / zh / fr / es 等）"))
                         .put(
                             "translation_engine",
                             prop(

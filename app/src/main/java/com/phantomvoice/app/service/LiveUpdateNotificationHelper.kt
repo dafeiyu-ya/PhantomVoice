@@ -168,7 +168,16 @@ internal object LiveUpdateNotificationHelper {
         }
 
         if (isRecord) {
-            val title = "幻声AI · 录音发送"
+            val recTranslateOn = snapshot.recordTranslateEnabled
+            val recTargetCode = TranslationLanguages.normalizeTarget(snapshot.recordTargetLang)
+            val recTargetName = TranslationLanguages.displayName(recTargetCode)
+            val recTargetShort = TranslationLanguages.shortName(recTargetCode)
+            val recTag = if (recTranslateOn) "TR:$recTargetCode" else "RAW"
+            val title = if (recTranslateOn) {
+                "幻声AI · 变声翻译（$recTargetName）"
+            } else {
+                "幻声AI · 录音发送"
+            }
             if (snapshot.mode == VoiceMode.MUTE) {
                 return NotificationSpec(
                     shortChipText = "已静音",
@@ -178,7 +187,7 @@ internal object LiveUpdateNotificationHelper {
                         ActionSpec(REQUEST_ACT_UNMUTE, "解除闭麦", VoiceChangerService.ACTION_SET_MODE, VoiceMode.AI_CHANGE),
                         stopAction,
                     ),
-                    dedupKey = "REC|MUTE|$voiceName",
+                    dedupKey = "REC|MUTE|$recTag|$voiceName",
                 )
             }
             return when (m.stagedState) {
@@ -187,26 +196,35 @@ internal object LiveUpdateNotificationHelper {
                     NotificationSpec(
                         shortChipText = "录音 ${recSec}s",
                         title = title,
-                        contentText = "正在录音 ${recSec} 秒 · $voiceName",
+                        contentText = if (recTranslateOn) {
+                            "正在录音 ${recSec} 秒 · 译为${recTargetName} · $voiceName"
+                        } else {
+                            "正在录音 ${recSec} 秒 · $voiceName"
+                        },
                         actions = listOf(
                             ActionSpec(REQUEST_ACT_REC_FINISH, "完成", VoiceChangerService.ACTION_RECORD_FINISH),
                             ActionSpec(REQUEST_ACT_REC_CANCEL, "取消", VoiceChangerService.ACTION_RECORD_CANCEL),
                             stopAction,
                         ),
-                        dedupKey = "REC|RECORDING|$recSec|$voiceName",
+                        dedupKey = "REC|RECORDING|$recTag|$recSec|$voiceName",
                     )
                 }
                 StagedClipState.SYNTHESIZING -> {
+                    val translatingNow = m.translatingActive
                     NotificationSpec(
-                        shortChipText = "合成中",
+                        shortChipText = if (translatingNow) "翻译中" else "合成中",
                         title = title,
-                        contentText = "正在合成声线 · $voiceName",
+                        contentText = if (translatingNow) {
+                            "正在译为${recTargetName} · $voiceName"
+                        } else {
+                            "正在合成声线 · $voiceName"
+                        },
                         progressPercent = PROGRESS_INDETERMINATE,
                         actions = listOf(
                             ActionSpec(REQUEST_ACT_REC_CANCEL, "取消", VoiceChangerService.ACTION_RECORD_CANCEL),
                             stopAction,
                         ),
-                        dedupKey = "REC|SYNTH|$voiceName",
+                        dedupKey = "REC|SYNTH|$recTag|$translatingNow|$voiceName",
                     )
                 }
                 StagedClipState.READY -> {
@@ -220,7 +238,7 @@ internal object LiveUpdateNotificationHelper {
                             ActionSpec(REQUEST_ACT_REC_START, "重录", VoiceChangerService.ACTION_RECORD_START),
                             stopAction,
                         ),
-                        dedupKey = "REC|READY|$durSec|$voiceName",
+                        dedupKey = "REC|READY|$recTag|$durSec|$voiceName",
                     )
                 }
                 StagedClipState.INJECTING -> {
@@ -238,7 +256,7 @@ internal object LiveUpdateNotificationHelper {
                             ActionSpec(REQUEST_ACT_REC_CANCEL, "停止灌入", VoiceChangerService.ACTION_RECORD_CANCEL),
                             stopAction,
                         ),
-                        dedupKey = "REC|INJECT|$remSec|$steppedPct",
+                        dedupKey = "REC|INJECT|$recTag|$remSec|$steppedPct",
                     )
                 }
                 StagedClipState.DONE -> {
@@ -259,19 +277,23 @@ internal object LiveUpdateNotificationHelper {
                         title = title,
                         contentText = content,
                         actions = acts,
-                        dedupKey = "REC|DONE|${m.stagedCompletedNaturally}|${m.stagedHasClip}|$voiceName",
+                        dedupKey = "REC|DONE|$recTag|${m.stagedCompletedNaturally}|${m.stagedHasClip}|$voiceName",
                     )
                 }
                 StagedClipState.IDLE -> {
                     NotificationSpec(
-                        shortChipText = "待录音",
+                        shortChipText = if (recTranslateOn) "译:$recTargetShort" else "待录音",
                         title = title,
-                        contentText = "就绪 · $voiceName",
+                        contentText = if (recTranslateOn) {
+                            "变声翻译（$recTargetName）· $voiceName"
+                        } else {
+                            "就绪 · $voiceName"
+                        },
                         actions = listOf(
                             ActionSpec(REQUEST_ACT_REC_START, "预录", VoiceChangerService.ACTION_RECORD_START),
                             stopAction,
                         ),
-                        dedupKey = "REC|IDLE|$voiceName",
+                        dedupKey = "REC|IDLE|$recTag|$voiceName",
                     )
                 }
             }

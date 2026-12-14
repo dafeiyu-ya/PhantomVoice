@@ -489,6 +489,22 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setRecordTranslateEnabled(enabled: Boolean) {
+        updateSettings { cur ->
+            cur.copy(recordTranslateEnabled = enabled)
+        }
+    }
+
+    fun setRecordTargetLang(code: String) {
+        val norm = TranslationLanguages.normalizeTarget(code)
+        updateSettings { cur ->
+            cur.copy(
+                recordTranslateEnabled = true,
+                recordTargetLang = norm,
+            )
+        }
+    }
+
     fun swapTranslationLanguages() {
         updateSettings { cur ->
             val (nextSrc, nextTgt) = TranslationLanguages.applySwap(
@@ -594,7 +610,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             if (cur.remoteListenEnabled && cur.remoteVoiceDubbingEnabled) {
                 "悬浮字幕已关闭，继续语音播报对方译文"
             } else {
-                "悬浮字幕已关闭，保留对方原声（仍可在本页查看译文）"
+                "悬浮字幕已关闭，可在「听对方」抽屉底部查看译文"
             }
         } else {
             null
@@ -848,12 +864,15 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun stopTtsPreview() {
+    fun stopTtsPreview(clearStatus: Boolean = false) {
         activePreviewPlayer?.stopImmediately()
         activePreviewPlayer = null
         previewJob?.cancel()
         previewJob = null
         _previewBusy.value = false
+        if (clearStatus) {
+            _previewStatus.value = ""
+        }
     }
 
     override fun onCleared() {

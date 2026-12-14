@@ -33,6 +33,8 @@ data class RuntimeSnapshot(
     val liveInterpret2PreserveTimbre: Boolean = true,
     val translationSourceLang: String = "zh",
     val translationTargetLang: String = "en",
+    val recordTranslateEnabled: Boolean = false,
+    val recordTargetLang: String = "en",
     val remoteSourceLang: String = "auto",
     val remoteTargetLang: String = "zh",
     val remoteListenEnabled: Boolean = false,

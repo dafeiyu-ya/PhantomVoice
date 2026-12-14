@@ -30,12 +30,17 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.phantomvoice.app.data.DoubaoVoicePresets
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.service.EngineRunState
 import com.phantomvoice.app.service.PhantomRuntimeHub
+import com.phantomvoice.app.service.RuntimeSnapshot
 import com.phantomvoice.app.service.VoiceChangerService
+import com.phantomvoice.app.translation.TranslationLanguages
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.max
@@ -59,15 +64,22 @@ class OverlayTextInputActivity : ComponentActivity() {
     private lateinit var emotionTagStrip: HorizontalScrollView
     private lateinit var charCountView: TextView
     private lateinit var pasteBtn: TextView
+    private lateinit var clearBtnView: TextView
     private lateinit var synthBtn: TextView
 
     private var engineRunning = true
+    private var voiceNameLabel = "豆包 3.0"
+    private var defaultTitle = "文字合成"
+    private var translateTargetLabel = ""
+    private var showingTransientError = false
     private var dismissing = false
     private var submitting = false
     private var statusTopPx = 0
     private var navBottomPx = 0
     private var cutoutLeftPx = 0
     private var cutoutRightPx = 0
+    private var lastImeBottomPx = 0
+    private var lastMetricsSig = ""
     private var imeAnimating = false
     private var entranceDone = false
     private val resetPasteLabelRunnable = Runnable {
@@ -90,9 +102,11 @@ class OverlayTextInputActivity : ComponentActivity() {
             },
         )
 
-        val voiceName = intent.getStringExtra(EXTRA_VOICE_NAME).orEmpty().ifBlank { "豆包 3.0" }
+        voiceNameLabel = intent.getStringExtra(EXTRA_VOICE_NAME).orEmpty().ifBlank { "豆包 3.0" }
         val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
+        translateTargetLabel = intent.getStringExtra(EXTRA_TRANSLATE_TARGET_LABEL).orEmpty().trim()
         engineRunning = intent.getBooleanExtra(EXTRA_ENGINE_RUNNING, true)
+        defaultTitle = buildDefaultTitle()
 
         // 优先恢复未提交的自动草稿，防止误触收起导致已输入文字丢失
         val restoredText = savedDraft.ifEmpty { initialText }
@@ -139,7 +153,6 @@ class OverlayTextInputActivity : ComponentActivity() {
             background = roundedBg(TERRACOTTA.toColorInt(), dp(3.5f))
         }
 
-        val defaultTitle = "文字合成 · $voiceName"
         val titleTv = TextView(this).apply {
             text = defaultTitle
             setTextColor(INK_MAIN.toColorInt())
@@ -176,7 +189,11 @@ class OverlayTextInputActivity : ComponentActivity() {
 
         // 2. 多行原生可自由选区/拖动水滴/弹出复制剪切粘贴的暖纸输入框（横屏强制禁止输入法全屏白框模式）
         val input = EditText(this).apply {
-            hint = "输入要变声的文字…"
+            hint = if (translateTargetLabel.isNotBlank()) {
+                "输入文字，将自动译为${translateTargetLabel}并变声…"
+            } else {
+                "输入要变声的文字…"
+            }
             setHintTextColor(INK_FAINT.toColorInt())
             setTextColor(INK_MAIN.toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
@@ -206,8 +223,10 @@ class OverlayTextInputActivity : ComponentActivity() {
                         val content = s?.toString().orEmpty()
                         savedDraft = content
                         charCountView.text = "${content.length} 字"
-                        if (titleView.text != defaultTitle) {
+                        if (showingTransientError || titleView.text != defaultTitle) {
+                            showingTransientError = false
                             titleView.text = defaultTitle
+                            titleView.setTextColor(INK_MAIN.toColorInt())
                         }
                     }
                 },
@@ -284,10 +303,12 @@ class OverlayTextInputActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { leftMargin = dp(8f).toInt() }
             setOnClickListener {
+                if (submitting) return@setOnClickListener
                 savedDraft = ""
                 editText.setText("")
             }
         }
+        clearBtnView = clearBtn
 
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
@@ -321,9 +342,25 @@ class OverlayTextInputActivity : ComponentActivity() {
 
         root.addView(card)
         setContentView(root)
-        applyOrientationMetrics()
+        applyOrientationMetrics(force = true)
         // 默认不抢焦点、不强弹输入法；待用户点击输入框时再唤起键盘
         root.requestFocus()
+
+        // 实时订阅运行快照：输入期间通过悬浮球切换翻译开关、目标语种或音色时立即同步标题/提示/按钮
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                PhantomRuntimeHub.snapshot.collect { snap ->
+                    applyLiveSnapshot(snap)
+                }
+            }
+        }
+
+        // 多行输入撑高卡片时动态重算安全顶起高度，防止顶栏被顶入状态栏或挖孔区
+        card.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if ((bottom - top) != (oldBottom - oldTop) && !imeAnimating && entranceDone && !dismissing) {
+                card.translationY = -computeSafeImeLift(lastImeBottomPx).toFloat()
+            }
+        }
 
         // 系统栏 + 挖孔安全区 + 静止态键盘偏移同步
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
@@ -333,12 +370,12 @@ class OverlayTextInputActivity : ComponentActivity() {
             navBottomPx = sysBars.bottom
             cutoutLeftPx = max(sysBars.left, cutout.left)
             cutoutRightPx = max(sysBars.right, cutout.right)
+            lastImeBottomPx = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
 
-            applyOrientationMetrics()
+            applyOrientationMetrics(force = false)
 
             if (!imeAnimating && entranceDone && !dismissing) {
-                val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-                card.translationY = -computeSafeImeLift(imeBottom).toFloat()
+                card.translationY = -computeSafeImeLift(lastImeBottomPx).toFloat()
             }
             insets
         }
@@ -350,6 +387,11 @@ class OverlayTextInputActivity : ComponentActivity() {
                 override fun onPrepare(animation: WindowInsetsAnimationCompat) {
                     if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
                         imeAnimating = true
+                        if (!entranceDone) {
+                            card.animate().cancel()
+                            card.alpha = 1f
+                            entranceDone = true
+                        }
                     }
                 }
 
@@ -359,6 +401,7 @@ class OverlayTextInputActivity : ComponentActivity() {
                 ): WindowInsetsCompat {
                     if (dismissing) return insets
                     val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    lastImeBottomPx = imeBottom
                     card.translationY = -computeSafeImeLift(imeBottom).toFloat()
                     return insets
                 }
@@ -366,6 +409,13 @@ class OverlayTextInputActivity : ComponentActivity() {
                 override fun onEnd(animation: WindowInsetsAnimationCompat) {
                     if (animation.typeMask and WindowInsetsCompat.Type.ime() != 0) {
                         imeAnimating = false
+                        if (!dismissing) {
+                            val finalIme = ViewCompat.getRootWindowInsets(root)
+                                ?.getInsets(WindowInsetsCompat.Type.ime())
+                                ?.bottom ?: lastImeBottomPx
+                            lastImeBottomPx = finalIme
+                            card.translationY = -computeSafeImeLift(finalIme).toFloat()
+                        }
                     }
                 }
             },
@@ -379,22 +429,75 @@ class OverlayTextInputActivity : ComponentActivity() {
             .translationY(0f)
             .setDuration(210L)
             .setInterpolator(DecelerateInterpolator())
-            .withEndAction { entranceDone = true }
+            .withEndAction {
+                entranceDone = true
+                if (!dismissing && !imeAnimating) {
+                    card.translationY = -computeSafeImeLift(lastImeBottomPx).toFloat()
+                }
+            }
             .start()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val voiceName = intent.getStringExtra(EXTRA_VOICE_NAME).orEmpty().ifBlank { "豆包 3.0" }
+        if (dismissing) {
+            dismissing = false
+            cardContainer.animate().cancel()
+            cardContainer.alpha = 1f
+            entranceDone = true
+            cardContainer.translationY = -computeSafeImeLift(lastImeBottomPx).toFloat()
+        }
+        voiceNameLabel = intent.getStringExtra(EXTRA_VOICE_NAME).orEmpty().ifBlank { voiceNameLabel }
         val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
+        translateTargetLabel = intent.getStringExtra(EXTRA_TRANSLATE_TARGET_LABEL).orEmpty().trim()
         engineRunning = intent.getBooleanExtra(EXTRA_ENGINE_RUNNING, true)
-        titleView.text = "文字合成 · $voiceName"
+        showingTransientError = false
+        refreshHeaderAndHint()
         syncEngineStateUi()
         if (savedDraft.isEmpty() && initialText.isNotEmpty() && editText.text.isNullOrEmpty()) {
             editText.setText(initialText)
             editText.setSelection(initialText.length)
         }
+    }
+
+    private fun buildDefaultTitle(): String = if (translateTargetLabel.isNotBlank()) {
+        "译为$translateTargetLabel · $voiceNameLabel"
+    } else {
+        "文字合成 · $voiceNameLabel"
+    }
+
+    private fun refreshHeaderAndHint() {
+        defaultTitle = buildDefaultTitle()
+        if (!showingTransientError) {
+            titleView.text = defaultTitle
+            titleView.setTextColor(INK_MAIN.toColorInt())
+        }
+        editText.hint = if (translateTargetLabel.isNotBlank()) {
+            "输入文字，将自动译为${translateTargetLabel}并变声…"
+        } else {
+            "输入要变声的文字…"
+        }
+    }
+
+    private fun showTitleError(msg: String) {
+        showingTransientError = true
+        titleView.text = msg
+        titleView.setTextColor(TERRACOTTA.toColorInt())
+    }
+
+    private fun applyLiveSnapshot(snap: RuntimeSnapshot) {
+        engineRunning = snap.runState == EngineRunState.RUNNING
+        if (snap.speakerId.isNotBlank()) {
+            voiceNameLabel = DoubaoVoicePresets.displayName(snap.speakerId, snap.customVoices)
+        }
+        translateTargetLabel = if (snap.recordTranslateEnabled) {
+            TranslationLanguages.displayName(TranslationLanguages.normalizeTarget(snap.recordTargetLang))
+        } else {
+            ""
+        }
+        refreshHeaderAndHint()
+        syncEngineStateUi()
     }
 
     override fun onDestroy() {
@@ -406,12 +509,16 @@ class OverlayTextInputActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        applyOrientationMetrics()
+        applyOrientationMetrics(force = true)
         ViewCompat.requestApplyInsets(rootView)
     }
 
     private fun syncEngineStateUi() {
-        synthBtn.text = if (engineRunning) "合成变声" else "请先启动引擎"
+        synthBtn.text = when {
+            !engineRunning -> "请先启动引擎"
+            translateTargetLabel.isNotBlank() -> "译并合成"
+            else -> "合成变声"
+        }
         synthBtn.background = roundedBg((if (engineRunning) TERRACOTTA else INK_FAINT).toColorInt(), dp(18f))
     }
 
@@ -420,8 +527,11 @@ class OverlayTextInputActivity : ComponentActivity() {
      * - 竖屏：全宽 14dp 边距，3~6 行宽敞输入 + 3.0 情感标签快插条；
      * - 横屏：居中限宽 540dp（避让左右挖孔），1~2 行紧凑高度，隐藏情感标签条确保键盘弹起不顶出屏幕！
      */
-    private fun applyOrientationMetrics() {
+    private fun applyOrientationMetrics(force: Boolean = false) {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val sig = "$isLandscape|$statusTopPx|$navBottomPx|$cutoutLeftPx|$cutoutRightPx"
+        if (!force && sig == lastMetricsSig) return
+        lastMetricsSig = sig
         val dm = resources.displayMetrics
 
         val sideSafe = max(cutoutLeftPx, cutoutRightPx) + dp(14f).toInt()
@@ -501,7 +611,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         // R08：超出 1500 字上限直接提示并保留完整原稿，绝不静默截断（防止劈裂末尾 emoji 或丢字）
         if (rawText.length > MAX_TEXT_LENGTH) {
             savedDraft = rawText
-            titleView.text = "字数超限（${rawText.length}/$MAX_TEXT_LENGTH）"
+            showTitleError("字数超限（${rawText.length}/$MAX_TEXT_LENGTH）")
             return
         }
         // 提交时实时核对最新运行时状态（避免输入期间引擎已停止、来电退让、切离录发或非 AI 模式时丢稿，修复 D04/R08）
@@ -510,21 +620,23 @@ class OverlayTextInputActivity : ComponentActivity() {
             engineRunning = false
             syncEngineStateUi()
             savedDraft = rawText
-            titleView.text = "引擎未运行 · 草稿已保留"
+            showTitleError("引擎未运行 · 草稿已保留")
             return
         }
         if (snap.sceneMode != SceneMode.RECORD_SEND) {
             savedDraft = rawText
-            titleView.text = "请先切回「录音发送」场景"
+            showTitleError("请先切回「录音发送」场景")
             return
         }
         if (snap.mode != VoiceMode.AI_CHANGE) {
             savedDraft = rawText
-            titleView.text = if (snap.mode == VoiceMode.MUTE) {
-                "当前已闭麦 · 请先解除闭麦再合成"
-            } else {
-                "当前非 AI 变声模式 · 请切回 AI 变声再合成"
-            }
+            showTitleError(
+                if (snap.mode == VoiceMode.MUTE) {
+                    "当前已闭麦 · 请先解除闭麦再合成"
+                } else {
+                    "当前非 AI 变声模式 · 请切回 AI 变声"
+                },
+            )
             return
         }
         // B04/M06：派单前按唯一 requestToken 登记独立等待槽，防止与其他请求并发覆盖，并区分“明确拒绝”与“尚未确认”
@@ -532,6 +644,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         savedDraft = rawText
         submitting = true
         synthBtn.isEnabled = false
+        clearBtnView.isEnabled = false
         val waiter = PhantomRuntimeHub.registerSynthesizeWaiter(reqToken)
         val intent = Intent(this, VoiceChangerService::class.java).apply {
             action = VoiceChangerService.ACTION_SYNTHESIZE_TEXT
@@ -546,7 +659,8 @@ class OverlayTextInputActivity : ComponentActivity() {
             PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             submitting = false
             synthBtn.isEnabled = true
-            titleView.text = "提交失败 · 草稿已保留"
+            clearBtnView.isEnabled = true
+            showTitleError("提交失败 · 草稿已保留")
             return
         }
         lifecycleScope.launch {
@@ -566,11 +680,20 @@ class OverlayTextInputActivity : ComponentActivity() {
                     }
                     false -> {
                         synthBtn.isEnabled = true
-                        titleView.text = "提交被拒 · 草稿已保留"
+                        clearBtnView.isEnabled = true
+                        val err = PhantomRuntimeHub.snapshot.value.metrics.lastError.trim()
+                        val conciseErr = when {
+                            err.contains("方舟") -> "未填方舟 Key · 去设置 04"
+                            err.contains("豆包") || err.contains("火山引擎") -> "未填豆包 Key · 去设置 03"
+                            err.isNotBlank() -> err
+                            else -> "提交被拒 · 草稿已保留"
+                        }
+                        showTitleError(conciseErr)
                     }
                     null -> {
                         synthBtn.isEnabled = true
-                        titleView.text = "暂未确认 · 草稿已保留"
+                        clearBtnView.isEnabled = true
+                        showTitleError("暂未确认 · 草稿已保留")
                     }
                 }
             }
@@ -607,6 +730,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         const val EXTRA_VOICE_NAME = "extra_voice_name"
         const val EXTRA_INITIAL_TEXT = "extra_initial_text"
         const val EXTRA_ENGINE_RUNNING = "extra_engine_running"
+        const val EXTRA_TRANSLATE_TARGET_LABEL = "extra_translate_target_label"
         private const val MAX_TEXT_LENGTH = 1500
 
         private val EMOTION_TAGS = listOf("[轻笑]", "[叹气]", "[耳语]", "[开心]", "[委屈]", "[惊讶]")

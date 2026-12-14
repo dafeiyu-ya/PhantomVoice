@@ -1906,4 +1906,240 @@ class PhantomVoiceUnitTest {
         assertEquals(1, yieldSpec.actions.size)
         assertTrue(yieldSpec.shortChipText.length <= 7)
     }
+
+    @Test
+    fun recordSendVoiceTranslationTranslatesIntoSelectedTtsAndKeepsBilingualState() = kotlinx.coroutines.runBlocking {
+        val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID,
+                recordTranslateEnabled = true,
+                recordTargetLang = "ja",
+                // 与实时翻译语种刻意不同，验证两者完全独立
+                translationSourceLang = "zh",
+                translationTargetLang = "fr",
+            ),
+        )
+        val modeFlow = kotlinx.coroutines.flow.MutableStateFlow(VoiceMode.AI_CHANGE)
+        val capturedTranslateReqs = mutableListOf<com.phantomvoice.app.translation.TranslationRequest>()
+        val capturedTtsTexts = mutableListOf<String>()
+        val fakeTranslator = object : com.phantomvoice.app.translation.TextTranslationEngine {
+            override val engineType = com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION
+            override suspend fun translate(
+                request: com.phantomvoice.app.translation.TranslationRequest,
+            ): com.phantomvoice.app.translation.TranslationResult {
+                capturedTranslateReqs.add(request)
+                return com.phantomvoice.app.translation.TranslationResult(
+                    translatedText = "こんにちは、元気ですか？",
+                    latencyMs = 42L,
+                    engineName = "fake-ark",
+                )
+            }
+        }
+        val pipeline = com.phantomvoice.app.engine.VoiceChangerPipeline(
+            scope = this,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            translationEngine = fakeTranslator,
+            ttsStreamOverride = { _, _, text, onAudio ->
+                capturedTtsTexts.add(text)
+                onAudio(ByteArray(4800)) // 100ms @ 24kHz PCM16
+            },
+        )
+        try {
+            val accepted = pipeline.synthesizeTextClip("你好，最近怎么样？", requestToken = "rec-tr-1")
+            assertTrue(accepted)
+            kotlinx.coroutines.withTimeout(2_000L) {
+                while (pipeline.metrics.value.stagedState != com.phantomvoice.app.engine.StagedClipState.READY) {
+                    kotlinx.coroutines.delay(15L)
+                }
+            }
+            val ready = pipeline.metrics.value
+            assertEquals("应按独立 recordTargetLang=ja 发起翻译", "ja", capturedTranslateReqs.single().targetLang)
+            assertEquals("TTS 应合成译文而非原文", "こんにちは、元気ですか？", capturedTtsTexts.single())
+            assertEquals("你好，最近怎么样？", ready.stagedText)
+            assertEquals("こんにちは、元気ですか？", ready.stagedTranslatedText)
+
+            // 再备保留双语；清空归零
+            assertTrue(pipeline.rearmStagedClip())
+            assertEquals("こんにちは、元気ですか？", pipeline.metrics.value.stagedTranslatedText)
+            pipeline.clearStagedClip()
+            assertEquals("", pipeline.metrics.value.stagedTranslatedText)
+
+            // 关闭录音翻译后直接合成原文，不再调用翻译引擎
+            settingsFlow.value = settingsFlow.value.copy(recordTranslateEnabled = false)
+            assertTrue(pipeline.synthesizeTextClip("纯中文变声", requestToken = "rec-tr-2"))
+            kotlinx.coroutines.withTimeout(2_000L) {
+                while (pipeline.metrics.value.stagedState != com.phantomvoice.app.engine.StagedClipState.READY) {
+                    kotlinx.coroutines.delay(15L)
+                }
+            }
+            assertEquals("关闭录音翻译后不应再调用翻译引擎", 1, capturedTranslateReqs.size)
+            assertEquals("纯中文变声", capturedTtsTexts.last())
+            assertEquals("", pipeline.metrics.value.stagedTranslatedText)
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun naturalCompletionDoesNotResurrectClipOnConcurrentStopInject() = kotlinx.coroutines.runBlocking {
+        val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID,
+            ),
+        )
+        val modeFlow = kotlinx.coroutines.flow.MutableStateFlow(VoiceMode.AI_CHANGE)
+        val pipeline = com.phantomvoice.app.engine.VoiceChangerPipeline(
+            scope = this,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            ttsStreamOverride = { _, _, _, onAudio ->
+                onAudio(ByteArray(4800)) // 100ms
+            },
+        )
+        try {
+            assertTrue(pipeline.synthesizeTextClip("自然灌完防复活测试", requestToken = "done-guard-1"))
+            kotlinx.coroutines.withTimeout(2_000L) {
+                while (pipeline.metrics.value.stagedState != com.phantomvoice.app.engine.StagedClipState.READY) {
+                    kotlinx.coroutines.delay(15L)
+                }
+            }
+            // 目标应用开录并自然灌完进入 DONE
+            pipeline.onTargetRecordingChanged(recording = true, targetUid = 10201)
+            kotlinx.coroutines.withTimeout(3_000L) {
+                while (pipeline.metrics.value.stagedState != com.phantomvoice.app.engine.StagedClipState.DONE) {
+                    kotlinx.coroutines.delay(20L)
+                }
+            }
+            assertTrue(pipeline.metrics.value.stagedCompletedNaturally)
+
+            // 模拟自然完成瞬间目标应用停录触发的并发 stopInjectStagedClip(rearmForRetry=true, onlyIfInjecting=true)
+            pipeline.stopInjectStagedClip(rearmForRetry = true, onlyIfInjecting = true)
+            pipeline.onTargetRecordingChanged(recording = false, targetUid = 10201)
+            assertEquals(
+                "已自然灌完的 DONE 语音条严禁被并发停录复活回 READY",
+                com.phantomvoice.app.engine.StagedClipState.DONE,
+                pipeline.metrics.value.stagedState,
+            )
+            assertTrue(pipeline.metrics.value.stagedCompletedNaturally)
+        } finally {
+            pipeline.stop()
+        }
+    }
+
+    @Test
+    fun liveUpdateNotificationReflectsRecordSendTranslationAndDedupKey() {
+        val baseSnap = com.phantomvoice.app.service.RuntimeSnapshot(
+            runState = com.phantomvoice.app.service.EngineRunState.RUNNING,
+            sceneMode = SceneMode.RECORD_SEND,
+            mode = VoiceMode.AI_CHANGE,
+            speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID,
+            recordTranslateEnabled = false,
+            recordTargetLang = "ja",
+        )
+        val rawIdle = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(baseSnap)
+        assertEquals("待录音", rawIdle.shortChipText)
+        assertEquals("幻声AI · 录音发送", rawIdle.title)
+
+        val trIdle = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            baseSnap.copy(recordTranslateEnabled = true, recordTargetLang = "ja"),
+        )
+        assertEquals("译:日", trIdle.shortChipText)
+        assertTrue(trIdle.title.contains("变声翻译"))
+        assertTrue(trIdle.title.contains("日语"))
+        assertTrue(rawIdle.dedupKey != trIdle.dedupKey)
+        assertTrue(trIdle.shortChipText.length <= 7)
+
+        val trSynth = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            baseSnap.copy(
+                recordTranslateEnabled = true,
+                recordTargetLang = "ja",
+                metrics = com.phantomvoice.app.engine.PipelineMetrics(
+                    stagedState = com.phantomvoice.app.engine.StagedClipState.SYNTHESIZING,
+                    translatingActive = true,
+                ),
+            ),
+        )
+        assertEquals("翻译中", trSynth.shortChipText)
+        assertTrue(trSynth.contentText.contains("日语"))
+        assertEquals(com.phantomvoice.app.service.LiveUpdateNotificationHelper.PROGRESS_INDETERMINATE, trSynth.progressPercent)
+    }
+
+    @Test
+    fun mcpToolCatalogExposesRecordTranslationParameters() {
+        val catalog = com.phantomvoice.app.mcp.McpProtocolRouter.buildToolCatalog()
+        var foundStart = false
+        var foundUpdate = false
+        for (i in 0 until catalog.length()) {
+            val tool = catalog.getJSONObject(i)
+            val name = tool.optString("name")
+            val props = tool.getJSONObject("inputSchema").getJSONObject("properties")
+            if (name == "start_voice_changer") {
+                foundStart = true
+                assertTrue(props.has("record_translate_enabled"))
+                assertTrue(props.has("record_target_lang"))
+            } else if (name == "update_voice_settings") {
+                foundUpdate = true
+                assertTrue(props.has("record_translate_enabled"))
+                assertTrue(props.has("record_target_lang"))
+            }
+        }
+        assertTrue(foundStart && foundUpdate)
+    }
+
+    @Test
+    fun recordSendPipelineStopRestoresStagedMetricsCleanly() = kotlinx.coroutines.runBlocking {
+        val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID,
+                recordTranslateEnabled = true,
+                recordTargetLang = "en",
+            ),
+        )
+        val modeFlow = kotlinx.coroutines.flow.MutableStateFlow(VoiceMode.AI_CHANGE)
+        val fakeTranslator = object : com.phantomvoice.app.translation.TextTranslationEngine {
+            override val engineType = com.phantomvoice.app.translation.TranslationEngineType.ARK_SEED_TRANSLATION
+            override suspend fun translate(
+                request: com.phantomvoice.app.translation.TranslationRequest,
+            ) = com.phantomvoice.app.translation.TranslationResult(
+                translatedText = "Hello world",
+                latencyMs = 20L,
+                engineName = "fake-ark",
+            )
+        }
+        val pipeline = com.phantomvoice.app.engine.VoiceChangerPipeline(
+            scope = this,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            translationEngine = fakeTranslator,
+            ttsStreamOverride = { _, _, _, onAudio -> onAudio(ByteArray(9600)) },
+        )
+        assertTrue(pipeline.synthesizeTextClip("你好世界", requestToken = "stop-restore-1"))
+        kotlinx.coroutines.withTimeout(2_000L) {
+            while (pipeline.metrics.value.stagedState != com.phantomvoice.app.engine.StagedClipState.READY) {
+                kotlinx.coroutines.delay(15L)
+            }
+        }
+        pipeline.stop()
+        val afterStop = pipeline.metrics.value
+        assertEquals("你好世界", afterStop.stagedText)
+        assertEquals("Hello world", afterStop.stagedTranslatedText)
+        assertTrue(afterStop.stagedHasClip)
+        assertEquals(0, afterStop.stagedRecordingMs)
+    }
 }

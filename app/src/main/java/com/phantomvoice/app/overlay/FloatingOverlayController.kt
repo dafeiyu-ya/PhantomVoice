@@ -77,6 +77,8 @@ class FloatingOverlayController(
     private val onToggleSceneMode: () -> Unit,
     private val onSwapTranslationLanguages: () -> Unit = {},
     private val onSelectTranslationTargetLang: (String) -> Unit = {},
+    private val onToggleRecordTranslate: () -> Unit = {},
+    private val onSelectRecordTargetLang: (String) -> Unit = {},
     private val onSelectRemoteSourceLang: (String) -> Unit = {},
     private val onSelectRemoteTargetLang: (String) -> Unit = {},
     private val onTogglePreserveTimbre: () -> Unit = {},
@@ -113,8 +115,10 @@ class FloatingOverlayController(
     private var languageDrawerSection: LinearLayout? = null
     private var langDrawerPairLabel: TextView? = null
     private var langDrawerActionPill: TextView? = null
+    private var langTabRowView: LinearLayout? = null
     private var langTabOutBtn: TextView? = null
     private var langTabRemoteBtn: TextView? = null
+    private var langScrollView: ScrollView? = null
     private var langGridLayout: LinearLayout? = null
     private var langDrawerTabRemote: Boolean = false
     private var lastLangGridSig: String = ""
@@ -151,6 +155,7 @@ class FloatingOverlayController(
     private var subtitleDivider: TextView? = null
     private var subtitleLink: TextView? = null
     private var voiceLink: TextView? = null
+    private var voiceArrowLink: TextView? = null
     private var homeDivider: TextView? = null
     private var homeLink: TextView? = null
 
@@ -225,7 +230,7 @@ class FloatingOverlayController(
 
     private val orbSizePx get() = dp(64f).toInt()
     private val expandedBarHeightPx get() = dp(76f).toInt()
-    private val controlsWidthPx get() = dp(236f).toInt()
+    private val controlsWidthPx get() = dp(252f).toInt()
     private val voiceDrawerHeightPx get() = dp(188f).toInt()
     private val expandedTotalWidthPx get() = orbSizePx + controlsWidthPx
     private val dockMarginPx get() = if (edgeGravityEnabled) dp(4f).toInt() else dp(10f).toInt()
@@ -708,6 +713,7 @@ class FloatingOverlayController(
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     orbTouchDown = false
+                    val wasDraggingOrUnaligned = orbDragging || snapRunning
                     orbDragging = false
                     cancelPendingDragFlush(oRoot)
                     velocityTracker?.recycle()
@@ -715,6 +721,10 @@ class FloatingOverlayController(
                     pendingLongPress?.let(mainHandler::removeCallbacks)
                     pendingLongPress = null
                     oView.setOrbPressScale(1f)
+                    if (!dockedHidden && (wasDraggingOrUnaligned || !isOrbAtEdge(oParams.x, screenBounds().width()))) {
+                        flushPendingDragLayoutNow(oRoot, oParams)
+                        startSnapToEdge(oRoot, oParams, 0f, 0f)
+                    }
                     true
                 }
                 else -> false
@@ -796,6 +806,7 @@ class FloatingOverlayController(
             oView.startAnimating()
             render(latestSnapshot)
         } catch (_: Throwable) {
+            releaseTapSoundPool()
             if (orbAdded) runCatching { wm.removeViewImmediate(oRoot) }
             if (panelAdded) runCatching { wm.removeViewImmediate(pRoot) }
             if (badgeAdded) runCatching { wm.removeViewImmediate(bRoot) }
@@ -944,6 +955,7 @@ class FloatingOverlayController(
     // =========================================================================
 
     private fun startExpand() {
+        val oRoot = orbRoot ?: return
         val oParams = orbParams ?: return
         val pRoot = panelRoot ?: return
         val pBody = panelBody ?: return
@@ -955,6 +967,21 @@ class FloatingOverlayController(
         expanded = true
         activeDrawer = OrbDrawerMode.NONE
         snapRunning = false
+        // 若在贴边滑行途中轻点展开，先立即对齐到最近侧边，杜绝圆球停在屏中与展开面板错位遮挡
+        val preBounds = screenBounds()
+        if (!isOrbAtEdge(oParams.x, preBounds.width())) {
+            val margin = dockMarginPx
+            val rightEdge = (preBounds.width() - orbSizePx - margin).coerceAtLeast(margin)
+            val (minY, maxY) = orbVerticalBounds(preBounds.height())
+            oParams.x = if (oParams.x + orbSizePx / 2 >= preBounds.width() / 2) rightEdge else margin
+            oParams.y = oParams.y.coerceIn(minY, maxY)
+            lastPlacedOrbX = oParams.x
+            lastPlacedOrbY = oParams.y
+            lastAppliedOrbX = oParams.x
+            lastAppliedOrbY = oParams.y
+            runCatching { wm.updateViewLayout(oRoot, oParams) }
+            orbView?.setEdgeGravityImmediate(computeEdgeGravityTarget(oParams.x, preBounds.width()))
+        }
         fadeOutStatusBadge(immediate = false)
         if (!wasExpanded) {
             playExpandTapSound()
@@ -995,11 +1022,11 @@ class FloatingOverlayController(
             if (expandToLeft) {
                 ctrlLp.leftMargin = 0
                 ctrlLp.rightMargin = orbSizePx
-                controls.setPadding(dp(18f).toInt(), dp(11f).toInt(), dp(6f).toInt(), dp(10f).toInt())
+                controls.setPadding(dp(14f).toInt(), dp(11f).toInt(), dp(6f).toInt(), dp(10f).toInt())
             } else {
                 ctrlLp.rightMargin = 0
                 ctrlLp.leftMargin = orbSizePx
-                controls.setPadding(dp(6f).toInt(), dp(11f).toInt(), dp(18f).toInt(), dp(10f).toInt())
+                controls.setPadding(dp(6f).toInt(), dp(11f).toInt(), dp(14f).toInt(), dp(10f).toInt())
             }
             controls.layoutParams = ctrlLp
             controls.visibility = View.VISIBLE
@@ -1077,6 +1104,22 @@ class FloatingOverlayController(
         ensureMorphLoop(pBody)
     }
 
+    private fun closeDrawerQuietly() {
+        val pBody = panelBody ?: return
+        if (activeDrawer == OrbDrawerMode.NONE) return
+        activeDrawer = OrbDrawerMode.NONE
+        morphYTarget = 0f
+        ensureMorphLoop(pBody)
+    }
+
+    private fun isOrbAtEdge(x: Int, screenW: Int): Boolean {
+        if (screenW <= 0) return true
+        val margin = dockMarginPx
+        val rightEdge = (screenW - orbSizePx - margin).coerceAtLeast(margin)
+        val tol = dp(2f).toInt().coerceAtLeast(2)
+        return abs(x - margin) <= tol || abs(x - rightEdge) <= tol
+    }
+
     private fun startCollapseAll() {
         val pBody = panelBody ?: return
         if (!expanded && morphXTarget == 0f && morphYTarget == 0f) return
@@ -1094,6 +1137,7 @@ class FloatingOverlayController(
         val pRoot = panelRoot ?: return
         val pBody = panelBody ?: return
         expanded = false
+        panelSurfaceActive = false
         activeDrawer = OrbDrawerMode.NONE
         animLoopRunning = false
         pBody.removeCallbacks(morphFrameTick)
@@ -1110,7 +1154,7 @@ class FloatingOverlayController(
             .alpha(0f)
             .setDuration(110L)
             .withEndAction {
-                if (!expanded) {
+                if (!expanded && !panelSurfaceActive) {
                     deactivatePanelSurface()
                 }
             }
@@ -1461,7 +1505,7 @@ class FloatingOverlayController(
                 true
             }
         }
-        voiceLink = makeTextLink("音色 ▾", INK_MAIN, weight = 1f) {
+        val onVoiceAction = {
             hapticTick(12L)
             val snap = latestSnapshot
             if (snap.sceneMode == SceneMode.TRANSLATE &&
@@ -1472,6 +1516,36 @@ class FloatingOverlayController(
                 toggleDrawer(OrbDrawerMode.VOICE)
             }
         }
+        val voiceWrap = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { onVoiceAction() }
+            attachWarmTapFeedback(this, pressedScale = 0.94f)
+        }
+        voiceLink = TextView(context).apply {
+            text = "音色"
+            setTextColor(INK_MAIN.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2f).toInt(), dp(2f).toInt(), 0, dp(2f).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { weight = 0f }
+        }
+        voiceArrowLink = TextView(context).apply {
+            text = " ▾"
+            setTextColor(INK_MAIN.toColorInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            maxLines = 1
+            setPadding(0, dp(2f).toInt(), dp(2f).toInt(), dp(2f).toInt())
+        }
+        voiceWrap.addView(voiceLink)
+        voiceWrap.addView(voiceArrowLink)
         val homeDiv = makeDotDivider()
         homeDivider = homeDiv
         val homeBtn = makeTextLink("主页", INK_SUB) {
@@ -1489,7 +1563,7 @@ class FloatingOverlayController(
         toolBar.addView(subtitleDivider)
         toolBar.addView(subtitleLink)
         toolBar.addView(makeDotDivider())
-        toolBar.addView(voiceLink)
+        toolBar.addView(voiceWrap)
         toolBar.addView(homeDiv)
         toolBar.addView(homeBtn)
         toolBar.addView(makeDotDivider())
@@ -1615,6 +1689,7 @@ class FloatingOverlayController(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { bottomMargin = dp(6f).toInt() }
         }
+        langTabRowView = langTabRow
         val outTab = TextView(context).apply {
             text = "我说"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
@@ -1662,7 +1737,11 @@ class FloatingOverlayController(
             setTextColor(INK_MAIN.toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6f).toInt()
+            }
         }
         langDrawerPairLabel = pairTv
         val actionPill = TextView(context).apply {
@@ -1674,7 +1753,9 @@ class FloatingOverlayController(
             setPadding(dp(7f).toInt(), dp(3f).toInt(), dp(7f).toInt(), dp(3f).toInt())
             setOnClickListener {
                 hapticTick(12L)
-                if (!langDrawerTabRemote) {
+                if (latestSnapshot.sceneMode == SceneMode.RECORD_SEND) {
+                    onToggleRecordTranslate()
+                } else if (!langDrawerTabRemote) {
                     onSwapTranslationLanguages()
                 } else {
                     val cycle = listOf("zh", "en", "ja", "ko")
@@ -1698,6 +1779,7 @@ class FloatingOverlayController(
                 1f,
             )
         }
+        langScrollView = langScroll
         val langGrid = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1729,7 +1811,9 @@ class FloatingOverlayController(
             setPadding(dp(8f).toInt(), dp(6f).toInt(), dp(8f).toInt(), dp(6f).toInt())
             setOnClickListener {
                 hapticTick(12L)
-                if (langDrawerTabRemote) {
+                if (latestSnapshot.sceneMode == SceneMode.RECORD_SEND) {
+                    onSelectRecordTargetLang(code)
+                } else if (langDrawerTabRemote) {
                     onSelectRemoteSourceLang(code)
                 } else {
                     onSelectTranslationTargetLang(code)
@@ -1759,12 +1843,16 @@ class FloatingOverlayController(
     }
 
     private fun refreshLanguageDrawer(snapshot: RuntimeSnapshot) {
-        styleSegItem(langTabOutBtn, !langDrawerTabRemote, TERRACOTTA)
-        styleSegItem(langTabRemoteBtn, langDrawerTabRemote, SAGE)
+        val isRecord = snapshot.sceneMode == SceneMode.RECORD_SEND
+        langTabRowView?.visibility = if (isRecord) View.GONE else View.VISIBLE
+        if (!isRecord) {
+            styleSegItem(langTabOutBtn, !langDrawerTabRemote, TERRACOTTA)
+            styleSegItem(langTabRemoteBtn, langDrawerTabRemote, SAGE)
+        }
 
-        val allowAutoRemote = langDrawerTabRemote &&
+        val allowAutoRemote = !isRecord && langDrawerTabRemote &&
             TranslationLanguages.supportsAutoSource(snapshot.translationEngine, snapshot.remoteTargetLang)
-        val gridSig = "$langDrawerTabRemote|$allowAutoRemote"
+        val gridSig = "$isRecord|$langDrawerTabRemote|$allowAutoRemote"
         val grid = langGridLayout
         if (grid != null && gridSig != lastLangGridSig) {
             lastLangGridSig = gridSig
@@ -1797,12 +1885,27 @@ class FloatingOverlayController(
                 grid.addView(pairRow)
                 idx += 2
             }
+            langScrollView?.scrollTo(0, 0)
         }
 
         val activeCode: String
         val accentHex: String
         val accentBgHex: String
-        if (!langDrawerTabRemote) {
+        if (isRecord) {
+            val targetCode = TranslationLanguages.normalizeTarget(snapshot.recordTargetLang)
+            val recTrOn = snapshot.recordTranslateEnabled
+            langDrawerPairLabel?.text = if (recTrOn) {
+                "预录翻译 · 译为${TranslationLanguages.displayName(targetCode)}"
+            } else {
+                "预录翻译 · 已关闭"
+            }
+            langDrawerActionPill?.text = if (recTrOn) "已开启" else "已关闭"
+            langDrawerActionPill?.setTextColor((if (recTrOn) SAGE else INK_SUB).toColorInt())
+            langDrawerActionPill?.background = roundedBg((if (recTrOn) SAGE_SOFT else PAPER_LINEN).toColorInt(), dp(8f))
+            activeCode = if (recTrOn) targetCode else ""
+            accentHex = TERRACOTTA
+            accentBgHex = TERRACOTTA_SOFT
+        } else if (!langDrawerTabRemote) {
             val (outSrc, outTgt) = TranslationLanguages.resolveOutgoingPair(
                 snapshot.translationSourceLang,
                 snapshot.translationTargetLang,
@@ -1922,11 +2025,18 @@ class FloatingOverlayController(
         val gravityChanged = edgeGravityEnabled != snapshot.overlayEdgeGravityEnabled
         edgeGravityEnabled = snapshot.overlayEdgeGravityEnabled
         val nextTapSound = snapshot.overlayTapSoundEnabled
-        if (tapSoundEnabled != nextTapSound) {
-            tapSoundEnabled = nextTapSound
+        val tapSoundChanged = tapSoundEnabled != nextTapSound
+        tapSoundEnabled = nextTapSound
+        val oView = orbView
+        if (oView == null) {
+            if (!nextTapSound) {
+                releaseTapSoundPool()
+            }
+            return
+        }
+        if (tapSoundChanged) {
             syncTapSoundPool(nextTapSound)
         }
-        val oView = orbView ?: return
         if (gravityChanged) {
             val oRoot = orbRoot
             val oParams = orbParams
@@ -1991,7 +2101,7 @@ class FloatingOverlayController(
                     breathPeriodMs = 950L
                     breathStrength = 1.45f
                     dimAlpha = 1f
-                    badgeText = "合成中"
+                    badgeText = if (m.translatingActive) "翻译中" else "合成中"
                 }
                 StagedClipState.READY -> {
                     rimColor = SAGE.toColorInt()
@@ -2123,14 +2233,15 @@ class FloatingOverlayController(
             SceneMode.TRANSLATE -> "翻译"
             SceneMode.REALTIME_CHAT -> "实时"
         }
-        langDivider?.visibility = if (isTranslate) View.VISIBLE else View.GONE
-        langLink?.visibility = if (isTranslate) View.VISIBLE else View.GONE
+        val showLangEntry = isTranslate || isRecord
+        langDivider?.visibility = if (showLangEntry) View.VISIBLE else View.GONE
+        langLink?.visibility = if (showLangEntry) View.VISIBLE else View.GONE
         subtitleDivider?.visibility = if (isTranslate) View.VISIBLE else View.GONE
         subtitleLink?.visibility = if (isTranslate) View.VISIBLE else View.GONE
         homeDivider?.visibility = View.VISIBLE
         homeLink?.visibility = View.VISIBLE
-        if (!isTranslate && languageDrawerOpen) {
-            toggleDrawer(OrbDrawerMode.LANGUAGE)
+        if (!showLangEntry && languageDrawerOpen) {
+            closeDrawerQuietly()
         }
         if (isTranslate) {
             val langArrow = if (languageDrawerOpen) "▴" else "▾"
@@ -2154,24 +2265,43 @@ class FloatingOverlayController(
             if (languageDrawerOpen) {
                 refreshLanguageDrawer(snapshot)
             }
+        } else if (isRecord) {
+            val langArrow = if (languageDrawerOpen) "▴" else "▾"
+            val recTrOn = snapshot.recordTranslateEnabled
+            val recShort = TranslationLanguages.shortName(
+                TranslationLanguages.normalizeTarget(snapshot.recordTargetLang),
+            )
+            langLink?.text = if (recTrOn) "译:$recShort$langArrow" else "译:关$langArrow"
+            langLink?.setTextColor(
+                when {
+                    languageDrawerOpen -> TERRACOTTA.toColorInt()
+                    recTrOn -> SAGE.toColorInt()
+                    else -> INK_SUB.toColorInt()
+                },
+            )
+            if (languageDrawerOpen) {
+                refreshLanguageDrawer(snapshot)
+            }
         }
         val arrow = if (voiceDrawerOpen) "▴" else "▾"
         val isAst2 = isTranslate && snapshot.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
         if (isAst2 && voiceDrawerOpen) {
-            toggleDrawer(OrbDrawerMode.VOICE)
+            closeDrawerQuietly()
+        }
+        val voiceColor = when {
+            isAst2 -> (if (!snapshot.liveInterpret2PreserveTimbre) TERRACOTTA else INK_MAIN).toColorInt()
+            voiceDrawerOpen -> TERRACOTTA.toColorInt()
+            else -> INK_MAIN.toColorInt()
         }
         voiceLink?.text = if (isAst2) {
             if (snapshot.liveInterpret2PreserveTimbre) "降噪:关" else "降噪:开"
         } else {
-            "${DoubaoVoicePresets.displayName(snapshot.speakerId, snapshot.customVoices)} $arrow"
+            DoubaoVoicePresets.displayName(snapshot.speakerId, snapshot.customVoices)
         }
-        voiceLink?.setTextColor(
-            when {
-                isAst2 -> (if (!snapshot.liveInterpret2PreserveTimbre) TERRACOTTA else INK_MAIN).toColorInt()
-                voiceDrawerOpen -> TERRACOTTA.toColorInt()
-                else -> INK_MAIN.toColorInt()
-            },
-        )
+        voiceLink?.setTextColor(voiceColor)
+        voiceArrowLink?.visibility = if (isAst2) View.GONE else View.VISIBLE
+        voiceArrowLink?.text = " $arrow"
+        voiceArrowLink?.setTextColor(voiceColor)
         val customSig = snapshot.customVoices.joinToString("|") { "${it.id}:${it.name}:${it.resourceId}" }
         if (voiceDrawerOpen) {
             if (customSig != lastCustomVoicesSig) {
@@ -2230,9 +2360,12 @@ class FloatingOverlayController(
         languageDrawerSection = null
         langDrawerPairLabel = null
         langDrawerActionPill = null
+        langTabRowView = null
         langTabOutBtn = null
         langTabRemoteBtn = null
+        langScrollView = null
         langGridLayout = null
+        langDrawerTabRemote = false
         lastLangGridSig = ""
         langOptionViews.clear()
         activeDrawer = OrbDrawerMode.NONE
@@ -2250,6 +2383,7 @@ class FloatingOverlayController(
         homeDivider = null
         homeLink = null
         voiceLink = null
+        voiceArrowLink = null
         if (bRoot != null) runCatching { wm.removeViewImmediate(bRoot) }
         if (pRoot != null) runCatching { wm.removeViewImmediate(pRoot) }
 
@@ -2531,12 +2665,19 @@ class FloatingOverlayController(
             pendingPlayTapSound = false
             lastTapStreamId = 0
             pool.setOnLoadCompleteListener { sp, sampleId, status ->
-                if (sp === tapSoundPool && sampleId == tapSoundId && status == 0) {
+                if (sp !== tapSoundPool || sampleId != tapSoundId) return@setOnLoadCompleteListener
+                if (status == 0) {
                     tapSoundLoaded = true
-                    if (pendingPlayTapSound && tapSoundEnabled) {
+                    if (pendingPlayTapSound) {
                         pendingPlayTapSound = false
-                        playLoadedTapSound(sp, sampleId)
+                        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                        val ringerNormal = am == null || am.ringerMode == AudioManager.RINGER_MODE_NORMAL
+                        if (tapSoundEnabled && expanded && ringerNormal) {
+                            playLoadedTapSound(sp, sampleId)
+                        }
                     }
+                } else {
+                    releaseTapSoundPool()
                 }
             }
             tapSoundId = pool.load(context, R.raw.orb_tap_sfx, 1)
@@ -2575,6 +2716,7 @@ class FloatingOverlayController(
         val pool = tapSoundPool
         tapSoundPool = null
         if (pool != null) {
+            runCatching { pool.setOnLoadCompleteListener(null) }
             runCatching { pool.release() }
         }
     }

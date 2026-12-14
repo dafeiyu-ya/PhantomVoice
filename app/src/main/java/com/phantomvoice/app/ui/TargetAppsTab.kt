@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -175,14 +176,20 @@ internal fun TargetAppsTab(
                 )
             }
             if (query.isNotEmpty()) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "清空搜索",
-                    tint = InkFaint,
+                Box(
                     modifier = Modifier
-                        .size(16.dp)
-                        .warmTapClickable { queryState.clearText() },
-                )
+                        .clip(CircleShape)
+                        .warmTapClickable { queryState.clearText() }
+                        .padding(6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "清空搜索",
+                        tint = InkFaint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
         }
 
@@ -223,39 +230,41 @@ internal fun TargetAppsTab(
                 }
 
                 // 分组 2：可接入应用（含麦克风权限的社交/语音/游戏应用智能靠前）
-                item(key = "hdr_available") {
-                    SectionEyebrow(
-                        text = "可接入应用 (${availableApps.size})",
-                        accent = InkFaint,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                }
-                if (availableApps.isEmpty()) {
-                    item(key = "empty_available") {
-                        PaperCard(contentPadding = PaddingValues(vertical = 18.dp, horizontal = 16.dp)) {
-                            Text(
-                                text = if (query.isNotBlank()) "未找到匹配「$query」的应用" else "暂无其它可接入的第三方应用",
-                                color = InkFaint,
-                                fontSize = 12.5.sp,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth(),
+                if (availableApps.isNotEmpty() || activeApps.isEmpty()) {
+                    item(key = "hdr_available") {
+                        SectionEyebrow(
+                            text = "可接入应用 (${availableApps.size})",
+                            accent = InkFaint,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    if (availableApps.isEmpty()) {
+                        item(key = "empty_available") {
+                            PaperCard(contentPadding = PaddingValues(vertical = 18.dp, horizontal = 16.dp)) {
+                                Text(
+                                    text = if (query.isNotBlank()) "未找到匹配「$query」的应用" else "暂无其它可接入的第三方应用",
+                                    color = InkFaint,
+                                    fontSize = 12.5.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    } else {
+                        itemsIndexed(availableApps, key = { _, e -> e.packageName }) { idx, entry ->
+                            GroupedPaperAppRow(
+                                entry = entry,
+                                checked = false,
+                                isFirst = idx == 0,
+                                isLast = idx == availableApps.lastIndex,
+                                onToggle = {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    onTogglePackage(entry.packageName)
+                                },
+                                modifier = Modifier.animateItem(),
                             )
                         }
-                    }
-                } else {
-                    itemsIndexed(availableApps, key = { _, e -> e.packageName }) { idx, entry ->
-                        GroupedPaperAppRow(
-                            entry = entry,
-                            checked = false,
-                            isFirst = idx == 0,
-                            isLast = idx == availableApps.lastIndex,
-                            onToggle = {
-                                focusManager.clearFocus()
-                                keyboardController?.hide()
-                                onTogglePackage(entry.packageName)
-                            },
-                            modifier = Modifier.animateItem(),
-                        )
                     }
                 }
 

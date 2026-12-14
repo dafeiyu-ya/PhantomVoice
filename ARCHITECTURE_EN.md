@@ -6,13 +6,13 @@
 
 </div>
 
-> This document strictly reflects the **v2.3.5** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation pipelines, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.4.0** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation & Record-and-Send voice translation pipelines, Android 16+ standard Live Updates, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
 ## 1. Package & Module Layout
 
-PhantomVoice is a single-module Android application (Kotlin + Jetpack Compose + Coroutines, `minSdk 34` / Android 14+, `arm64-v8a`) cleanly organized into 9 packages:
+PhantomVoice is a single-module Android application (Kotlin + Jetpack Compose + Coroutines, `minSdk 34` / `compileSdk 37 (minorApiLevel 2)` / `targetSdk 37`, Android 14–17, `arm64-v8a`) cleanly organized into 9 packages:
 
 ```text
 com.phantomvoice.app
@@ -36,14 +36,15 @@ com.phantomvoice.app
 │   ├── TranslationModels.kt                   # Language normalization, pair resolution & engine interfaces
 │   ├── VolcArkTranslationEngine.kt            # Engine A: Volcengine Ark Seed Translation (ordered prefetch)
 │   └── VolcLiveInterpret2Engine.kt            # Engine B: Seed LiveInterpret 2.0 (Protobuf voice cloning)
-├── service/                                   # Foreground orchestration & state hub
+├── service/                                   # Foreground orchestration, Live Updates & state hub
 │   ├── VoiceChangerService.kt                 # Primary FGS coordinating bridge, pipelines, overlays & call yield
+│   ├── LiveUpdateNotificationHelper.kt        # Android 16+ AOSP Live Updates (Promoted Ongoing / ProgressStyle)
 │   ├── PhantomRuntimeHub.kt                   # Unidirectional reactive RuntimeSnapshot hub
 │   └── StartPreflightGuard.kt                 # Preflight checks (apps, keys, Shizuku/Root, mic)
 ├── overlay/                                   # Dedicated WindowManager overlay layer
-│   ├── FloatingOverlayController.kt           # Three-layer decoupled wavy floating orb
-│   ├── SubtitleOverlayController.kt           # Click-through floating bilingual subtitle bar
-│   └── OverlayTextInputActivity.kt            # Floating warm-paper text-to-voice sheet
+│   ├── FloatingOverlayController.kt           # Three-layer decoupled wavy floating orb (+ optional expand SFX)
+│   ├── SubtitleOverlayController.kt           # Adaptive compact click-through bilingual subtitle bar
+│   └── OverlayTextInputActivity.kt            # Floating warm-paper text-to-voice sheet (live state sync + tags)
 ├── mcp/                                       # Local loopback MCP server
 │   ├── McpServerService.kt                    # Lightweight standby service & optional 1px keep-alive anchor
 │   ├── LocalMcpHttpServer.kt                  # Loopback 127.0.0.1 HTTP server + constant-time token check
@@ -63,7 +64,7 @@ com.phantomvoice.app
     ├── ManualScreen.kt                        # Built-in 4-chapter swipeable manual
     ├── VoicePickerSheet.kt                    # Voice picker, custom 3.0 editor & inline preview
     ├── RemoteListenSheet.kt                   # Downlink remote-listen configuration sheet
-    ├── LanguagePickerSheet.kt                 # 4-way independent language picker sheet
+    ├── LanguagePickerSheet.kt                 # 5-way independent language picker sheet (incl. Record & Send translate)
     ├── EditorialBottomSheet.kt                # Gesture-dismissible warm paper bottom sheet container
     ├── PhantomDesignTokens.kt                 # Color palette, haptic press modifiers & shared components
     └── PhantomViewModel.kt                    # UI state orchestration, preflight & connectivity tests
@@ -128,11 +129,11 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    M["Physical Mic 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\nDual-Threshold Hysteresis VAD + 400ms Pre-roll"]
+    M["Physical Mic 16kHz MONO PCM16"] --> VAD["VoiceChangerPipeline\nDual-Threshold Hysteresis VAD + 400ms Pre-roll + Speaker Echo Gate"]
     VAD -->|"Passthrough"| INJ["AudioBridgeHost\n24k/16k → 48kHz Inject"]
     VAD -->|"Mute"| SIL["Silence / Comfort Noise"]
-    VAD -->|"Realtime Chat / Record & Send"| ASR["Doubao Streaming ASR\nBigModel Async"]
-    ASR --> SPLIT["IncrementalClauseEmitter"]
+    VAD -->|"Realtime Chat / Record & Send (opt. Translate)"| ASR["Doubao Streaming ASR\nBigModel Async"]
+    ASR --> SPLIT["IncrementalClauseEmitter / Optional Record Ark Translate"]
     SPLIT --> TTS["Doubao TTS 3.0 Pool\n69 Built-in + Custom Clones"]
 
     VAD -->|"Translate · Engine A (Ark)"| ASR2["Doubao ASR (zh/en Streaming / Multilingual Nostream)"]
@@ -151,19 +152,19 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    APP["Whitelisted App Downlink Audio"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS\nLOOP_BACK_AND_RENDER\nOriginal Audio Renders Normally"]
+    APP["Whitelisted App Downlink Audio"] --> CAP["AudioPolicy MIX_ROLE_PLAYERS (4 selectable tracks)\nSubtitles: LOOP_BACK_AND_RENDER (keeps original)\nVoice Dubbing: LOOP_BACK (mutes selected tracks)"]
     CAP -->|"48k → 16kHz"| REM["RemoteTranslationPipeline"]
-    REM -->|"Engine A: Ark"| R1["Doubao ASR (zh/en Streaming / Multilingual Route)\n→ Ark Translate → Target Lang"]
-    REM -->|"Engine B: AST 2.0"| R2["LiveInterpret 2.0 (s2t Subtitles / s2s Spoken)"]
-    R1 --> SUB["SubtitleOverlayController\nClick-Through Bilingual Bar"]
+    REM -->|"Engine A: Ark"| R1["Doubao ASR (zh/en Streaming / Multilingual Route)\n→ Ark Translate (Subtitles / Independent 3.0 TTS Pool)"]
+    REM -->|"Engine B: AST 2.0"| R2["LiveInterpret 2.0\nSubtitles s2t / Spoken s2s"]
+    R1 --> SUB["SubtitleOverlayController\nClick-Through Bilingual Bar (independently toggleable)"]
     R2 --> SUB
-    R1 -. "Optional (Headset Only)" .-> SPK["Doubao TTS 3.0 Headset Readout\n+ 350ms Echo-Tail Gate"]
-    R2 -. "Optional (s2s Direct Audio)" .-> SPK
+    R1 -. "Translate Remote Voice (Headset-Gated)" .-> EAR["LocalMonitorPlayer\nStreaming Translated Audio to Headset"]
+    R2 -. "Translate Remote Voice (Headset-Gated)" .-> EAR
 ```
 
 ### 3.3 Acoustic Safety & Concurrency Guarantees
 - **Actual AudioTrack Routing & Lock-Free Flush (`HeadsetAudioGuard` + `LocalMonitorPlayer`)**: Live ear-monitor and remote translated readout require a connected wired/USB/Bluetooth headset; `LocalMonitorPlayer` uses generation-tagged queue chunks (`TaggedAudioChunk`) and non-blocking silence keepalive to eliminate flush deadlocks, stale-chunk writes, and dropped first chunks; `AudioRouting.OnRoutingChangedListener` immediately flushes and resets state if the actual route falls back to the built-in speaker/earpiece. Unplugging disables both after an 800ms debounce.
-- **Record & Send Transaction Ownership**: New record or text synthesis requests disarm any prior `READY` clip synchronously before local validation; ASR requires a confirmed server `isFinal` packet (`AsrEndReason.FINAL_PACKET`) before auto-staging; commits, clears, and rearms check `activeStagedOwnerSeq` under lock and separate naturally completed clips from preserved disarmed clips.
+- **Record & Send Transaction Ownership & Voice Translation**: New record or text synthesis requests disarm any prior `READY` clip synchronously before local validation; ASR requires a confirmed server `isFinal` packet (`AsrEndReason.FINAL_PACKET`) before auto-staging; when *Voice-Changing Translation* is enabled, both pre-recorded speech and text synthesis route through `VolcArkTranslationEngine` (auto-detect source -> independent `recordTargetLang`) before Seed TTS 3.0 synthesis while preserving bilingual source/translated state; commits, clears, rearms, and target-app recording callbacks coordinate under `stagedLock` and `activeStagedOwnerSeq`, preventing naturally completed `DONE` clips from resurrecting to `READY` on concurrent release.
 - **Same-Epoch Ordering & Multilingual ASR**: All 12 non-zh/en languages pass official `audio.language` tags on `bigmodel_nostream`; uplink and downlink enforce bounded same-epoch `turnSeq` ordering (`1800ms` wait cap) to prevent `[2, 1]` reversal or mismatched subtitles; Ark language switches cancel in-flight OkHttp calls immediately; floating subtitles fade strictly on real subtitle events with errors prioritized over stale translations.
 - **Record & Send Ear-Monitor**: Injection targets the virtual track while strictly isolating real-mic passthrough, allowing safe ear-monitor across both headset and speaker output.
 
@@ -175,17 +176,19 @@ Instead of resizing a single overlay window, the floating orb mounts **3 strictl
 
 | Z-Order | Window | Size & Flags | Role |
 | :--- | :--- | :--- | :--- |
-| **Z=3 (Top)** | `orbWindow` | **Permanently fixed `64dp × 64dp`** | Hosts the 5-petal breathing orb (`WavyOrbView`) and long-press edge peek tab (`EdgeDockPeekView`). Zero `relayoutWindow` during expand/collapse/drawer transitions; instant full-screen drag, 2D spring edge snap, and optional screen-edge liquid gravity |
-| **Z=2 (Middle)** | `panelWindow` | Pre-allocated once per open: `300dp × (76dp + adaptive drawer)` | Hosts the unified wavy-cloud control bar and scrollable voice/language drawer (`WavyPanelLayout`). Chooses expand direction & drawer height from real available screen space in portrait and landscape; pure GPU 120Hz morph with zero window resizing |
-| **Z=1 (Bottom)** | `badgeWindow` | `68dp × 28dp`, `FLAG_NOT_TOUCHABLE` | Centered status pill with accent-colored indicator dot beneath the orb; fades out on expand and in on collapse with full touch passthrough |
+| **Z=3 (Top)** | `orbWindow` | **Permanently fixed `64dp × 64dp`** | Hosts the 5-petal spinning orb (`WavyOrbView`) and long-press edge peek tab (`EdgeDockPeekView`). Zero `relayoutWindow` during expand/collapse/drawer transitions; instant full-screen drag, 2D spring edge snap, optional Edge Liquid Gravity, and optional expand tap SFX (`SoundPool`, loaded on demand only while visible and muted in silent/vibrate ringer modes) |
+| **Z=2 (Middle)** | `panelWindow` | Pre-allocated once per open: `316dp × (76dp + adaptive drawer)` | Hosts the unified wavy-cloud control bar and scrollable voice/language drawer (`WavyPanelLayout`, shared across Live Translation and Record & Send). Chooses expand direction & drawer height from real available screen space in portrait and landscape; pure GPU 120Hz morph with zero window resizing |
+| **Z=1 (Bottom)** | `badgeWindow` | `68dp × 28dp`, `FLAG_NOT_TOUCHABLE` | Centered text-only warm-paper status pill beneath the orb; fades out on expand and in on collapse with full touch passthrough |
 
-**Unified Wavy-Cloud Morph**: The same VSync `morphX` progress drives both `panelWindow` and `orbWindow`. Between `0 → 0.30`, `orbWindow` smoothly relaxes its petals, shadow, and edge gravity into a clean circular avatar embedded seamlessly inside `panelWindow`'s single outer wavy cloud. Mid-animation direction reversals remap the internal progress via the inverse easing curve to preserve visual continuity with zero single-frame jumps.
+**Unified Wavy-Cloud Morph**: `morphX` and drawer height `morphY` are driven by a 2nd-order velocity-preserving spring on the same VSync loop across `panelWindow` and `orbWindow`. Between `0 → 0.30`, `orbWindow` smoothly relaxes its petals, shadow, and edge gravity into a clean circular avatar embedded seamlessly inside `panelWindow`'s single outer wavy cloud with continuous velocity on mid-flight direction reversals.
+
+**Android 16+ Standard Live Updates (`service/LiveUpdateNotificationHelper.kt`)**: Uses standard AOSP APIs (`POST_PROMOTED_NOTIFICATIONS`, `Notification.EXTRA_REQUEST_PROMOTED_ONGOING`, `setShortCriticalText`, `Notification.ProgressStyle`) on API 36+ to display channel state, translation language, and Record & Send synthesis/injection progress in the status-bar pill with quick actions, falling back cleanly to a silent foreground notification on Android 14–15 or when disabled.
 
 ---
 
 ## 5. Local Loopback MCP Architecture (`mcp/`)
 
-- **Network Boundary**: `LocalMcpHttpServer` binds strictly to `127.0.0.1` (default port `18765`) with bounded concurrent and queued connection limits. `McpProtocolRouter` validates `Origin` per MCP 2025-11-25 (returning `403` on non-loopback origins against DNS rebinding) and enforces fail-closed constant-time verification of a 256-bit random `Bearer Token` on all `/mcp` business requests (`OPTIONS` and `/health` are unauthenticated lightweight probes exposing no secrets).
+- **Network Boundary**: `LocalMcpHttpServer` binds strictly to `127.0.0.1` (default port `18765`) with bounded concurrent and queued connection limits. `McpProtocolRouter` validates `Origin` per MCP 2025-11-25 (returning `403` on non-loopback origins against DNS rebinding) and enforces fail-closed constant-time verification of a 128-bit (32-hex-char) random `Bearer Token` on all `/mcp` business requests (`OPTIONS` and `/health` are unauthenticated lightweight probes exposing no secrets).
 - **Protocol**: `McpProtocolRouter` speaks JSON-RPC 2.0 / Streamable HTTP (`initialize`, `tools/list`, `tools/call`) alongside local AI agent discovery.
 - **Security & Privacy**: Exposes 7 controlled tools (`get_status`, `list_voices`, `list_target_apps`, `start_voice_changer`, `stop_voice_changer`, `update_voice_settings`, `prepare_voice_message`); `get_status` omits sensitive live transcripts unless `include_transcript=true` is explicitly requested; `start_voice_changer` validates preflight checks before atomically persisting field-level setting patches; never reads or returns Volcengine API keys, and enforces three-layer UID hard isolation.
 
@@ -194,5 +197,5 @@ Instead of resizing a single overlay window, the floating orb mounts **3 strictl
 ## 6. State Flow, UI & Tests (`ui/` + `service/` + `data/`)
 
 - **Unidirectional State**: Persistent config flows from `SettingsStore` (DataStore + `kotlinx.serialization`) as `StateFlow<PhantomSettings>`; live telemetry, headset state, subtitles, and run state flow via `PhantomRuntimeHub`'s immutable `RuntimeSnapshot`.
-- **UI & Focus Discipline**: `MainScreen` keeps 3 tabs alive with `graphicsLayer` transitions while pairing `adjustResize|stateAlwaysHidden`, lifecycle/tab/scroll/sheet focus clearing, and `imePadding()`.
-- **Unit & Integration Test Suite**: **71** tests under `app/src/test` (70 deterministic offline tests + 1 env-var-gated live cloud smoke test) covering binary bridge bounds, Shizuku Binder `isAlive` safety, gap-safe streaming prebuffer & stalled-turn skip, staged-clip transaction ownership (local-validation disarm, ASR missing-final rejection, late-commit isolation, mid-injection multi-target/UID conflict abort, mute disarm, clear subtitle wipe & scoped cancel), Record & Send mic isolation, uplink/downlink cross-language & same-epoch ordering with stale-translation clearing, cancellable Ark translation & TTL fallback, 12-language ASR `audio.language` payload verification, AST 2.0 `auto→zh/en`, generation-tagged monitor flush guards, audio-verified downlink failure auto-restore, actual headset route guard, floating orb mid-reversal continuity, subtitle error priority, and MCP Origin/auth/ambiguous-remove/truthful-ack/overflow protections.
+- **UI, Overlay & Focus Discipline**: `MainScreen` keeps 3 tabs alive with `graphicsLayer` transitions while pairing `adjustResize|stateAlwaysHidden`, lifecycle/tab/scroll/sheet focus clearing, and `imePadding()`. `SubtitleOverlayController` adapts `WRAP_CONTENT` width to portrait/landscape/foldable screens (capped at 76% / 320dp), hides its header when locked, and fades only on new sentences (zero streaming flicker). `OverlayTextInputActivity` observes `PhantomRuntimeHub.snapshot` live while open.
+- **Unit & Integration Test Suite**: **100+** tests under `app/src/test` (deterministic offline tests + 1 env-var-gated live cloud smoke test) covering binary bridge bounds, Shizuku Binder `isAlive` safety, gap-safe streaming prebuffer & stalled-turn skip, staged-clip transaction ownership (local-validation disarm, ASR missing-final rejection, late-commit isolation, mid-injection multi-target/UID conflict abort, natural-completion anti-resurrection guard, Record & Send bilingual voice translation, mute disarm, clear subtitle wipe & scoped cancel), Record & Send mic isolation, uplink/downlink cross-language & same-epoch ordering with stale-translation clearing, cancellable Ark translation & TTL fallback, 12-language ASR `audio.language` payload verification, AST 2.0 `auto→zh/en`, generation-tagged monitor flush guards, audio-verified downlink failure auto-restore, actual headset route guard, Android 16+ Live Update spec/dedup, floating orb mid-reversal continuity, subtitle error priority, and MCP Origin/auth/ambiguous-remove/truthful-ack/overflow/translation-preflight protections.
