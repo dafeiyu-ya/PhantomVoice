@@ -2300,4 +2300,100 @@ class PhantomVoiceUnitTest {
             pipeline.stop()
         }
     }
+
+    @Test
+    fun jsonOptSafeStringHandlesExplicitNullAcrossArkAndDoubao() {
+        val arkResp = """{"output_text":null,"output":[{"type":"message","content":[{"text":null},{"text":"Hello"}]}]}"""
+        assertEquals(
+            "Hello",
+            com.phantomvoice.app.translation.VolcArkTranslationEngine.parseResponsesPayload(arkResp),
+        )
+        val doubaoErrFinal = org.json.JSONObject("""{"event":"final","reason":null,"finish_reason":"ERROR"}""")
+        assertEquals(
+            "ERROR",
+            com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.extractFinalErrorReason(doubaoErrFinal),
+        )
+        assertFalse(
+            com.phantomvoice.app.doubao.DoubaoTtsConnectionPool.isFinalEventReusable(
+                doubaoErrFinal,
+                receivedAudio = true,
+            ),
+        )
+    }
+
+    @Test
+    fun mcpProtocolRouterRejectsJsonNullMethodAndToolName() = kotlinx.coroutines.runBlocking {
+        var executed = false
+        val router = com.phantomvoice.app.mcp.McpProtocolRouter(
+            serverVersion = "2.4.3",
+            bearerTokenProvider = { "tok-test" },
+            executor = object : com.phantomvoice.app.mcp.McpToolExecutor {
+                override suspend fun execute(name: String, arguments: org.json.JSONObject): com.phantomvoice.app.mcp.McpToolCallResult {
+                    executed = true
+                    return com.phantomvoice.app.mcp.McpToolCallResult("ok")
+                }
+            },
+        )
+        val headers = mapOf("Authorization" to "Bearer tok-test")
+        val nullMethodResp = router.handle(
+            com.phantomvoice.app.mcp.McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = headers,
+                body = """{"jsonrpc":"2.0","id":1,"method":null}""",
+            ),
+        )
+        assertEquals(400, nullMethodResp.statusCode)
+        assertTrue(nullMethodResp.body.contains("-32600"))
+
+        val nullToolResp = router.handle(
+            com.phantomvoice.app.mcp.McpHttpRequest(
+                method = "POST",
+                path = "/mcp",
+                headers = headers,
+                body = """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":null}}""",
+            ),
+        )
+        assertEquals(200, nullToolResp.statusCode)
+        assertTrue(nullToolResp.body.contains("-32602"))
+        assertFalse(executed)
+    }
+
+    @Test
+    fun headsetAudioGuardRestoresSubtitleEvenWhenRemoteListenWasOff() {
+        val raw = PhantomSettings(
+            remoteListenEnabled = false,
+            remoteVoiceDubbingEnabled = true,
+            remoteSubtitleOverlayEnabled = false,
+        )
+        val sanitized = com.phantomvoice.app.engine.HeadsetAudioGuard.sanitizeSettings(
+            raw,
+            headsetConnected = false,
+        )
+        assertFalse(sanitized.remoteVoiceDubbingEnabled)
+        assertTrue(sanitized.remoteSubtitleOverlayEnabled)
+    }
+
+    @Test
+    fun liveUpdateNotificationSpecHandlesStoppedExplicitly() {
+        val spec = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            com.phantomvoice.app.service.RuntimeSnapshot(
+                runState = com.phantomvoice.app.service.EngineRunState.STOPPED,
+                sceneMode = SceneMode.REALTIME_CHAT,
+                mode = VoiceMode.AI_CHANGE,
+            ),
+        )
+        assertEquals("已停止", spec.shortChipText)
+        assertTrue(spec.title.contains("已停止"))
+    }
+
+    @Test
+    fun localMonitorPlayerIgnoresWriteAfterReleaseUntilReopen() {
+        val player = com.phantomvoice.app.engine.LocalMonitorPlayer()
+        player.release()
+        player.write24kMono(ByteArray(960))
+        assertFalse(player.isCurrentlyPlaying())
+        player.reopen()
+        player.release()
+    }
 }

@@ -1148,9 +1148,14 @@ object AudioBridgeChildMain {
                 while (remoteReadInProgress && System.currentTimeMillis() < waitDeadline) {
                     runCatching { remoteRecLock.wait(25L) }
                 }
-                val def = deferredReleaseRemoteRecs.toList()
-                deferredReleaseRemoteRecs.clear()
-                (if (remoteReadInProgress) null else r) to (if (remoteReadInProgress) emptyList() else def)
+                if (remoteReadInProgress) {
+                    if (r != null) deferredReleaseRemoteRecs.add(r)
+                    null to emptyList()
+                } else {
+                    val def = deferredReleaseRemoteRecs.toList()
+                    deferredReleaseRemoteRecs.clear()
+                    r to def
+                }
             }
             runCatching { remoteRecToRelease?.release() }
             deferredRecs.forEach { old -> runCatching { old.release() } }

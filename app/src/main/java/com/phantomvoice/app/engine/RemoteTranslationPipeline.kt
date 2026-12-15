@@ -208,6 +208,7 @@ class RemoteTranslationPipeline(
     fun start(remoteFrames: ReceiveChannel<ByteArray>) {
         stop()
         remoteTtsPool.reopen()
+        remotePlayer.reopen()
         val ttsCh = Channel<RemoteTtsTask>(capacity = 4)
         remoteTtsQueue = ttsCh
         // 独立有序下行 TTS 合成消费者：绝不阻塞字幕更新与回合保序，单句失败隔离不影响后续播报
@@ -536,6 +537,7 @@ class RemoteTranslationPipeline(
             var jobRef: Job? = null
             val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 if (turnEpoch != configEpoch.get()) {
+                    jobRef?.let { activeTurnJobs.remove(it) }
                     myTurnDone.countDown()
                     return@launch
                 }
@@ -709,6 +711,7 @@ class RemoteTranslationPipeline(
         var jobRef: Job? = null
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             if (turnEpoch != configEpoch.get()) {
+                jobRef?.let { activeTurnJobs.remove(it) }
                 myTurnDone.countDown()
                 return@launch
             }

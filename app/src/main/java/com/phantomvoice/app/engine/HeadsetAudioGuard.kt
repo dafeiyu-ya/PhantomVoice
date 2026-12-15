@@ -71,7 +71,7 @@ object HeadsetAudioGuard {
         }
         val nextDubbing = settings.remoteVoiceDubbingEnabled && headsetConnected
         val nextSubOverlay = if (settings.remoteVoiceDubbingEnabled && !nextDubbing &&
-            settings.remoteListenEnabled && !settings.remoteSubtitleOverlayEnabled
+            !settings.remoteSubtitleOverlayEnabled
         ) {
             true
         } else {

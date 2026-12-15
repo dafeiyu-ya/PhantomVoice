@@ -271,7 +271,9 @@ class VoiceChangerService : Service() {
                         launchBridgeAndPipeline(latestAfterDelay)
                     }
                 } else if (bridgeHost != null && !yieldedForCall &&
-                    (wantTracks != activeRemoteCaptureTracks || wantMuteOriginal != activeMuteOriginalRemote || needRebuildUnreadyMix2)
+                    ((wantRemoteCapture && wantTracks != activeRemoteCaptureTracks) ||
+                        wantMuteOriginal != activeMuteOriginalRemote ||
+                        needRebuildUnreadyMix2)
                 ) {
                     // 2) 仅下行拾音轨或「翻译对方声音」/切场景静音原声状态变化：原地热更新独立 Mix 2，零触碰 Mix 1 上行虚拟麦（通话中零打断！）
                     scheduleRemotePolicyReconfig(
@@ -331,11 +333,18 @@ class VoiceChangerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
+        if (action == null) {
+            if (!foregroundActive) {
+                cancelNotification()
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
         if (action == ACTION_STOP) {
             stopSelfSafely()
             return START_NOT_STICKY
         }
-        if (action != null && action != ACTION_START && !foregroundActive) {
+        if (action != ACTION_START && !foregroundActive) {
             if (action == ACTION_SYNTHESIZE_TEXT) {
                 val reqToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
                 PhantomRuntimeHub.reportSynthesizeTokenResult(reqToken, accepted = false)
@@ -349,29 +358,29 @@ class VoiceChangerService : Service() {
                 val name = intent.getStringExtra(EXTRA_MODE)
                 val mode = runCatching { VoiceMode.valueOf(name.orEmpty()) }.getOrNull()
                 if (mode != null) setMode(mode)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_SET_SCENE_MODE -> {
                 val name = intent.getStringExtra(EXTRA_SCENE_MODE)
                 val scene = runCatching { SceneMode.valueOf(name.orEmpty()) }.getOrNull()
                 if (scene != null) setSceneMode(scene)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_RECORD_START -> {
                 if (settingsState.value.sceneMode == SceneMode.RECORD_SEND) {
                     pipeline?.startRecordClip()
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_RECORD_FINISH -> {
                 pipeline?.finishRecordClip()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_RECORD_CANCEL -> {
                 val expectedSeq = intent.getLongExtra(EXTRA_EXPECTED_REQ_SEQ, 0L)
                 val expectedToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
                 pipeline?.cancelRecordOrInject(expectedSeq, expectedToken)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_SYNTHESIZE_TEXT -> {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
@@ -390,19 +399,19 @@ class VoiceChangerService : Service() {
                     false
                 }
                 PhantomRuntimeHub.reportSynthesizeTokenResult(reqToken, accepted)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_PREVIEW_STAGED -> {
                 pipeline?.previewStagedClip()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_REARM_STAGED -> {
                 pipeline?.rearmStagedClip()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_CLEAR_STAGED -> {
                 pipeline?.clearStagedClip()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             else -> {
                 stopGeneration++
@@ -410,11 +419,20 @@ class VoiceChangerService : Service() {
                 try {
                     startForegroundCompat("正在启动声控引擎…")
                     foregroundActive = true
-                } catch (se: SecurityException) {
+                    PhantomRuntimeHub.update {
+                        it.copy(
+                            runState = EngineRunState.STARTING,
+                            statusMessage = "正在启动声控引擎…",
+                        )
+                    }
+                } catch (e: RuntimeException) {
+                    if (e !is SecurityException && e !is IllegalStateException) {
+                        throw e
+                    }
                     foregroundActive = false
                     userWantsRunning = false
                     cancelNotification()
-                    android.util.Log.w("PhantomVoice.Svc", "FGS microphone start rejected by OS: ${se.message}")
+                    android.util.Log.w("PhantomVoice.Svc", "FGS microphone start rejected by OS: ${e.message}")
                     PhantomRuntimeHub.update {
                         it.copy(
                             runState = EngineRunState.ERROR,
@@ -455,7 +473,7 @@ class VoiceChangerService : Service() {
                     modeState.value = settings.voiceMode
                     launchBridgeAndPipeline(settings)
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
     }
@@ -926,50 +944,50 @@ class VoiceChangerService : Service() {
             updateNotification()
 
             val hostHolder = java.util.concurrent.atomic.AtomicReference<AudioBridgeHost?>(null)
-            val started = try {
-                withContext(Dispatchers.IO) {
-                    awaitPendingTeardown()
-                    runCatching {
-                        AudioBridgeHost.start(
-                            context = applicationContext,
-                            targetUids = uids,
-                            backendMode = settings.bridgeBackendMode,
-                            remoteCaptureUsages = resolvedCaptureTracks.map { it.audioUsage },
-                            muteOriginalRemote = muteOriginalRemote,
-                            onCellularCallYield = {
-                                mainHandler.post {
-                                    if (myGen == launchGeneration) enterCallYieldState()
-                                }
-                            },
-                            onUnexpectedExit = { reason ->
-                                mainHandler.post {
-                                    val currentExpected = hostHolder.get()
-                                    if (!yieldedForCall &&
-                                        myGen == launchGeneration &&
-                                        currentExpected != null &&
-                                        bridgeHost === currentExpected
-                                    ) {
-                                        teardownBridgeAndPipeline(keepYieldState = false)
-                                        PhantomRuntimeHub.update {
-                                            it.copy(
-                                                runState = EngineRunState.ERROR,
-                                                statusMessage = "音频桥已断开（$reason）",
-                                            )
-                                        }
-                                        stopSelfSafely(keepErrorState = true)
+            val cancelledBeforeStart = java.util.concurrent.atomic.AtomicBoolean(false)
+            val startDeferred = kotlinx.coroutines.CompletableDeferred<Result<AudioBridgeHost>>()
+            enqueueSerializedBridgeStart(cancelledBeforeStart, startDeferred) {
+                runCatching {
+                    AudioBridgeHost.start(
+                        context = applicationContext,
+                        targetUids = uids,
+                        backendMode = settings.bridgeBackendMode,
+                        remoteCaptureUsages = resolvedCaptureTracks.map { it.audioUsage },
+                        muteOriginalRemote = muteOriginalRemote,
+                        onCellularCallYield = {
+                            mainHandler.post {
+                                if (myGen == launchGeneration) enterCallYieldState()
+                            }
+                        },
+                        onUnexpectedExit = { reason ->
+                            mainHandler.post {
+                                val currentExpected = hostHolder.get()
+                                if (!yieldedForCall &&
+                                    myGen == launchGeneration &&
+                                    currentExpected != null &&
+                                    bridgeHost === currentExpected
+                                ) {
+                                    teardownBridgeAndPipeline(keepYieldState = false)
+                                    PhantomRuntimeHub.update {
+                                        it.copy(
+                                            runState = EngineRunState.ERROR,
+                                            statusMessage = "音频桥已断开（$reason）",
+                                        )
                                     }
+                                    stopSelfSafely(keepErrorState = true)
                                 }
-                            },
-                        ).also { createdHost ->
-                            // 在 IO 返回前立即存入 hostHolder，确保 withContext 取消窗口内绝不泄漏孤儿桥进程（修复 C05）
-                            hostHolder.set(createdHost)
-                        }
+                            }
+                        },
+                    ).also { createdHost ->
+                        hostHolder.set(createdHost)
                     }
                 }
+            }
+            val started = try {
+                startDeferred.await()
             } catch (ce: kotlinx.coroutines.CancellationException) {
-                hostHolder.getAndSet(null)?.let { orphan ->
-                    enqueueAsyncTeardown(null, null, null, orphan)
-                }
+                cancelledBeforeStart.set(true)
+                startDeferred.cancel(ce)
                 throw ce
             }
 
@@ -1001,7 +1019,11 @@ class VoiceChangerService : Service() {
 
             bridgeHost = host
             pendingRemotePolicyRev = 0L
-            if (!host.isAlive) {
+            if (!host.isAlive || host.telemetry.value.state == "cellular_call_yield") {
+                if (host.telemetry.value.state == "cellular_call_yield" || isCellularCallActive()) {
+                    enterCallYieldState()
+                    return@launch
+                }
                 teardownBridgeAndPipeline(keepYieldState = false)
                 PhantomRuntimeHub.update {
                     it.copy(
@@ -1020,14 +1042,20 @@ class VoiceChangerService : Service() {
                 null
             } else {
                 withTimeoutOrNull(2_000L) {
-                    host.telemetry.first { it.state == "running" || !host.isAlive }
+                    host.telemetry.first {
+                        it.state == "running" || it.state == "cellular_call_yield" || !host.isAlive
+                    }
                 }
                 if (myGen != launchGeneration || !userWantsRunning || yieldedForCall) {
                     teardownBridgeAndPipeline(keepYieldState = yieldedForCall)
                     return@launch
                 }
-                // V3.4：子进程在等待就绪期间意外早退时明确进入 ERROR 并停服，杜绝永久卡死在 STARTING
-                if (!host.isAlive) {
+                // V3.4：子进程在等待就绪期间遇蜂窝来电自动退让；意外早退时明确进入 ERROR 并停服，杜绝永久卡死在 STARTING
+                if (!host.isAlive || host.telemetry.value.state == "cellular_call_yield") {
+                    if (host.telemetry.value.state == "cellular_call_yield" || isCellularCallActive()) {
+                        enterCallYieldState()
+                        return@launch
+                    }
                     teardownBridgeAndPipeline(keepYieldState = false)
                     PhantomRuntimeHub.update {
                         it.copy(
@@ -1062,17 +1090,17 @@ class VoiceChangerService : Service() {
                     }
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     micHolder.getAndSet(null)?.let { orphanMic ->
-                        runCatching { orphanMic.close() }
+                        enqueueAsyncTeardown(null, null, orphanMic, null)
                     }
                     throw ce
                 }
                 if (myGen != launchGeneration || !userWantsRunning || yieldedForCall) {
-                    micHolder.getAndSet(null)?.let { runCatching { it.close() } }
+                    micHolder.getAndSet(null)?.let { enqueueAsyncTeardown(null, null, it, null) }
                     teardownBridgeAndPipeline(keepYieldState = yieldedForCall)
                     return@launch
                 }
                 if (micStarted.isFailure) {
-                    micHolder.getAndSet(null)?.let { runCatching { it.close() } }
+                    micHolder.getAndSet(null)?.let { enqueueAsyncTeardown(null, null, it, null) }
                     teardownBridgeAndPipeline(keepYieldState = false)
                     PhantomRuntimeHub.update {
                         it.copy(
@@ -1329,8 +1357,12 @@ class VoiceChangerService : Service() {
                             targetUid = t.recordingTargetUid,
                         )
                     }
-                    if (t.state == "running" && t.policyRev >= pendingRemotePolicyRev && !t.remoteCaptureReady) {
-                        // M03：子端确认当前版本建轨不可用时置空已确认轨道集，保证后续重试或开关听译重新下发 Mix 2 建轨
+                    if (t.state == "running" &&
+                        t.policyRev >= pendingRemotePolicyRev &&
+                        !t.remoteCaptureReady &&
+                        remoteCaptureDesiredFlow.value
+                    ) {
+                        // M03：仅在当前需要下行捕获且子端确认建轨不可用时置空已确认轨道集，避免无关设置变化反复触发 Mix 2 重建
                         activeRemoteCaptureTracks = emptySet()
                     }
                     // A02/P0 防静音黑洞与防重音：仅核对已追平当前策略版本（t.policyRev >= pendingRemotePolicyRev）的遥测，
@@ -1853,6 +1885,22 @@ class VoiceChangerService : Service() {
         audioDeviceCallback = null
         callMonitorJob?.cancel()
         teardownBridgeAndPipeline(keepYieldState = false)
+        synchronized(teardownLock) {
+            val tearingDown = pendingTeardownJob?.isActive == true
+            PhantomRuntimeHub.update { snap ->
+                if (snap.runState != EngineRunState.ERROR && snap.runState != EngineRunState.STOPPED) {
+                    snap.copy(
+                        runState = EngineRunState.STOPPED,
+                        teardownPending = tearingDown,
+                        remoteListeningActive = false,
+                        metrics = com.phantomvoice.app.engine.PipelineMetrics(),
+                        statusMessage = if (tearingDown) "正在注销通道并停止…" else "已停止（AudioPolicy 已注销）",
+                    )
+                } else {
+                    snap
+                }
+            }
+        }
         subtitleOverlayController?.hide()
         overlayController?.hide()
         scope.cancel()
@@ -1862,11 +1910,49 @@ class VoiceChangerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        // 进程级后台异步清理协调器：主线程关闭 0ms 阻塞，快速重启时后台自动串行等待上一次彻底释放
+        // 进程级后台异步清理与串行起桥协调器：主线程关闭 0ms 阻塞，快速重启/切后端时严格等旧握手与旧清理完全结束再拉起新桥
         private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val teardownLock = Any()
         @Volatile
         private var pendingTeardownJob: Job? = null
+        @Volatile
+        private var pendingStartJob: Job? = null
+
+        private fun enqueueSerializedBridgeStart(
+            cancelledBeforeStart: java.util.concurrent.atomic.AtomicBoolean,
+            resultDeferred: kotlinx.coroutines.CompletableDeferred<Result<AudioBridgeHost>>,
+            starter: () -> Result<AudioBridgeHost>,
+        ) {
+            synchronized(teardownLock) {
+                val prevStart = pendingStartJob
+                lateinit var currentStart: Job
+                currentStart = teardownScope.launch {
+                    try {
+                        prevStart?.join()
+                        awaitPendingTeardown()
+                        if (cancelledBeforeStart.get() || resultDeferred.isCancelled) {
+                            resultDeferred.cancel()
+                            return@launch
+                        }
+                        val res = starter()
+                        if (cancelledBeforeStart.get() || !resultDeferred.complete(res)) {
+                            res.getOrNull()?.let { orphan ->
+                                enqueueAsyncTeardown(null, null, null, orphan)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        resultDeferred.completeExceptionally(t)
+                    } finally {
+                        synchronized(teardownLock) {
+                            if (pendingStartJob === currentStart) {
+                                pendingStartJob = null
+                            }
+                        }
+                    }
+                }
+                pendingStartJob = currentStart
+            }
+        }
 
         private fun isTeardownInProgress(): Boolean =
             synchronized(teardownLock) { pendingTeardownJob?.isActive == true }

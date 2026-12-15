@@ -137,7 +137,7 @@ class McpServerService : Service() {
             // 刚经过 ACTION_STOP 尚未销毁时立刻再次 ACTION_START，settingsFlow 可能无新值发射；主动重同步一次防止停在「正在启动…」
             scope.launch {
                 if (myStartGen != startGeneration || stopping) return@launch
-                applySettingsSnapshot(settingsStore.current())
+                applySettingsSnapshot(settingsStore.current(), expectedStartGen = myStartGen)
             }
         }
         return START_STICKY
@@ -151,15 +151,15 @@ class McpServerService : Service() {
         observing = true
         scope.launch {
             settingsStore.settingsFlow.collectLatest { settings ->
-                applySettingsSnapshot(settings)
+                applySettingsSnapshot(settings, expectedStartGen = startGeneration)
             }
         }
     }
 
-    private suspend fun applySettingsSnapshot(settings: PhantomSettings) {
-        if (stopping) return
+    private suspend fun applySettingsSnapshot(settings: PhantomSettings, expectedStartGen: Long) {
+        if (stopping || expectedStartGen != startGeneration) return
         if (!settings.mcpServerEnabled) {
-            stopServerAndSelf()
+            stopServerAndSelf(expectedStartGen)
             return
         }
         val token = settings.mcpBearerToken.trim().ifEmpty {
@@ -292,15 +292,24 @@ class McpServerService : Service() {
         McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
     }
 
-    private fun stopServerAndSelf() {
-        synchronized(serverLock) {
+    private fun stopServerAndSelf(expectedStartGen: Long) {
+        val toClose = synchronized(serverLock) {
+            if (expectedStartGen != startGeneration) return
             stopping = true
             foregroundActive = false
+            val s = activeServer
+            activeServer = null
+            activePort = -1
+            s
         }
-        stopServerImmediate()
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        cancelNotification()
-        stopSelf()
+        runCatching { toClose?.close() }
+        mainHandler.post { removeOverlayKeepAliveAnchorOnMain() }
+        McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
+        if (expectedStartGen == startGeneration && stopping) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            cancelNotification()
+            stopSelf()
+        }
     }
 
     private fun cancelNotification() {
@@ -358,6 +367,9 @@ class McpServerService : Service() {
             s
         }
         cancelNotification()
+        if (::executor.isInitialized) {
+            runCatching { executor.stopActivePreview() }
+        }
         runCatching { toClose?.close() }
         removeOverlayKeepAliveAnchorOnMain()
         mainHandler.removeCallbacksAndMessages(null)

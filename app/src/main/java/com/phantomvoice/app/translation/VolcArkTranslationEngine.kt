@@ -1,6 +1,7 @@
 package com.phantomvoice.app.translation
 
 import com.phantomvoice.app.data.ArkTranslationConfig
+import com.phantomvoice.app.data.optSafeString
 import com.phantomvoice.app.doubao.DoubaoHttp
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -264,7 +265,7 @@ class VolcArkTranslationEngine(
         internal fun parseResponsesPayload(rawJson: String): String? {
             if (rawJson.isBlank()) return null
             val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
-            val direct = root.optString("output_text", "").trim()
+            val direct = root.optSafeString("output_text").trim()
             if (direct.isNotEmpty()) return direct
 
             val output = root.optJSONArray("output") ?: return null
@@ -275,11 +276,11 @@ class VolcArkTranslationEngine(
                 if (contentArr != null) {
                     for (j in 0 until contentArr.length()) {
                         val part = contentArr.optJSONObject(j) ?: continue
-                        val t = part.optString("text", "")
+                        val t = part.optSafeString("text")
                         if (t.isNotEmpty()) sb.append(t)
                     }
                 } else {
-                    val t = item.optString("text", "")
+                    val t = item.optSafeString("text")
                     if (t.isNotEmpty()) sb.append(t)
                 }
             }
@@ -293,14 +294,14 @@ class VolcArkTranslationEngine(
             val choices = root.optJSONArray("choices") ?: return null
             val first = choices.optJSONObject(0) ?: return null
             val message = first.optJSONObject("message") ?: return null
-            val content: Any? = message.opt("content")
+            val content: Any? = if (message.isNull("content")) null else message.opt("content")
             val text = when (content) {
                 null -> ""
                 is String -> content
                 is JSONArray -> buildString {
                     for (i in 0 until content.length()) {
                         val part = content.optJSONObject(i)
-                        if (part != null) append(part.optString("text", ""))
+                        if (part != null) append(part.optSafeString("text"))
                     }
                 }
                 else -> ""
@@ -321,7 +322,7 @@ class VolcArkTranslationEngine(
 
         internal fun friendlyHttpError(code: Int, rawBody: String): String {
             val apiMsg = runCatching {
-                JSONObject(rawBody).optJSONObject("error")?.optString("message", "").orEmpty()
+                JSONObject(rawBody).optJSONObject("error")?.optSafeString("message").orEmpty()
             }.getOrDefault("")
             return when (code) {
                 401, 403 -> "火山方舟 API Key 无效或无权调用该模型，请在方舟控制台检查开通状态"

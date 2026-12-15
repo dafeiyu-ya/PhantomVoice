@@ -74,6 +74,7 @@ class OverlayTextInputActivity : ComponentActivity() {
     private var showingTransientError = false
     private var dismissing = false
     private var submitting = false
+    private var submitJob: kotlinx.coroutines.Job? = null
     private var statusTopPx = 0
     private var navBottomPx = 0
     private var cutoutLeftPx = 0
@@ -448,6 +449,8 @@ class OverlayTextInputActivity : ComponentActivity() {
             entranceDone = true
             cardContainer.translationY = -computeSafeImeLift(lastImeBottomPx).toFloat()
         }
+        submitJob?.cancel()
+        submitJob = null
         submitting = false
         synthBtn.isEnabled = true
         clearBtnView.isEnabled = true
@@ -672,7 +675,8 @@ class OverlayTextInputActivity : ComponentActivity() {
             showTitleError("提交失败 · 草稿已保留")
             return
         }
-        lifecycleScope.launch {
+        submitJob?.cancel()
+        submitJob = lifecycleScope.launch {
             val accepted: Boolean? = try {
                 withTimeoutOrNull(800L) { waiter.await() }
             } finally {

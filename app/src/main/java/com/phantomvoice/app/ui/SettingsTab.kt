@@ -418,6 +418,10 @@ internal fun SettingsTab(
                             Button(
                                 onClick = {
                                     confirmResetCorrupted = false
+                                    asrKeyInput = ""
+                                    arkKeyInput = ""
+                                    arkModelInput = ArkTranslationConfig.DEFAULT_MODEL
+                                    ast2KeyInput = ""
                                     asrKeyPending = null
                                     arkKeyPending = null
                                     arkModelPending = null

@@ -541,8 +541,16 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     fun toggleRemoteListen() {
         updateSettings { cur ->
             val next = !cur.remoteListenEnabled
+            val nextDubbing = if (!next) false else cur.remoteVoiceDubbingEnabled
+            val nextSubOverlay = if (next && !nextDubbing && !cur.remoteSubtitleOverlayEnabled) {
+                true
+            } else {
+                cur.remoteSubtitleOverlayEnabled
+            }
             cur.copy(
                 remoteListenEnabled = next,
+                remoteVoiceDubbingEnabled = nextDubbing,
+                remoteSubtitleOverlayEnabled = nextSubOverlay,
                 subtitleOverlayTouchLocked = if (!next) true else cur.subtitleOverlayTouchLocked,
             )
         }

@@ -1,6 +1,7 @@
 package com.phantomvoice.app.mcp
 
 import com.phantomvoice.app.bridge.AudioBridgeProtocol
+import com.phantomvoice.app.data.optSafeString
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -130,7 +131,7 @@ class McpProtocolRouter(
 
         val hasId = reqJson.has("id") && !reqJson.isNull("id")
         val id = if (hasId) reqJson.opt("id") else null
-        val rpcMethod = reqJson.optString("method", "").trim()
+        val rpcMethod = reqJson.optSafeString("method").trim()
         val params = reqJson.optJSONObject("params") ?: JSONObject()
 
         if (rpcMethod.isEmpty()) {
@@ -179,7 +180,7 @@ class McpProtocolRouter(
     }
 
     private fun handleInitialize(id: Any?, params: JSONObject): McpHttpResponse {
-        val requestedVersion = params.optString("protocolVersion", "").trim()
+        val requestedVersion = params.optSafeString("protocolVersion").trim()
         val negotiated = if (requestedVersion in SUPPORTED_PROTOCOL_VERSIONS) {
             requestedVersion
         } else {
@@ -229,7 +230,7 @@ class McpProtocolRouter(
     }
 
     private suspend fun handleToolsCall(id: Any?, params: JSONObject): McpHttpResponse {
-        val toolName = params.optString("name", "").trim()
+        val toolName = params.optSafeString("name").trim()
         if (toolName.isEmpty()) {
             return jsonResponse(
                 200,

@@ -330,8 +330,6 @@ class VoiceChangerPipeline(
         abortAllAsrTurns()
         activeTranslationJob?.cancel()
         activeTranslationJob = null
-        activeTranslationJob?.cancel()
-        activeTranslationJob = null
         activeTtsTurnJob?.cancel()
         activeTtsTurnJob = null
         activePlaybackJob?.cancel()
@@ -387,6 +385,7 @@ class VoiceChangerPipeline(
     fun start(micFrames: ReceiveChannel<ByteArray>) {
         stop()
         ttsPool.reopen()
+        monitorPlayer.reopen()
         val clauseQueue = Channel<QueuedClause>(capacity = 16)
         val speechQueue = Channel<StreamingSpeechTurn>(
             capacity = 8,
@@ -1019,11 +1018,25 @@ class VoiceChangerPipeline(
             activeInjectTargetUid = 0
             boundAutoInjectTargetUid = 0
             stagedCompletedNaturally = false
-            stagedLastStableState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
+            val disarmedState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
+            stagedLastStableState = disarmedState
             detached = detachStagedHandlesLocked()
+            // 锁内同步降级 READY/INJECTING 状态并触发清队，彻底杜绝无锁间隙被目标 App 抢跑灌入旧稿或作废新租约
+            if (_metrics.value.stagedState == StagedClipState.READY ||
+                _metrics.value.stagedState == StagedClipState.INJECTING
+            ) {
+                _metrics.update {
+                    it.copy(
+                        ttsActive = false,
+                        stagedState = disarmedState,
+                        stagedRemainingMs = 0,
+                        stagedCompletedNaturally = false,
+                    )
+                }
+            }
+            onClearQueue()
         }
         releaseDetachedStagedHandles(detached)
-        onClearQueue()
         monitorPlayer.flush()
         return reqSeq
     }
@@ -1217,6 +1230,7 @@ class VoiceChangerPipeline(
 
     /** 取消当前预录/合成/灌入动作，恢复到最近一次安全稳定态；若指定 [expectedReqSeq] / [expectedRequestToken] 则仅匹配当前活跃事务时才执行（修复 R07/C01）。 */
     fun cancelRecordOrInject(expectedReqSeq: Long = 0L, expectedRequestToken: String = "") {
+        val detached: DetachedStagedHandles
         synchronized(stagedLock) {
             if (expectedReqSeq > 0L && activeStagedOwnerSeq != expectedReqSeq) {
                 return
@@ -1233,11 +1247,12 @@ class VoiceChangerPipeline(
                 stagedLastStableState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
                 stagedCompletedNaturally = false
             }
+            detached = detachStagedHandlesLocked()
+            onClearQueue()
+            restoreStableStagedState()
         }
-        cancelStagedTransientWork()
-        onClearQueue()
+        releaseDetachedStagedHandles(detached)
         monitorPlayer.flush()
-        restoreStableStagedState()
     }
 
     /**
@@ -1378,14 +1393,11 @@ class VoiceChangerPipeline(
 
     /** 清空当前缓存的变声语音条，并立即递增事务所有权代次阻止任何迟到旧任务回写（修复 A03）。 */
     fun clearStagedClip() {
-        val clearSeq = synchronized(stagedLock) {
-            stagedRequestSeqCounter.incrementAndGet().also { activeStagedOwnerSeq = it }
-        }
-        cancelStagedTransientWork()
-        onClearQueue()
-        monitorPlayer.flush()
+        val detached: DetachedStagedHandles
         synchronized(stagedLock) {
-            if (activeStagedOwnerSeq != clearSeq) return
+            val clearSeq = stagedRequestSeqCounter.incrementAndGet()
+            activeStagedOwnerSeq = clearSeq
+            detached = detachStagedHandlesLocked()
             stagedClip = null
             stagedLastStableState = StagedClipState.IDLE
             stagedCompletedNaturally = false
@@ -1417,7 +1429,10 @@ class VoiceChangerPipeline(
                     lastError = "",
                 )
             }
+            onClearQueue()
         }
+        releaseDetachedStagedHandles(detached)
+        monitorPlayer.flush()
     }
 
     /** 开始将缓存好的变声语音条按实时节拍灌入 `r_submix`。 */
@@ -1641,11 +1656,12 @@ class VoiceChangerPipeline(
                     lastError = errorMessage ?: it.lastError,
                 )
             }
+            // 在 stagedLock 内同步清队递增租约，避免锁外清队误伤刚刚起步的新一次 startInjectStagedClip 租约
+            onClearQueue()
             true
         }
         jobToCancel?.cancel()
         if (shouldFlush) {
-            onClearQueue()
             monitorPlayer.flush()
         }
         return shouldFlush

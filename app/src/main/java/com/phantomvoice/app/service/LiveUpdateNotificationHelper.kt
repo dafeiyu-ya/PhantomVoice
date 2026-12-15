@@ -146,6 +146,17 @@ internal object LiveUpdateNotificationHelper {
             )
         }
 
+        if (snapshot.runState == EngineRunState.STOPPED) {
+            val content = fallbackText.ifBlank { "音频通道已释放" }
+            return NotificationSpec(
+                shortChipText = "已停止",
+                title = "幻声AI · 已停止",
+                contentText = content,
+                actions = listOf(stopAction),
+                dedupKey = "STOPPED|$content",
+            )
+        }
+
         if (snapshot.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL) {
             return NotificationSpec(
                 shortChipText = "通话暂停",

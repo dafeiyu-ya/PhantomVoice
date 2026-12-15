@@ -5,6 +5,7 @@ import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 data class McpRuntimeSnapshot(
     val running: Boolean = false,
@@ -23,14 +24,16 @@ object McpRuntimeHub {
     val snapshot: StateFlow<McpRuntimeSnapshot> = _snapshot.asStateFlow()
 
     fun update(transform: (McpRuntimeSnapshot) -> McpRuntimeSnapshot) {
-        _snapshot.value = transform(_snapshot.value)
+        _snapshot.update(transform)
     }
 
     fun recordToolCall(toolName: String) {
-        _snapshot.value = _snapshot.value.copy(
-            totalRequests = _snapshot.value.totalRequests + 1,
-            lastToolName = toolName,
-        )
+        _snapshot.update { cur ->
+            cur.copy(
+                totalRequests = cur.totalRequests + 1,
+                lastToolName = toolName,
+            )
+        }
     }
 
     /** 生成 32 位高熵 URL-safe 十六进制随机 Bearer Token。 */

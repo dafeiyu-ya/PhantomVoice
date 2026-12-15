@@ -3,6 +3,7 @@ package com.phantomvoice.app.doubao
 import android.util.Log
 import com.phantomvoice.app.data.DoubaoEndpointConfig
 import com.phantomvoice.app.data.DoubaoVoicePresets
+import com.phantomvoice.app.data.optSafeString
 import com.phantomvoice.app.doubao.DoubaoHttp.applyDoubaoHeaders
 import java.io.Closeable
 import java.net.URLEncoder
@@ -545,9 +546,9 @@ class DoubaoTtsConnectionPool : Closeable {
         /** 提取 `final` 事件中的异常结束原因（如 ERROR / FAIL / TIMEOUT / ABORT）；正常 FLUSHED/CLOSED 返回 null。 */
         internal fun extractFinalErrorReason(finalObj: JSONObject): String? {
             val reason = (
-                finalObj.optString("reason", "").ifBlank {
-                    finalObj.optString("finish_reason", "").ifBlank {
-                        finalObj.optString("status", "")
+                finalObj.optSafeString("reason").ifBlank {
+                    finalObj.optSafeString("finish_reason").ifBlank {
+                        finalObj.optSafeString("status")
                     }
                 }
                 ).trim().uppercase()
@@ -571,9 +572,9 @@ class DoubaoTtsConnectionPool : Closeable {
         internal fun isFinalEventReusable(finalObj: JSONObject, receivedAudio: Boolean): Boolean {
             if (!receivedAudio) return false
             val reason = (
-                finalObj.optString("reason", "").ifBlank {
-                    finalObj.optString("finish_reason", "").ifBlank {
-                        finalObj.optString("status", "")
+                finalObj.optSafeString("reason").ifBlank {
+                    finalObj.optSafeString("finish_reason").ifBlank {
+                        finalObj.optSafeString("status")
                     }
                 }
                 ).trim().uppercase()
@@ -754,7 +755,7 @@ object DoubaoStreamingClients {
                             while (emittedUtteranceCount < utterances.length()) {
                                 val u = utterances.optJSONObject(emittedUtteranceCount) ?: break
                                 if (!u.optBoolean("definite", false)) break
-                                val clause = u.optString("text", "").trim()
+                                val clause = u.optSafeString("text").trim()
                                 emittedUtteranceCount++
                                 if (clause.isNotEmpty()) {
                                     emittedPrefixBuilder.append(clause)

@@ -79,13 +79,19 @@ class LocalMcpHttpServer(
                     }
                     continue
                 }
-                launch {
+                val connJob = launch {
                     try {
                         connectionLimiter.withPermit {
                             handleConnection(client)
                         }
                     } finally {
+                        runCatching { client.close() }
                         queuedConnections.decrementAndGet()
+                    }
+                }
+                connJob.invokeOnCompletion { err ->
+                    if (err != null) {
+                        runCatching { client.close() }
                     }
                 }
             }
@@ -101,16 +107,31 @@ class LocalMcpHttpServer(
                 readHttpRequest(input)
             } catch (_: SocketTimeoutException) {
                 return
+            } catch (_: BadRequestException) {
+                runCatching {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            statusCode = 400,
+                            statusText = "Bad Request",
+                            headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                            body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Malformed HTTP request"}}""",
+                        ),
+                    )
+                }
+                return
             } catch (_: PayloadTooLargeException) {
-                writeHttpResponse(
-                    output,
-                    McpHttpResponse(
-                        statusCode = 413,
-                        statusText = "Payload Too Large",
-                        headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
-                        body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Payload too large"}}""",
-                    ),
-                )
+                runCatching {
+                    writeHttpResponse(
+                        output,
+                        McpHttpResponse(
+                            statusCode = 413,
+                            statusText = "Payload Too Large",
+                            headers = mapOf("Content-Type" to "application/json; charset=utf-8"),
+                            body = """{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Payload too large"}}""",
+                        ),
+                    )
+                }
                 return
             } catch (_: Throwable) {
                 return
@@ -160,11 +181,21 @@ class LocalMcpHttpServer(
         val bodyBytes = if (transferEncoding.contains("chunked", ignoreCase = true)) {
             readChunkedBody(input)
         } else {
-            val contentLength = headers.entries.firstOrNull {
+            val contentLengthHeader = headers.entries.firstOrNull {
                 it.key.equals("content-length", ignoreCase = true)
-            }?.value?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            if (contentLength > MAX_BODY_BYTES) {
-                throw PayloadTooLargeException("Request body exceeds $MAX_BODY_BYTES bytes")
+            }?.value?.trim()
+            val contentLength = if (contentLengthHeader == null) {
+                0
+            } else {
+                val parsed = contentLengthHeader.toLongOrNull()
+                    ?: throw BadRequestException("Invalid Content-Length: $contentLengthHeader")
+                if (parsed < 0L) {
+                    throw BadRequestException("Negative Content-Length: $parsed")
+                }
+                if (parsed > MAX_BODY_BYTES.toLong()) {
+                    throw PayloadTooLargeException("Request body exceeds $MAX_BODY_BYTES bytes")
+                }
+                parsed.toInt()
             }
             readExactBytes(input, contentLength)
         }
@@ -199,21 +230,29 @@ class LocalMcpHttpServer(
         var offset = 0
         while (offset < length) {
             val n = input.read(buf, offset, length - offset)
-            if (n <= 0) break
+            if (n <= 0) {
+                throw java.io.EOFException("Truncated HTTP body: expected $length bytes, got $offset")
+            }
             offset += n
         }
-        return if (offset == length) buf else buf.copyOf(offset)
+        return buf
     }
 
     private fun readChunkedBody(input: BufferedInputStream): ByteArray {
         val out = ByteArrayOutputStream()
         while (true) {
-            val sizeLine = readAsciiLine(input)?.substringBefore(';')?.trim() ?: break
-            val chunkSize = sizeLine.toIntOrNull(16) ?: break
-            if (chunkSize < 0) {
+            val rawLine = readAsciiLine(input)
+                ?: throw BadRequestException("Unexpected EOF in chunked body")
+            val sizeLine = rawLine.substringBefore(';').trim()
+            if (sizeLine.isEmpty()) {
+                throw BadRequestException("Empty chunk size line")
+            }
+            val chunkSizeLong = sizeLine.toLongOrNull(16)
+                ?: throw BadRequestException("Invalid chunk size: $sizeLine")
+            if (chunkSizeLong < 0L) {
                 throw PayloadTooLargeException("Negative chunk size")
             }
-            if (chunkSize == 0) {
+            if (chunkSizeLong == 0L) {
                 // 跳过可能的 trailer 空行（限制行数防止恶意无限 trailer 攻击）
                 var trailerLines = 0
                 while (true) {
@@ -226,12 +265,16 @@ class LocalMcpHttpServer(
                 }
                 break
             }
-            if (chunkSize > MAX_BODY_BYTES - out.size()) {
+            val remaining = (MAX_BODY_BYTES - out.size()).toLong()
+            if (chunkSizeLong > remaining) {
                 throw PayloadTooLargeException("Chunked body exceeds $MAX_BODY_BYTES bytes")
             }
-            val chunk = readExactBytes(input, chunkSize)
+            val chunk = readExactBytes(input, chunkSizeLong.toInt())
             out.write(chunk)
-            readAsciiLine(input) // 跳过块尾 CRLF
+            val crlf = readAsciiLine(input)
+            if (crlf == null || crlf.isNotEmpty()) {
+                throw BadRequestException("Malformed chunk terminator")
+            }
         }
         return out.toByteArray()
     }
@@ -260,6 +303,8 @@ class LocalMcpHttpServer(
         acceptJob = null
         scope.cancel()
     }
+
+    private class BadRequestException(message: String) : Exception(message)
 
     private class PayloadTooLargeException(message: String) : Exception(message)
 

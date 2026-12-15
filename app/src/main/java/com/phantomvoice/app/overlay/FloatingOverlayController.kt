@@ -1541,7 +1541,10 @@ class FloatingOverlayController(
                     } else {
                         0
                     }
-                    label.maxWidth = (maxW - arrowW - paddingLeft - paddingRight).coerceAtLeast(0)
+                    val targetMaxW = (maxW - arrowW - paddingLeft - paddingRight).coerceAtLeast(0)
+                    if (label.maxWidth != targetMaxW) {
+                        label.maxWidth = targetMaxW
+                    }
                 }
                 super.onMeasure(widthMeasureSpec, heightMeasureSpec)
             }

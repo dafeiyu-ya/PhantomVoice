@@ -19,6 +19,7 @@ import com.phantomvoice.app.data.SettingsStore
 import com.phantomvoice.app.data.VoiceCategory
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.data.VoicePreset
+import com.phantomvoice.app.data.optSafeString
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
 import com.phantomvoice.app.engine.HeadsetAudioGuard
 import com.phantomvoice.app.engine.SmoothPreviewPlayer
@@ -46,6 +47,31 @@ class PhantomMcpToolExecutor(
     private val context: Context,
     private val settingsStore: SettingsStore,
 ) : McpToolExecutor {
+    private val activePreviewPlayer = java.util.concurrent.atomic.AtomicReference<SmoothPreviewPlayer?>(null)
+
+    fun stopActivePreview() {
+        activePreviewPlayer.getAndSet(null)?.stopImmediately()
+    }
+
+    private suspend fun playManagedPreview(pcm: ByteArray) {
+        val player = SmoothPreviewPlayer()
+        activePreviewPlayer.getAndSet(player)?.stopImmediately()
+        val ctxJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+        val cancelHandle = ctxJob?.invokeOnCompletion { err ->
+            if (err != null) {
+                player.stopImmediately()
+            }
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                player.playPcm24kMono(pcm)
+            }
+        } finally {
+            cancelHandle?.dispose()
+            player.stopImmediately()
+            activePreviewPlayer.compareAndSet(player, null)
+        }
+    }
 
     override suspend fun execute(name: String, arguments: JSONObject): McpToolCallResult = when (name) {
         "get_status" -> handleGetStatus(arguments)
@@ -188,8 +214,8 @@ class PhantomMcpToolExecutor(
 
     private suspend fun handleListVoices(args: JSONObject): McpToolCallResult {
         val settings = settingsStore.current()
-        val query = args.optString("query", "").trim()
-        val categoryRaw = args.optString("category", "all").trim().lowercase()
+        val query = args.optSafeString("query").trim()
+        val categoryRaw = args.optSafeString("category", "all").trim().lowercase()
         val limit = args.optInt("limit", 25).coerceIn(1, 80)
 
         val category = when (categoryRaw) {
@@ -235,7 +261,7 @@ class PhantomMcpToolExecutor(
 
     private suspend fun handleListTargetApps(args: JSONObject): McpToolCallResult {
         val settings = settingsStore.current()
-        val query = args.optString("query", "").trim()
+        val query = args.optSafeString("query").trim()
         val selectedOnly = args.optBoolean("selected_only", false)
         val allApps = withContext(Dispatchers.IO) {
             AppWhitelistProvider.loadSelectableApps(context)
@@ -389,6 +415,17 @@ class PhantomMcpToolExecutor(
             )
         }
 
+        // 清除上一次遗留的 ERROR 态，防止轮询第 0 轮在服务尚未切到 STARTING 前误把旧错误当成本次失败
+        if (PhantomRuntimeHub.snapshot.value.runState == EngineRunState.ERROR) {
+            PhantomRuntimeHub.update {
+                if (it.runState == EngineRunState.ERROR) {
+                    it.copy(runState = EngineRunState.STOPPED, statusMessage = "")
+                } else {
+                    it
+                }
+            }
+        }
+
         // 触发启动：若持有悬浮窗权限，使用透明无动画中转 Activity 兼容 Android 14+ 后台麦克风 FGS 限制
         val launchErr = try {
             if (Settings.canDrawOverlays(context)) {
@@ -481,13 +518,13 @@ class PhantomMcpToolExecutor(
     }
 
     private suspend fun handlePrepareVoiceMessage(args: JSONObject): McpToolCallResult {
-        val action = args.optString("action", "synthesize").trim().lowercase()
+        val action = args.optSafeString("action", "synthesize").trim().lowercase()
         val previewLocally = args.optBoolean("preview_locally", false)
-        val requestedVoice = args.optString("voice", "").trim()
+        val requestedVoice = args.optSafeString("voice").trim()
 
         // 纯本机试听（不切场景模式、不打断当前实时对话、不改动全局默认音色）
         if (action == "speak_preview") {
-            val text = args.optString("text", "").trim()
+            val text = args.optSafeString("text").trim()
             if (text.isEmpty()) {
                 return McpToolCallResult(text = "请提供要试听的 text 文本内容。", isError = true)
             }
@@ -525,9 +562,7 @@ class PhantomMcpToolExecutor(
             if (pcm.isEmpty()) {
                 return McpToolCallResult(text = "豆包 3.0 未返回音频数据，请核对音色 ID。", isError = true)
             }
-            withContext(Dispatchers.IO) {
-                SmoothPreviewPlayer().playPcm24kMono(pcm)
-            }
+            playManagedPreview(pcm)
             val durSec = String.format(java.util.Locale.US, "%.1f", pcm.size / 48_000.0)
             return McpToolCallResult(
                 text = "已用「$voiceName」在本机平滑试听播报完成（${durSec}s，未影响当前变声模式）。",
@@ -638,7 +673,7 @@ class PhantomMcpToolExecutor(
         }
 
         // action == "synthesize"：先完成全部参数/密钥/模式/运行状态校验再落盘修改全局音色（修复 R09/R07）
-        val text = args.optString("text", "").trim()
+        val text = args.optSafeString("text").trim()
         if (text.isEmpty()) {
             return McpToolCallResult(text = "请提供要合成的 text 文本内容。", isError = true)
         }
@@ -729,6 +764,7 @@ class PhantomMcpToolExecutor(
             val reqToken = "mcp-${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
 
             val synthStartedAt = System.currentTimeMillis()
+            val dispatchWaiter = PhantomRuntimeHub.registerSynthesizeWaiter(reqToken)
             // A01/H03：将已核验的不可变 targetSpeakerId 直传服务与管线，杜绝异步设置漂移或并发切音色导致错音色提交 READY
             VoiceChangerService.synthesizeTextClip(
                 context = context,
@@ -737,61 +773,72 @@ class PhantomMcpToolExecutor(
                 speakerId = targetSpeakerId,
             )
             val deadline = synthStartedAt + SYNTHESIZE_WAIT_TIMEOUT_MS
-            delay(80)
             var assignedReqSeq = 0L
-            while (System.currentTimeMillis() < deadline) {
-                val p = PhantomRuntimeHub.snapshot.value.metrics
-                // C01：仅按本次专属 requestToken 精准认领服务分配的序号，绝不误认用户并发发起的手动录音序号
-                if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq && p.stagedRequestToken == reqToken) {
-                    assignedReqSeq = p.stagedRequestSeq
-                }
-                if (assignedReqSeq > 0L && p.stagedSettledSeq >= assignedReqSeq && p.stagedRequestSeq >= assignedReqSeq) {
-                    val isFreshReady = p.stagedRequestSeq == assignedReqSeq &&
-                        p.stagedRequestToken == reqToken &&
-                        p.stagedState == StagedClipState.READY &&
-                        p.stagedClipId > prevClipId &&
-                        p.stagedText.trim() == text &&
-                        p.stagedSpeakerId == targetSpeakerId
-                    if (isFreshReady) {
-                        val previewRequested = previewLocally &&
-                            com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(p.stagedState, p.stagedHasClip)
-                        if (previewRequested) {
-                            VoiceChangerService.previewStagedClip(context)
-                        }
-                        val durSec = String.format(java.util.Locale.US, "%.1f", p.stagedDurationMs / 1000.0)
-                        // M07：仅诚实报告 preview_requested（单向派单不伪造 preview_started=true）
-                        val data = JSONObject()
-                            .put("ready", true)
-                            .put("clip_id", p.stagedClipId)
-                            .put("speaker_id", targetSpeakerId)
-                            .put("speaker_name", voiceName)
-                            .put("duration_ms", p.stagedDurationMs)
-                            .put("text", text)
-                            .put("translated", p.stagedTranslatedText.isNotBlank())
-                            .apply {
-                                if (p.stagedTranslatedText.isNotBlank()) {
-                                    put("translated_text", p.stagedTranslatedText)
-                                }
-                            }
-                            .put("preview_requested", previewRequested)
-                        val translatedHint = if (p.stagedTranslatedText.isNotBlank()) {
-                            "（已译为：${p.stagedTranslatedText}）"
-                        } else {
-                            ""
-                        }
+            try {
+                delay(80)
+                while (System.currentTimeMillis() < deadline) {
+                    if (dispatchWaiter.isCompleted && runCatching { dispatchWaiter.await() }.getOrNull() == false) {
+                        val err = PhantomRuntimeHub.snapshot.value.metrics.lastError.trim()
                         return McpToolCallResult(
-                            text = "已用「$voiceName」合成变声语音条（${durSec}s）${translatedHint}并备好！现在切到目标应用按住说话即可自动灌入。",
-                            structuredContent = data,
+                            text = if (err.isNotBlank()) "合成指令被引擎拒绝：$err" else "合成指令被引擎拒绝（可能已停止或场景已切换），请先确认引擎处于录音发送模式。",
+                            isError = true,
                         )
                     }
-                    val reason = if (p.stagedRequestSeq != assignedReqSeq || p.stagedRequestToken != reqToken) {
-                        "已被更新的语音条请求替代"
-                    } else {
-                        p.lastError.ifBlank { "语音条未就绪或已被取消（当前状态：${p.stagedState}）" }
+                    val p = PhantomRuntimeHub.snapshot.value.metrics
+                    // C01：仅按本次专属 requestToken 精准认领服务分配的序号，绝不误认用户并发发起的手动录音序号
+                    if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq && p.stagedRequestToken == reqToken) {
+                        assignedReqSeq = p.stagedRequestSeq
                     }
-                    return McpToolCallResult(text = "语音条合成失败：$reason", isError = true)
+                    if (assignedReqSeq > 0L && p.stagedSettledSeq >= assignedReqSeq && p.stagedRequestSeq >= assignedReqSeq) {
+                        val isFreshReady = p.stagedRequestSeq == assignedReqSeq &&
+                            p.stagedRequestToken == reqToken &&
+                            p.stagedState == StagedClipState.READY &&
+                            p.stagedClipId > prevClipId &&
+                            p.stagedText.trim() == text &&
+                            p.stagedSpeakerId == targetSpeakerId
+                        if (isFreshReady) {
+                            val previewRequested = previewLocally &&
+                                com.phantomvoice.app.engine.VoiceChangerPipeline.canPreviewStagedClip(p.stagedState, p.stagedHasClip)
+                            if (previewRequested) {
+                                VoiceChangerService.previewStagedClip(context)
+                            }
+                            val durSec = String.format(java.util.Locale.US, "%.1f", p.stagedDurationMs / 1000.0)
+                            // M07：仅诚实报告 preview_requested（单向派单不伪造 preview_started=true）
+                            val data = JSONObject()
+                                .put("ready", true)
+                                .put("clip_id", p.stagedClipId)
+                                .put("speaker_id", targetSpeakerId)
+                                .put("speaker_name", voiceName)
+                                .put("duration_ms", p.stagedDurationMs)
+                                .put("text", text)
+                                .put("translated", p.stagedTranslatedText.isNotBlank())
+                                .apply {
+                                    if (p.stagedTranslatedText.isNotBlank()) {
+                                        put("translated_text", p.stagedTranslatedText)
+                                    }
+                                }
+                                .put("preview_requested", previewRequested)
+                            val translatedHint = if (p.stagedTranslatedText.isNotBlank()) {
+                                "（已译为：${p.stagedTranslatedText}）"
+                            } else {
+                                ""
+                            }
+                            return McpToolCallResult(
+                                text = "已用「$voiceName」合成变声语音条（${durSec}s）${translatedHint}并备好！现在切到目标应用按住说话即可自动灌入。",
+                                structuredContent = data,
+                            )
+                        }
+                        val reason = if (p.stagedRequestSeq != assignedReqSeq || p.stagedRequestToken != reqToken) {
+                            "已被更新的语音条请求替代"
+                        } else {
+                            p.lastError.ifBlank { "语音条未就绪或已被取消（当前状态：${p.stagedState}）" }
+                        }
+                        return McpToolCallResult(text = "语音条合成失败：$reason", isError = true)
+                    }
+                    delay(100)
                 }
-                delay(100)
+            } finally {
+                PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             }
             // R07/C01：仅当本次请求已按专属 token 确认被服务受理时，才按 seq + token 精准取消，绝不误杀用户手动录音！
             if (assignedReqSeq > 0L) {
@@ -857,9 +904,7 @@ class PhantomMcpToolExecutor(
             if (pcm.isEmpty()) {
                 return McpToolCallResult(text = "豆包 3.0 未返回音频数据，请核对音色 ID。", isError = true)
             }
-            withContext(Dispatchers.IO) {
-                SmoothPreviewPlayer().playPcm24kMono(pcm)
-            }
+            playManagedPreview(pcm)
             val durSec = String.format(java.util.Locale.US, "%.1f", pcm.size / 48_000.0)
             val trNote = if (translatedText.isNotBlank()) "（已译为：$translatedText）" else ""
             return McpToolCallResult(
@@ -899,8 +944,9 @@ class PhantomMcpToolExecutor(
         val rejectedApps = mutableListOf<String>()
 
         var nextSpeaker = current.speakerId
+        var voiceChanged = false
         if (args.has("voice") && !args.isNull("voice")) {
-            val voiceQuery = args.optString("voice", "").trim()
+            val voiceQuery = args.optSafeString("voice").trim()
             if (voiceQuery.isNotEmpty()) {
                 val resolved = resolveVoice(voiceQuery, current.customVoices)
                     ?: return McpToolCallResult(
@@ -908,6 +954,7 @@ class PhantomMcpToolExecutor(
                         isError = true,
                     ) to null
                 nextSpeaker = resolved.id
+                voiceChanged = true
                 changes.add("音色 → ${resolved.name}（${resolved.tag}）")
             }
         }
@@ -1190,7 +1237,7 @@ class PhantomMcpToolExecutor(
             }
             if (addArr != null) {
                 for (i in 0 until addArr.length()) {
-                    val token = addArr.optString(i, "").trim()
+                    val token = addArr.optSafeString(i).trim()
                     if (token.isEmpty()) continue
                     if (token in ProtectedPackages.forbidden || token.contains("大肥鱼")) {
                         rejectedApps.add("$token（受系统安全隔离保护，禁止加入）")
@@ -1221,7 +1268,7 @@ class PhantomMcpToolExecutor(
             }
             if (removeArr != null) {
                 for (i in 0 until removeArr.length()) {
-                    val token = removeArr.optString(i, "").trim()
+                    val token = removeArr.optSafeString(i).trim()
                     if (token.isEmpty()) continue
                     // R09：与添加路径对齐，精确包名/精确名称优先；模糊命中多个目标时拒绝猜测并给出候选列表
                     val exactPkg = nextTargets.firstOrNull { it.equals(token, ignoreCase = true) }
@@ -1256,21 +1303,9 @@ class PhantomMcpToolExecutor(
         val hasRemSrcArg = args.has("remote_source_lang") && !args.isNull("remote_source_lang")
         val hasRemTgtArg = args.has("remote_target_lang") && !args.isNull("remote_target_lang")
 
-        // 与 UI / Service 复用同一套语种归一化规则：单独改源语种时优先保留源语种并自动翻转目标语种
-        val (resolvedOutSrc, resolvedOutTgt) = if (hasOutSrcArg && !hasOutTgtArg) {
-            TranslationLanguages.applySourceChange(nextSrcLang, nextTgtLang, nextTrEngine)
-        } else {
-            TranslationLanguages.applyTargetChange(nextSrcLang, nextTgtLang, nextTrEngine)
-        }
-        val (resolvedRemSrc, resolvedRemTgt) = if (hasRemSrcArg && !hasRemTgtArg) {
-            TranslationLanguages.applySourceChange(nextRemoteSrcLang, nextRemoteTgtLang, nextTrEngine)
-        } else {
-            TranslationLanguages.applyTargetChange(nextRemoteSrcLang, nextRemoteTgtLang, nextTrEngine)
-        }
-
         val addSet = nextTargets - current.targetPackages
         val removeSet = current.targetPackages - nextTargets
-        val hasVoiceArg = args.has("voice") && !args.isNull("voice")
+        val hasVoiceArg = voiceChanged
         val hasSceneArg = args.has("scene_mode") && !args.isNull("scene_mode")
         val hasVoiceModeArg = (args.has("voice_mode") && !args.isNull("voice_mode")) || forceAiChangeForRecordSend
         val hasEarMonitorArg = args.has("ear_monitor") && !args.isNull("ear_monitor")
@@ -1278,15 +1313,11 @@ class PhantomMcpToolExecutor(
         val hasSilenceArg = args.has("endpoint_silence_ms") && !args.isNull("endpoint_silence_ms")
         val hasVadArg = args.has("vad_rms_threshold") && !args.isNull("vad_rms_threshold")
         val hasTrEngineArg = args.has("translation_engine") && !args.isNull("translation_engine")
-        val hasOutLangArg = hasTrEngineArg ||
-            (args.has("translation_source_lang") && !args.isNull("translation_source_lang")) ||
-            (args.has("translation_target_lang") && !args.isNull("translation_target_lang"))
+        val hasOutLangArg = hasTrEngineArg || hasOutSrcArg || hasOutTgtArg
         val hasRemoteListenArg = (args.has("remote_listen") && !args.isNull("remote_listen")) || forceEnableRemoteListenForDubbing
         val hasRemoteDubbingArg = args.has("remote_voice_dubbing") && !args.isNull("remote_voice_dubbing")
         val hasRemoteSubtitleOverlayArg = args.has("remote_subtitle_overlay") && !args.isNull("remote_subtitle_overlay")
-        val hasRemoteLangArg = hasTrEngineArg ||
-            (args.has("remote_source_lang") && !args.isNull("remote_source_lang")) ||
-            (args.has("remote_target_lang") && !args.isNull("remote_target_lang"))
+        val hasRemoteLangArg = hasTrEngineArg || hasRemSrcArg || hasRemTgtArg
         val hasRecordTranslateArg = args.has("record_translate_enabled") && !args.isNull("record_translate_enabled")
         val hasRecordTargetLangArg = args.has("record_target_lang") && !args.isNull("record_target_lang")
 
@@ -1299,12 +1330,32 @@ class PhantomMcpToolExecutor(
             } else {
                 rawVoiceMode
             }
+            val finalTrEngine = if (hasTrEngineArg) nextTrEngine else latest.translationEngine
+            // 在 update(latest) 原子闭包内做语种归一化，防止并发 update_voice_settings 互相覆盖未传入的一侧语种
+            val baseOutSrc = if (hasOutSrcArg) nextSrcLang else latest.translationSourceLang
+            val baseOutTgt = if (hasOutTgtArg) nextTgtLang else latest.translationTargetLang
+            val (resolvedOutSrc, resolvedOutTgt) = if (hasOutSrcArg && !hasOutTgtArg) {
+                TranslationLanguages.applySourceChange(baseOutSrc, baseOutTgt, finalTrEngine)
+            } else {
+                TranslationLanguages.applyTargetChange(baseOutSrc, baseOutTgt, finalTrEngine)
+            }
+            val baseRemSrc = if (hasRemSrcArg) nextRemoteSrcLang else latest.remoteSourceLang
+            val baseRemTgt = if (hasRemTgtArg) nextRemoteTgtLang else latest.remoteTargetLang
+            val (resolvedRemSrc, resolvedRemTgt) = if (hasRemSrcArg && !hasRemTgtArg) {
+                TranslationLanguages.applySourceChange(baseRemSrc, baseRemTgt, finalTrEngine)
+            } else {
+                TranslationLanguages.applyTargetChange(baseRemSrc, baseRemTgt, finalTrEngine)
+            }
+
             val rawRemoteListen = if (hasRemoteListenArg) nextRemoteListen else latest.remoteListenEnabled
             val rawRemoteDubbing = if (hasRemoteDubbingArg) nextRemoteDubbing else latest.remoteVoiceDubbingEnabled
             val rawRemoteSubOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else latest.remoteSubtitleOverlayEnabled
             // 与主界面/悬浮球防空烧规则保持三端 SSOT 一致：
             // 1) 关闭听对方总开关时同步归零翻译对方声音；
-            // 2) 仅剩字幕或仅剩语音时关闭最后一个输出，自动停掉听对方总开关（并恢复字幕默认开启），杜绝无声无字幕空烧 API。
+            // 2) 显式开启听对方且未显式关字幕时，若语音与字幕原为全关，自动恢复字幕开启；
+            // 3) 关闭最后一个输出时自动停掉听对方总开关（并恢复字幕默认开），杜绝无声无字幕空烧 API。
+            val explicitEnableListenOnly = hasRemoteListenArg && nextRemoteListen &&
+                !(hasRemoteSubtitleOverlayArg && !nextRemoteSubtitleOverlay)
             val finalRemoteListen: Boolean
             val finalRemoteDubbing: Boolean
             val finalRemoteSubOverlay: Boolean
@@ -1315,9 +1366,15 @@ class PhantomMcpToolExecutor(
                     finalRemoteSubOverlay = rawRemoteSubOverlay
                 }
                 !rawRemoteDubbing && !rawRemoteSubOverlay -> {
-                    finalRemoteListen = false
-                    finalRemoteDubbing = false
-                    finalRemoteSubOverlay = true
+                    if (explicitEnableListenOnly) {
+                        finalRemoteListen = true
+                        finalRemoteDubbing = false
+                        finalRemoteSubOverlay = true
+                    } else {
+                        finalRemoteListen = false
+                        finalRemoteDubbing = false
+                        finalRemoteSubOverlay = true
+                    }
                 }
                 else -> {
                     finalRemoteListen = true
@@ -1340,7 +1397,7 @@ class PhantomMcpToolExecutor(
                     endpointSilenceMs = if (hasSilenceArg) nextSilenceMs else latest.endpointSilenceMs,
                     vadRmsThreshold = if (hasVadArg) nextVad else latest.vadRmsThreshold,
                     targetPackages = mergedTargets,
-                    translationEngine = if (hasTrEngineArg) nextTrEngine else latest.translationEngine,
+                    translationEngine = finalTrEngine,
                     translationSourceLang = if (hasOutLangArg) resolvedOutSrc else latest.translationSourceLang,
                     translationTargetLang = if (hasOutLangArg) resolvedOutTgt else latest.translationTargetLang,
                     remoteListenEnabled = finalRemoteListen,

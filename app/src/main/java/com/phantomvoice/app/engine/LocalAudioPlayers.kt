@@ -133,6 +133,8 @@ class LocalMonitorPlayer(
     private val trackLock = Any()
     private val workerGen = AtomicLong(0L)
     @Volatile
+    private var released: Boolean = false
+    @Volatile
     private var activeTrackGen: Long = 0L
     private val unsafeRouteHits = java.util.concurrent.atomic.AtomicInteger(0)
     private val lastErrorCallbackAtMs = AtomicLong(0L)
@@ -160,9 +162,16 @@ class LocalMonitorPlayer(
 
     fun isCurrentlyPlaying(): Boolean = isPlaying.get() || queue.isNotEmpty()
 
+    fun reopen() {
+        synchronized(lifecycleLock) {
+            released = false
+            queue.reopen()
+        }
+    }
+
     fun write24kMono(pcm: ByteArray) {
-        if (pcm.isEmpty()) return
-        ensureWorkerStarted()
+        if (pcm.isEmpty() || released) return
+        if (!ensureWorkerStarted()) return
         queue.offer(pcm)
     }
 
@@ -182,6 +191,7 @@ class LocalMonitorPlayer(
         val workerToJoin: Thread?
         val releasedGen: Long
         synchronized(lifecycleLock) {
+            released = true
             releasedGen = workerGen.get()
             running.set(false)
             queue.close()
@@ -196,7 +206,9 @@ class LocalMonitorPlayer(
         }
         workerToJoin?.interrupt()
         runCatching { workerToJoin?.join(800) }
-        isPlaying.set(false)
+        if (workerGen.get() == releasedGen) {
+            isPlaying.set(false)
+        }
         releaseTrack(expectedGen = releasedGen)
     }
 
@@ -239,9 +251,10 @@ class LocalMonitorPlayer(
         return totalWritten
     }
 
-    private fun ensureWorkerStarted() {
+    private fun ensureWorkerStarted(): Boolean {
         synchronized(lifecycleLock) {
-            if (running.get() && worker?.isAlive == true) return
+            if (released) return false
+            if (running.get() && worker?.isAlive == true) return true
             val myGen = workerGen.incrementAndGet()
             queue.reopen()
             running.set(true)
@@ -338,7 +351,7 @@ class LocalMonitorPlayer(
                     }
                     val chunk = item.data
                     idleSilenceElapsedMs = 0L
-                    val track = ensureTrack()
+                    val track = ensureTrack(expectedGen = myGen)
                     if (track == null) {
                         // A04：真实 Android 环境下 AudioTrack 初始化失败（含 Builder 抛异常）不再逃逸崩线程，
                         // 退避防空转并去重回调通知上层（仅未注入测试工厂的纯 JVM 默认桩返回成功）
@@ -512,18 +525,28 @@ class LocalMonitorPlayer(
             isDaemon = true
             start()
         }
+        return true
         }
     }
 
-    private fun ensureTrack(): AudioTrack? {
+    private fun ensureTrack(expectedGen: Long): AudioTrack? {
+        if (!running.get() || workerGen.get() != expectedGen) return null
         val wantComm = runCatching { isCommunicationMode() }.getOrDefault(false)
-        activeTrack?.let { existing ->
-            if (existing.state == AudioTrack.STATE_INITIALIZED && trackForCommunication == wantComm) {
-                return existing
+        val reused = synchronized(trackLock) {
+            val existing = activeTrack
+            if (existing != null &&
+                activeTrackGen == expectedGen &&
+                existing.state == AudioTrack.STATE_INITIALIZED &&
+                trackForCommunication == wantComm
+            ) {
+                existing
+            } else {
+                null
             }
-            // 系统进入或退出 VoIP/游戏语音通话态时重建匹配音轨（SCO 专用通话轨 ↔ A2DP 媒体/助手轨）
-            releaseTrack()
         }
+        if (reused != null) return reused
+        // 系统进入或退出 VoIP/游戏语音通话态时重建匹配音轨（仅允许释放当前代次音轨，绝不误伤新代次）
+        releaseTrack(expectedGen = expectedGen)
         val rate = 48_000
         val usage = if (wantComm) {
             AudioAttributes.USAGE_VOICE_COMMUNICATION
@@ -630,14 +653,13 @@ class LocalMonitorPlayer(
                 }
             }
             runCatching { created.addOnRoutingChangedListener(listener, null) }
-            val ownerGen = workerGen.get()
             val accepted = synchronized(trackLock) {
-                if (!running.get() || workerGen.get() != ownerGen) {
+                if (!running.get() || released || workerGen.get() != expectedGen || activeTrack != null) {
                     false
                 } else {
                     activeRoutingListener = listener
                     activeTrack = created
-                    activeTrackGen = ownerGen
+                    activeTrackGen = expectedGen
                     trackForCommunication = wantComm
                     true
                 }
@@ -890,11 +912,11 @@ class SmoothPreviewPlayer {
                 if (activeTrack === track) {
                     activeTrack = null
                 }
-                runCatching { track.pause() }
-                runCatching { track.flush() }
-                runCatching { track.stop() }
-                runCatching { track.release() }
             }
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+            runCatching { track.stop() }
+            runCatching { track.release() }
             if (prevPriority != null) {
                 runCatching { Process.setThreadPriority(prevPriority) }
             }
