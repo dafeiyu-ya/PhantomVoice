@@ -2181,4 +2181,123 @@ class PhantomVoiceUnitTest {
         )
         assertNull(StartPreflightGuard.evaluate(configuredRecordArk, shizukuReady, rootAvailable = true))
     }
+
+    @Test
+    fun computeRemainingTailPreservesTailAfterAsrItnRewrite() {
+        assertEquals(
+            "不见不散",
+            DoubaoStreamingClients.computeRemainingTail(
+                fullText = "明天3点见，不见不散",
+                alreadyEmitted = "明天三点见",
+            ),
+        )
+        assertEquals(
+            "不见不散",
+            DoubaoStreamingClients.computeRemainingTail(
+                fullText = "明天23点见，不见不散",
+                alreadyEmitted = "明天二十三点见",
+            ),
+        )
+        assertEquals(
+            "不见不散",
+            DoubaoStreamingClients.computeRemainingTail(
+                fullText = "3点，不见不散",
+                alreadyEmitted = "三点",
+            ),
+        )
+        assertEquals(
+            "",
+            DoubaoStreamingClients.computeRemainingTail(
+                fullText = "明天3点",
+                alreadyEmitted = "明天三点",
+            ),
+        )
+    }
+
+    @Test
+    fun ast2ProtobufSkipHugeWireLenDoesNotOverflowOrCrash() {
+        // 构造带未知字段（field=15, wireType=2 WIRE_LEN）且 varint length = Int.MAX_VALUE（0x7FFFFFFF）的恶意/损坏帧
+        val malformed = byteArrayOf(
+            ((15 shl 3) or 2).toByte(),
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x07.toByte(),
+            0x01, 0x02,
+        )
+        val decoded = com.phantomvoice.app.translation.Ast2ProtobufCodec.decodeResponse(malformed)
+        assertEquals(0, decoded.event)
+        assertEquals(0, decoded.statusCode)
+    }
+
+    @Test
+    fun settingsStoreSanitizeNormalizesRecordSendPassthroughToAiChange() {
+        val raw = PhantomSettings(
+            sceneMode = SceneMode.RECORD_SEND,
+            voiceMode = VoiceMode.PASSTHROUGH,
+        )
+        val sanitized = com.phantomvoice.app.data.SettingsStore.sanitize(raw)
+        assertEquals(VoiceMode.AI_CHANGE, sanitized.voiceMode)
+
+        val muted = PhantomSettings(
+            sceneMode = SceneMode.RECORD_SEND,
+            voiceMode = VoiceMode.MUTE,
+        )
+        assertEquals(VoiceMode.MUTE, com.phantomvoice.app.data.SettingsStore.sanitize(muted).voiceMode)
+    }
+
+    @Test
+    fun stagedPipelineTargetConflictDoesNotClobberSynthesizingOrDoneError() = kotlinx.coroutines.runBlocking {
+        val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID,
+                recordTranslateEnabled = false,
+            ),
+        )
+        val modeFlow = kotlinx.coroutines.flow.MutableStateFlow(VoiceMode.AI_CHANGE)
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val pipeline = com.phantomvoice.app.engine.VoiceChangerPipeline(
+            scope = this,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            ttsStreamOverride = { _, _, _, onAudio ->
+                gate.await()
+                onAudio(ByteArray(9600))
+            },
+        )
+        try {
+            assertTrue(pipeline.synthesizeTextClip("测试防误伤", requestToken = "guard-1"))
+            assertEquals(com.phantomvoice.app.engine.StagedClipState.SYNTHESIZING, pipeline.metrics.value.stagedState)
+
+            // SYNTHESIZING 期间触发多目标录音冲突，绝不能打断在途合成或覆写 lastError
+            pipeline.onTargetRecordingChanged(recording = true, ambiguousMultipleTargets = true, targetUid = 1001)
+            assertEquals(com.phantomvoice.app.engine.StagedClipState.SYNTHESIZING, pipeline.metrics.value.stagedState)
+            assertEquals("", pipeline.metrics.value.lastError)
+
+            gate.complete(Unit)
+            kotlinx.coroutines.withTimeout(2_000L) {
+                while (pipeline.metrics.value.stagedState != com.phantomvoice.app.engine.StagedClipState.READY) {
+                    kotlinx.coroutines.delay(15L)
+                }
+            }
+
+            // 先解除 READY 进入 DONE，再验证针对 INJECTING 的条件中止绝不会覆写 DONE 的 lastError
+            assertTrue(pipeline.stopInjectStagedClip(rearmForRetry = false, expectedState = com.phantomvoice.app.engine.StagedClipState.READY))
+            assertEquals(com.phantomvoice.app.engine.StagedClipState.DONE, pipeline.metrics.value.stagedState)
+            assertFalse(
+                pipeline.stopInjectStagedClip(
+                    rearmForRetry = false,
+                    expectedState = com.phantomvoice.app.engine.StagedClipState.INJECTING,
+                    errorMessage = "不应被写入的迟到错误",
+                ),
+            )
+            assertEquals("", pipeline.metrics.value.lastError)
+            assertEquals(com.phantomvoice.app.engine.StagedClipState.DONE, pipeline.metrics.value.stagedState)
+        } finally {
+            if (!gate.isCompleted) gate.complete(Unit)
+            pipeline.stop()
+        }
+    }
 }

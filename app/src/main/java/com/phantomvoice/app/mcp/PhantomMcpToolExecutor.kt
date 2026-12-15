@@ -299,6 +299,8 @@ class PhantomMcpToolExecutor(
             updated.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
         val usingArkTranslate = updated.sceneMode == SceneMode.TRANSLATE &&
             updated.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
+        val usingArkForRecordSend = updated.sceneMode == SceneMode.RECORD_SEND &&
+            updated.recordTranslateEnabled
         val needsRemoteTranslationKeys = updated.sceneMode == SceneMode.TRANSLATE && updated.remoteListenEnabled
         val needsRecordSendAiKeys = updated.sceneMode == SceneMode.RECORD_SEND && updated.voiceMode == VoiceMode.PASSTHROUGH
         if (updated.voiceMode == VoiceMode.AI_CHANGE || needsRemoteTranslationKeys || needsRecordSendAiKeys) {
@@ -314,9 +316,14 @@ class PhantomMcpToolExecutor(
                     text = "无法启动：尚未在幻声AI「设置 → 豆包语音服务」填写火山引擎 API Key（出于安全原因，MCP 不提供密钥写入）。",
                     isError = true,
                 )
-            } else if (usingArkTranslate && !updated.arkTranslation.isConfigured()) {
+            } else if ((usingArkTranslate || usingArkForRecordSend) && !updated.arkTranslation.isConfigured()) {
+                val hint = if (usingArkForRecordSend) {
+                    "无法启动：录音发送已开启「变声翻译」，尚未在幻声AI「设置 → 04 · 翻译引擎」填写火山方舟 API Key（或先关闭 record_translate_enabled）。"
+                } else {
+                    "无法启动：当前实时翻译使用「火山方舟」引擎，尚未在幻声AI「设置 → 04 翻译引擎」填写火山方舟 API Key（或先切换为同声传译 2.0）。"
+                }
                 return McpToolCallResult(
-                    text = "无法启动：当前实时翻译使用「火山方舟」引擎，尚未在幻声AI「设置 → 04 翻译引擎」填写火山方舟 API Key（或先切换为同声传译 2.0）。",
+                    text = hint,
                     isError = true,
                 )
             }
@@ -1292,8 +1299,32 @@ class PhantomMcpToolExecutor(
             } else {
                 rawVoiceMode
             }
-            val finalRemoteListen = if (hasRemoteListenArg) nextRemoteListen else latest.remoteListenEnabled
-            val finalRemoteSubOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else latest.remoteSubtitleOverlayEnabled
+            val rawRemoteListen = if (hasRemoteListenArg) nextRemoteListen else latest.remoteListenEnabled
+            val rawRemoteDubbing = if (hasRemoteDubbingArg) nextRemoteDubbing else latest.remoteVoiceDubbingEnabled
+            val rawRemoteSubOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else latest.remoteSubtitleOverlayEnabled
+            // 与主界面/悬浮球防空烧规则保持三端 SSOT 一致：
+            // 1) 关闭听对方总开关时同步归零翻译对方声音；
+            // 2) 仅剩字幕或仅剩语音时关闭最后一个输出，自动停掉听对方总开关（并恢复字幕默认开启），杜绝无声无字幕空烧 API。
+            val finalRemoteListen: Boolean
+            val finalRemoteDubbing: Boolean
+            val finalRemoteSubOverlay: Boolean
+            when {
+                !rawRemoteListen -> {
+                    finalRemoteListen = false
+                    finalRemoteDubbing = false
+                    finalRemoteSubOverlay = rawRemoteSubOverlay
+                }
+                !rawRemoteDubbing && !rawRemoteSubOverlay -> {
+                    finalRemoteListen = false
+                    finalRemoteDubbing = false
+                    finalRemoteSubOverlay = true
+                }
+                else -> {
+                    finalRemoteListen = true
+                    finalRemoteDubbing = rawRemoteDubbing
+                    finalRemoteSubOverlay = rawRemoteSubOverlay
+                }
+            }
             val finalSubtitleTouchLocked = if (!finalRemoteListen || !finalRemoteSubOverlay) {
                 true
             } else {
@@ -1313,7 +1344,7 @@ class PhantomMcpToolExecutor(
                     translationSourceLang = if (hasOutLangArg) resolvedOutSrc else latest.translationSourceLang,
                     translationTargetLang = if (hasOutLangArg) resolvedOutTgt else latest.translationTargetLang,
                     remoteListenEnabled = finalRemoteListen,
-                    remoteVoiceDubbingEnabled = if (hasRemoteDubbingArg) nextRemoteDubbing else latest.remoteVoiceDubbingEnabled,
+                    remoteVoiceDubbingEnabled = finalRemoteDubbing,
                     remoteSubtitleOverlayEnabled = finalRemoteSubOverlay,
                     subtitleOverlayTouchLocked = finalSubtitleTouchLocked,
                     remoteSourceLang = if (hasRemoteLangArg) resolvedRemSrc else latest.remoteSourceLang,

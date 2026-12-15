@@ -85,17 +85,22 @@ class SettingsStore(private val context: Context) {
         _decodeCorrupted.value = false
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "PhantomVoice.Store"
-    }
 
-    private fun sanitize(settings: PhantomSettings): PhantomSettings = settings.copy(
-        targetPackages = settings.targetPackages.filterNot { it in ProtectedPackages.forbidden }.toSet(),
-        endpointSilenceMs = settings.endpointSilenceMs.coerceIn(300, 2000),
-        vadRmsThreshold = settings.vadRmsThreshold.coerceIn(80, 2000),
-        mcpServerPort = settings.mcpServerPort.coerceIn(1024, 65535),
-        recordTargetLang = settings.recordTargetLang.trim().takeIf { code ->
-            com.phantomvoice.app.translation.TranslationLanguages.targetOptions.any { it.code == code }
-        } ?: "en",
-    )
+        internal fun sanitize(settings: PhantomSettings): PhantomSettings = settings.copy(
+            targetPackages = settings.targetPackages.filterNot { it in ProtectedPackages.forbidden }.toSet(),
+            voiceMode = if (settings.sceneMode == SceneMode.RECORD_SEND && settings.voiceMode == VoiceMode.PASSTHROUGH) {
+                VoiceMode.AI_CHANGE
+            } else {
+                settings.voiceMode
+            },
+            endpointSilenceMs = settings.endpointSilenceMs.coerceIn(300, 2000),
+            vadRmsThreshold = settings.vadRmsThreshold.coerceIn(80, 2000),
+            mcpServerPort = settings.mcpServerPort.coerceIn(1024, 65535),
+            recordTargetLang = settings.recordTargetLang.trim().takeIf { code ->
+                com.phantomvoice.app.translation.TranslationLanguages.targetOptions.any { it.code == code }
+            } ?: "en",
+        )
+    }
 }

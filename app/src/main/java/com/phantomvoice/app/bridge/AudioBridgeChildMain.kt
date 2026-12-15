@@ -362,6 +362,8 @@ object AudioBridgeChildMain {
         val bridgeReadyFlag = AtomicBoolean(false)
         var recCallback: AudioManager.AudioRecordingCallback? = null
         var recCallbackThread: HandlerThread? = null
+        var policyLooperThread: HandlerThread? = null
+        val deferredReleaseRemoteRecs = ArrayList<AudioRecord>()
         var stdinWatcher: Thread? = null
         var callGuard: Thread? = null
 
@@ -395,7 +397,11 @@ object AudioBridgeChildMain {
             wantMuteOriginal: Boolean,
             notifyTelemetry: Boolean,
             policyRev: Long? = null,
+            expectedGeneration: Long? = null,
         ) {
+            if (expectedGeneration != null && remoteRecGeneration.get() != expectedGeneration) {
+                return
+            }
             val sanitizedUsages = usages.distinct().ifEmpty {
                 listOf(
                     AudioAttributes.USAGE_VOICE_COMMUNICATION,
@@ -403,24 +409,39 @@ object AudioBridgeChildMain {
                     AudioAttributes.USAGE_UNKNOWN,
                 )
             }
-            activeRemoteUsagesRef.set(sanitizedUsages)
-            // 先在锁外唤醒可能阻塞在 READ_BLOCKING 的旧 AudioRecord，杜绝与 remoteCaptureThread 死锁
-            val oldRecToStop = remoteRecordRef.get()
-            remoteRecGeneration.incrementAndGet()
-            runCatching { oldRecToStop?.stop() }
+            if (expectedGeneration == null) {
+                // 宿主主动重配：先在锁外递增代次并唤醒可能阻塞在 READ_BLOCKING 的旧 AudioRecord，杜绝与 remoteCaptureThread 死锁
+                val oldRecToStop = remoteRecordRef.get()
+                remoteRecGeneration.incrementAndGet()
+                runCatching { oldRecToStop?.stop() }
+            }
 
             synchronized(remoteRecLock) {
+                if (expectedGeneration != null && remoteRecGeneration.get() != expectedGeneration) {
+                    return
+                }
+                if (expectedGeneration != null) {
+                    remoteRecGeneration.incrementAndGet()
+                }
+                activeRemoteUsagesRef.set(sanitizedUsages)
                 val oldRec = remoteRecordRef.getAndSet(null)
                 runCatching { oldRec?.stop() }
-                // 等待 remoteCaptureThread 从阻塞 read() 退出后再 release，彻底消除原生并发释放竞态
+                // 先注销旧策略让 r_submix 设备立刻解绑，加速阻塞中的 READ_BLOCKING 退出
+                val oldPolicy = remotePolicyRef.getAndSet(null)
+                if (oldPolicy != null) {
+                    runCatching { oldPolicy.unregister(audioManager) }
+                }
+                // 等待 remoteCaptureThread 从阻塞 read() 退出后再 release；若仍未退出则延后到 read() finally 释放，杜绝原生并发释放竞态
                 val waitDeadline = System.currentTimeMillis() + 300L
                 while (remoteReadInProgress && System.currentTimeMillis() < waitDeadline) {
                     runCatching { remoteRecLock.wait(25L) }
                 }
-                runCatching { oldRec?.release() }
-                val oldPolicy = remotePolicyRef.getAndSet(null)
-                if (oldPolicy != null) {
-                    runCatching { oldPolicy.unregister(audioManager) }
+                if (oldRec != null) {
+                    if (remoteReadInProgress) {
+                        deferredReleaseRemoteRecs.add(oldRec)
+                    } else {
+                        runCatching { oldRec.release() }
+                    }
                 }
                 if (!running.get()) {
                     remoteCaptureReadyFlag.set(false)
@@ -428,6 +449,7 @@ object AudioBridgeChildMain {
                     return
                 }
 
+                val policyLooper = policyLooperThread?.looper ?: Looper.getMainLooper()
                 var actualMuted = wantMuteOriginal
                 var newPolicy = runCatching {
                     registerRemoteCaptureAudioPolicy(
@@ -436,6 +458,7 @@ object AudioBridgeChildMain {
                         targetUids = targetUids,
                         remoteCaptureUsages = sanitizedUsages,
                         muteOriginalRemote = wantMuteOriginal,
+                        looper = policyLooper,
                     )
                 }.getOrNull()
                 var newRecord = newPolicy?.let { p ->
@@ -456,6 +479,7 @@ object AudioBridgeChildMain {
                             targetUids = targetUids,
                             remoteCaptureUsages = sanitizedUsages,
                             muteOriginalRemote = false,
+                            looper = policyLooper,
                         )
                     }.getOrNull()
                     newRecord = newPolicy?.let { p ->
@@ -555,8 +579,13 @@ object AudioBridgeChildMain {
                 true
             }
 
+            // 启动真实泵消息的专用 Looper 线程，供 AudioPolicy 回调与物理麦路由监听安全消费（独立 app_process 主线程不跑 Looper.loop()）
+            val policyHt = HandlerThread("pv-policy-looper").apply { start() }
+            policyLooperThread = policyHt
+            val policyLooper = policyHt.looper
+
             // 4. 注册独立 Mix 1 AudioPolicy（上行虚拟麦注入，整桥生命周期只注册一次，切场景/开关译文播报永不注销！）
-            val injectorPolicy = registerInjectorAudioPolicy(ctx, audioManager, targetUids)
+            val injectorPolicy = registerInjectorAudioPolicy(ctx, audioManager, targetUids, policyLooper)
             injectorPolicyRef.set(injectorPolicy)
 
             // socket 模式下的 stdin EOF 守护线程：宿主进程退出即刻自我清理
@@ -634,8 +663,15 @@ object AudioBridgeChildMain {
                             lastTrackDevice.set(dev)
                             pushTelemetryNow()
                         }
-                    } catch (_: Throwable) {
+                    } catch (_: InterruptedException) {
                         break
+                    } catch (t: Throwable) {
+                        System.err.println("PV_CALL_GUARD_WARN: ${t.message}")
+                        try {
+                            Thread.sleep(200)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
                     }
                 }
             }, "pv-call-guard").apply {
@@ -702,7 +738,7 @@ object AudioBridgeChildMain {
                     routedDevRef.set(d)
                     lastMicDevice.set(formatDevice(d))
                 }
-                runCatching { micRec.addOnRoutingChangedListener(micRoutingListener, null) }
+                runCatching { micRec.addOnRoutingChangedListener(micRoutingListener, Handler(policyLooper)) }
 
                 Thread({
                     runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
@@ -849,9 +885,14 @@ object AudioBridgeChildMain {
                             if (canceledOrSwapped || !running.get()) continue
                             consecutiveReadErrs++
                             if (consecutiveReadErrs >= 10) {
-                                // 处于原声静音态但回环无法开录：原地自愈回退为 LOOP_BACK_AND_RENDER 恢复原声，绝不锁黑洞！
+                                // 处于原声静音态但回环无法开录：仅在代次仍为 currentGen 时自愈回退为 LOOP_BACK_AND_RENDER 恢复原声，绝不覆盖宿主新策略！
                                 if (muteOriginalActiveFlag.get() && running.get()) {
-                                    reconfigureRemotePolicy(activeRemoteUsagesRef.get(), wantMuteOriginal = false, notifyTelemetry = true)
+                                    reconfigureRemotePolicy(
+                                        usages = activeRemoteUsagesRef.get(),
+                                        wantMuteOriginal = false,
+                                        notifyTelemetry = true,
+                                        expectedGeneration = currentGen,
+                                    )
                                 } else {
                                     remoteCaptureReadyFlag.set(false)
                                     pushTelemetryNow(error = "remote_capture_start_failed")
@@ -888,10 +929,18 @@ object AudioBridgeChildMain {
                             rec.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
                         }.getOrDefault(-1)
                     } finally {
-                        synchronized(remoteRecLock) {
+                        val toReleaseDeferred = synchronized(remoteRecLock) {
                             remoteReadInProgress = false
                             remoteRecLock.notifyAll()
+                            if (deferredReleaseRemoteRecs.isNotEmpty()) {
+                                val copy = deferredReleaseRemoteRecs.toList()
+                                deferredReleaseRemoteRecs.clear()
+                                copy
+                            } else {
+                                emptyList()
+                            }
                         }
+                        toReleaseDeferred.forEach { old -> runCatching { old.release() } }
                     }
                     if (readShorts <= 0) {
                         if (!running.get()) break
@@ -905,7 +954,12 @@ object AudioBridgeChildMain {
                             consecutiveReadErrs++
                             if (consecutiveReadErrs >= 20) {
                                 if (muteOriginalActiveFlag.get() && running.get()) {
-                                    reconfigureRemotePolicy(activeRemoteUsagesRef.get(), wantMuteOriginal = false, notifyTelemetry = true)
+                                    reconfigureRemotePolicy(
+                                        usages = activeRemoteUsagesRef.get(),
+                                        wantMuteOriginal = false,
+                                        notifyTelemetry = true,
+                                        expectedGeneration = currentGen,
+                                    )
                                 } else {
                                     remoteCaptureReadyFlag.set(false)
                                     pushTelemetryNow(error = "remote_capture_read_failed")
@@ -1064,11 +1118,11 @@ object AudioBridgeChildMain {
             recCallback = null
             cleanupSystemPolicies()
             injectorThread.interrupt()
-            injectorThread.join(500)
+            runCatching { injectorThread.join(500) }
             micCaptureThread?.interrupt()
-            micCaptureThread?.join(400)
+            runCatching { micCaptureThread?.join(400) }
             remoteCaptureThread.interrupt()
-            remoteCaptureThread.join(400)
+            runCatching { remoteCaptureThread.join(400) }
         } finally {
             running.set(false)
             remoteCaptureActive.set(false)
@@ -1087,16 +1141,21 @@ object AudioBridgeChildMain {
             val micRecToRelease = micRecordRef.getAndSet(null)
             runCatching { micRecToRelease?.stop() }
             runCatching { micRecToRelease?.release() }
-            val remoteRecToRelease = synchronized(remoteRecLock) {
+            val (remoteRecToRelease, deferredRecs) = synchronized(remoteRecLock) {
                 val r = remoteRecordRef.getAndSet(null)
                 runCatching { r?.stop() }
                 val waitDeadline = System.currentTimeMillis() + 250L
                 while (remoteReadInProgress && System.currentTimeMillis() < waitDeadline) {
                     runCatching { remoteRecLock.wait(25L) }
                 }
-                r
+                val def = deferredReleaseRemoteRecs.toList()
+                deferredReleaseRemoteRecs.clear()
+                (if (remoteReadInProgress) null else r) to (if (remoteReadInProgress) emptyList() else def)
             }
             runCatching { remoteRecToRelease?.release() }
+            deferredRecs.forEach { old -> runCatching { old.release() } }
+            runCatching { policyLooperThread?.quitSafely() }
+            policyLooperThread = null
             closeTransport()
             stdinWatcher?.interrupt()
         }
@@ -1324,6 +1383,7 @@ object AudioBridgeChildMain {
         ctx: Context,
         am: AudioManager,
         targetUids: List<Int>,
+        looper: Looper,
     ): InjectorPolicyHandle {
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -1378,7 +1438,7 @@ object AudioBridgeChildMain {
         val injectorMix = mixBuilderCls.getMethod("build").invoke(injMixBuilder)!!
 
         val pb = policyBuilderCls.getConstructor(Context::class.java).newInstance(ctx)
-        policyBuilderCls.getMethod("setLooper", Looper::class.java).invoke(pb, Looper.getMainLooper())
+        policyBuilderCls.getMethod("setLooper", Looper::class.java).invoke(pb, looper)
         policyBuilderCls.getMethod("addMix", mixCls).invoke(pb, injectorMix)
         val policy = policyBuilderCls.getMethod("build").invoke(pb)!!
         val regCode = AudioManager::class.java
@@ -1397,6 +1457,7 @@ object AudioBridgeChildMain {
         targetUids: List<Int>,
         remoteCaptureUsages: List<Int>,
         muteOriginalRemote: Boolean,
+        looper: Looper,
     ): RemoteCapturePolicyHandle? {
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -1452,7 +1513,7 @@ object AudioBridgeChildMain {
         val captureMix = mixBuilderCls.getMethod("build").invoke(capMixBuilder)!!
 
         val pb = policyBuilderCls.getConstructor(Context::class.java).newInstance(ctx)
-        policyBuilderCls.getMethod("setLooper", Looper::class.java).invoke(pb, Looper.getMainLooper())
+        policyBuilderCls.getMethod("setLooper", Looper::class.java).invoke(pb, looper)
         policyBuilderCls.getMethod("addMix", mixCls).invoke(pb, captureMix)
         val policy = policyBuilderCls.getMethod("build").invoke(pb)!!
         val regCode = AudioManager::class.java

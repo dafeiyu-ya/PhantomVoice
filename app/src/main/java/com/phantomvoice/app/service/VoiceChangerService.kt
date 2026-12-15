@@ -195,10 +195,9 @@ class VoiceChangerService : Service() {
             var lastCollectedWantRemoteCapture = false
             settingsStore.settingsFlow.collectLatest { rawSettings ->
                 val prev = settingsState.value
-                // 从原声透传切入「录音发送」时自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
+                // 录音发送模式下严禁原声透传：无论冷启还是切换，一律自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
                 val settings = if (rawSettings.sceneMode == SceneMode.RECORD_SEND &&
-                    rawSettings.voiceMode == VoiceMode.PASSTHROUGH &&
-                    prev.sceneMode != SceneMode.RECORD_SEND
+                    rawSettings.voiceMode == VoiceMode.PASSTHROUGH
                 ) {
                     scope.launch {
                         settingsStore.update { cur ->
@@ -430,12 +429,27 @@ class VoiceChangerService : Service() {
                 startInitJob = scope.launch {
                     val raw = settingsStore.current()
                     if (myStartGen != launchGeneration || !userWantsRunning) return@launch
-                    val settings = if (DoubaoVoicePresets.isSupportedSpeaker(raw.speakerId, raw.customVoices)) {
+                    val normalizedSpeaker = if (DoubaoVoicePresets.isSupportedSpeaker(raw.speakerId, raw.customVoices)) {
                         raw
                     } else {
                         raw.copy(speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID).also {
                             settingsStore.update { cur -> cur.copy(speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID) }
                         }
+                    }
+                    val settings = if (normalizedSpeaker.sceneMode == SceneMode.RECORD_SEND &&
+                        normalizedSpeaker.voiceMode == VoiceMode.PASSTHROUGH
+                    ) {
+                        normalizedSpeaker.copy(voiceMode = VoiceMode.AI_CHANGE).also {
+                            settingsStore.update { cur ->
+                                if (cur.sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
+                                    cur.copy(voiceMode = VoiceMode.AI_CHANGE)
+                                } else {
+                                    cur
+                                }
+                            }
+                        }
+                    } else {
+                        normalizedSpeaker
                     }
                     settingsState.value = settings
                     modeState.value = settings.voiceMode
@@ -859,14 +873,15 @@ class VoiceChangerService : Service() {
                     }
                     stopSelfSafely(keepErrorState = true)
                     return@launch
-                } else if (settings.sceneMode == SceneMode.TRANSLATE &&
-                    settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION &&
+                } else if (((settings.sceneMode == SceneMode.TRANSLATE &&
+                    settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION) ||
+                    (settings.sceneMode == SceneMode.RECORD_SEND && settings.recordTranslateEnabled)) &&
                     !settings.arkTranslation.isConfigured()
                 ) {
                     PhantomRuntimeHub.update {
                         it.copy(
                             runState = EngineRunState.ERROR,
-                            statusMessage = "请先在「设置 → 翻译引擎」填写火山方舟 API Key",
+                            statusMessage = "请先在「设置 → 04 · 翻译引擎」填写火山方舟 API Key",
                         )
                     }
                     stopSelfSafely(keepErrorState = true)
@@ -1771,7 +1786,9 @@ class VoiceChangerService : Service() {
 
     private fun buildNotification(text: String, forceStarting: Boolean = false): Notification {
         val rawSnap = PhantomRuntimeHub.snapshot.value
-        val snap = if (forceStarting && rawSnap.runState == EngineRunState.STOPPED) {
+        val snap = if (forceStarting &&
+            (rawSnap.runState == EngineRunState.STOPPED || rawSnap.runState == EngineRunState.ERROR)
+        ) {
             rawSnap.copy(runState = EngineRunState.STARTING)
         } else {
             rawSnap

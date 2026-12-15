@@ -316,7 +316,8 @@ object Ast2ProtobufCodec {
                 WIRE_64 -> pos = minOf(pos + 8, limit)
                 WIRE_LEN -> {
                     val len = readVarint().toInt().coerceAtLeast(0)
-                    pos = minOf(pos + len, limit)
+                    val step = minOf(len, (limit - pos).coerceAtLeast(0))
+                    pos += step
                 }
                 WIRE_32 -> pos = minOf(pos + 4, limit)
                 else -> pos = limit
@@ -387,7 +388,15 @@ class VolcLiveInterpret2Engine(
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    val decoded = Ast2ProtobufCodec.decodeResponse(bytes.toByteArray())
+                    val decoded = runCatching {
+                        Ast2ProtobufCodec.decodeResponse(bytes.toByteArray())
+                    }.getOrElse { t ->
+                        val err = IllegalStateException("同声传译 2.0 响应帧解析失败：${t.message}", t)
+                        sessionStarted.completeExceptionally(err)
+                        failure.complete(err)
+                        inbound.close(err)
+                        return
+                    }
                     if (decoded.event == Ast2ProtobufCodec.EVENT_SESSION_STARTED) {
                         sessionStarted.complete(Unit)
                     } else if (decoded.isError && !sessionStarted.isCompleted) {
@@ -411,6 +420,10 @@ class VolcLiveInterpret2Engine(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!sessionStarted.isCompleted) {
+                        val detail = reason.ifBlank { "code=$code" }
+                        sessionStarted.completeExceptionally(IllegalStateException("同声传译 2.0 握手前连接已关闭（$detail）"))
+                    }
                     inbound.close()
                 }
             },
@@ -476,7 +489,7 @@ class VolcLiveInterpret2Engine(
                     var sentenceHasEmittedAudio = false
 
                     fun emitDecodedChunk(raw: ByteArray, finalFlush: Boolean) {
-                        if (raw.isEmpty()) return
+                        if (raw.isEmpty() && sentenceRawRemainder.isEmpty()) return
                         val combined = if (sentenceRawRemainder.isNotEmpty()) {
                             ByteArray(sentenceRawRemainder.size + raw.size).also {
                                 System.arraycopy(sentenceRawRemainder, 0, it, 0, sentenceRawRemainder.size)
@@ -486,16 +499,18 @@ class VolcLiveInterpret2Engine(
                         } else {
                             raw
                         }
+                        val unit = if (lockedEncoding == "int16le") 2 else 4
+                        val mask = (unit - 1).inv()
                         val alignedLen = if (finalFlush) {
-                            combined.size and 3.inv()
+                            combined.size and mask
                         } else {
-                            val aligned = combined.size and 3.inv()
+                            val aligned = combined.size and mask
                             if (aligned < combined.size) {
                                 sentenceRawRemainder = combined.copyOfRange(aligned, combined.size)
                             }
                             aligned
                         }
-                        if (alignedLen < 4) return
+                        if (alignedLen < unit) return
                         val slice = if (alignedLen == combined.size) combined else combined.copyOf(alignedLen)
                         val (pcm16, detected) = decodeAst2StreamChunk(slice, lockedEncoding)
                         if (lockedEncoding == null && detected != "empty" && detected != "silent") {
@@ -651,7 +666,12 @@ class VolcLiveInterpret2Engine(
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    val decoded = Ast2ProtobufCodec.decodeResponse(bytes.toByteArray())
+                    val decoded = runCatching {
+                        Ast2ProtobufCodec.decodeResponse(bytes.toByteArray())
+                    }.getOrElse { t ->
+                        ready.completeExceptionally(IllegalStateException("同声传译 2.0 响应帧解析失败：${t.message}", t))
+                        return
+                    }
                     when {
                         decoded.event == Ast2ProtobufCodec.EVENT_SESSION_STARTED -> {
                             ready.complete(Unit)
@@ -667,7 +687,23 @@ class VolcLiveInterpret2Engine(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     val detail = response?.let { "HTTP ${it.code} ${it.message}" } ?: (t.message ?: "无法连接")
+                    runCatching { response?.close() }
                     ready.completeExceptionally(IllegalStateException(detail, t))
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                    if (!ready.isCompleted) {
+                        val detail = reason.ifBlank { "code=$code" }
+                        ready.completeExceptionally(IllegalStateException("同声传译 2.0 连接被服务端关闭（$detail）"))
+                    }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!ready.isCompleted) {
+                        val detail = reason.ifBlank { "code=$code" }
+                        ready.completeExceptionally(IllegalStateException("同声传译 2.0 握手前连接已关闭（$detail）"))
+                    }
                 }
             },
         )

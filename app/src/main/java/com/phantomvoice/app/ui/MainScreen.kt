@@ -1234,19 +1234,17 @@ private fun ConsoleTab(
 
     // V4.2：仅以 targetSettingPage 为 key，通过 snapshotFlow 等待当前手势滚动结束后再执行平滑翻页，
     // 彻底消除把 pagerState.isScrollInProgress 放入 LaunchedEffect key 导致 animateScrollToPage 下一帧自取消的循环！
-    var lastSyncedExternalPage by remember { mutableIntStateOf(targetSettingPage) }
+    val latestSceneMode by rememberUpdatedState(settings.sceneMode)
+    val latestOnSelectSceneMode by rememberUpdatedState(onSelectSceneMode)
     LaunchedEffect(targetSettingPage) {
         if (pagerState.isScrollInProgress) {
             androidx.compose.runtime.snapshotFlow { pagerState.isScrollInProgress }.first { !it }
         }
         if (pagerState.currentPage != targetSettingPage) {
-            lastSyncedExternalPage = targetSettingPage
             pagerState.animateScrollToPage(targetSettingPage)
-        } else {
-            lastSyncedExternalPage = targetSettingPage
         }
     }
-    // 在手势/翻页动画彻底落定后校验可见页与业务场景一致，消除外部切页被手势拉回原页导致的永久脱节
+    // 在手势/翻页动画彻底落定后校验可见页与最新业务场景一致，消除首帧闭包捕获旧 sceneMode 导致滑回实时对话失效
     LaunchedEffect(pagerState) {
         var wasScrolling = false
         androidx.compose.runtime.snapshotFlow { pagerState.isScrollInProgress to pagerState.settledPage }
@@ -1255,10 +1253,9 @@ private fun ConsoleTab(
                     wasScrolling = true
                 } else if (wasScrolling) {
                     wasScrolling = false
-                    lastSyncedExternalPage = settled
                     val pageMode = pageToScene(settled)
-                    if (settings.sceneMode != pageMode) {
-                        onSelectSceneMode(pageMode)
+                    if (latestSceneMode != pageMode) {
+                        latestOnSelectSceneMode(pageMode)
                     }
                 }
             }

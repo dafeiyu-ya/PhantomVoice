@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.4.1** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation & Record-and-Send voice translation pipelines, Android 16+ standard Live Updates, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.4.2** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation & Record-and-Send voice translation pipelines, Android 16+ standard Live Updates, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 

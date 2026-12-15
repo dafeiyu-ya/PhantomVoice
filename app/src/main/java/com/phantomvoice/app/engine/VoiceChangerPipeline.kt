@@ -330,6 +330,8 @@ class VoiceChangerPipeline(
         abortAllAsrTurns()
         activeTranslationJob?.cancel()
         activeTranslationJob = null
+        activeTranslationJob?.cancel()
+        activeTranslationJob = null
         activeTtsTurnJob?.cancel()
         activeTtsTurnJob = null
         activePlaybackJob?.cancel()
@@ -422,13 +424,12 @@ class VoiceChangerPipeline(
             settingsFlow.drop(1).collect { nextSettings ->
                 val nextSig = liveConfigSignature(nextSettings)
                 if (nextSig != prevSig) {
-                    val sceneChanged = nextSettings.sceneMode != prevScene
                     val leftRecordSend = prevScene == SceneMode.RECORD_SEND && nextSettings.sceneMode != SceneMode.RECORD_SEND
                     prevSig = nextSig
                     prevScene = nextSettings.sceneMode
                     prevSpeaker = nextSettings.speakerId
                     invalidateLiveEpoch(
-                        clearStagedTransient = sceneChanged,
+                        clearStagedTransient = leftRecordSend,
                         prewarmIfNeeded = true,
                         disarmStagedAutoSend = leftRecordSend,
                     )
@@ -476,6 +477,7 @@ class VoiceChangerPipeline(
                         }
                         continue
                     } catch (ce: CancellationException) {
+                        item.translationJob.cancel()
                         if (!coroutineContext.isActive) throw ce
                         if (item.epoch == configEpoch.get()) {
                             _metrics.update { it.copy(translatingActive = false) }
@@ -1007,18 +1009,23 @@ class VoiceChangerPipeline(
     // 录音发送模式（SceneMode.RECORD_SEND）对外控制接口
     // =========================================================================
 
-    private fun disarmAndClaimStagedSeq(reqSeq: Long, requestToken: String = "") {
-        cancelStagedTransientWork()
-        onClearQueue()
-        monitorPlayer.flush()
+    private fun disarmAndClaimStagedSeq(requestToken: String = ""): Long {
+        val reqSeq: Long
+        val detached: DetachedStagedHandles
         synchronized(stagedLock) {
+            reqSeq = stagedRequestSeqCounter.incrementAndGet()
             activeStagedOwnerSeq = reqSeq
             activeStagedRequestToken = requestToken
             activeInjectTargetUid = 0
             boundAutoInjectTargetUid = 0
             stagedCompletedNaturally = false
             stagedLastStableState = if (stagedClip != null) StagedClipState.DONE else StagedClipState.IDLE
+            detached = detachStagedHandlesLocked()
         }
+        releaseDetachedStagedHandles(detached)
+        onClearQueue()
+        monitorPlayer.flush()
+        return reqSeq
     }
 
     private fun settleStagedFailure(reqSeq: Long, errorMessage: String) {
@@ -1058,9 +1065,8 @@ class VoiceChangerPipeline(
 
     /** 开始录制一段待发送的变声语音条（先完整识别与合成缓存，再自动灌入目标应用）。 */
     fun startRecordClip() {
-        val reqSeq = stagedRequestSeqCounter.incrementAndGet()
-        // 接受替换意图即先同步撤销旧稿 READY 自动待发资格，绝不因本地校验早退而误发旧稿（修复 A01）
-        disarmAndClaimStagedSeq(reqSeq)
+        // 接受替换意图即先同步撤销旧稿 READY 自动待发资格并原子生成严格递增代次，绝不因并发或早退误发旧稿（修复 A01）
+        val reqSeq = disarmAndClaimStagedSeq()
         if (modeFlow.value != VoiceMode.AI_CHANGE) {
             settleStagedFailure(reqSeq, "当前处于原声/闭麦模式，请先切回 AI 变声后再录制")
             return
@@ -1244,10 +1250,9 @@ class VoiceChangerPipeline(
         requestToken: String = "",
         speakerIdOverride: String? = null,
     ): Boolean {
-        val reqSeq = stagedRequestSeqCounter.incrementAndGet()
         val normToken = requestToken.trim()
-        // 接受替换意图即先同步解除旧语音条 READY 自动发送态，杜绝校验早退或启动窗口内误发旧稿（修复 A01）
-        disarmAndClaimStagedSeq(reqSeq, normToken)
+        // 接受替换意图即先同步解除旧语音条 READY 自动发送态并原子认领严格递增代次，杜绝校验早退或启动窗口内误发旧稿（修复 A01）
+        val reqSeq = disarmAndClaimStagedSeq(normToken)
         val cleaned = text.trim()
         if (cleaned.isEmpty()) {
             settleStagedFailure(reqSeq, "请输入要合成的文字")
@@ -1590,13 +1595,20 @@ class VoiceChangerPipeline(
     fun stopInjectStagedClip(
         rearmForRetry: Boolean,
         onlyIfInjecting: Boolean = false,
-    ) {
+        expectedState: StagedClipState? = null,
+        errorMessage: String? = null,
+    ): Boolean {
+        var jobToCancel: Job? = null
         val shouldFlush = synchronized(stagedLock) {
-            if (onlyIfInjecting && _metrics.value.stagedState != StagedClipState.INJECTING) {
+            val curState = _metrics.value.stagedState
+            if (onlyIfInjecting && curState != StagedClipState.INJECTING) {
+                return@synchronized false
+            }
+            if (expectedState != null && curState != expectedState) {
                 return@synchronized false
             }
             activeStagedOwnerSeq = stagedRequestSeqCounter.incrementAndGet()
-            stagedInjectJob?.cancel()
+            jobToCancel = stagedInjectJob
             stagedInjectJob = null
             val prevActiveUid = activeInjectTargetUid
             activeInjectTargetUid = 0
@@ -1626,14 +1638,17 @@ class VoiceChangerPipeline(
                     stagedClipId = clip?.clipId ?: 0L,
                     stagedSpeakerId = clip?.speakerId.orEmpty(),
                     stagedCompletedNaturally = false,
+                    lastError = errorMessage ?: it.lastError,
                 )
             }
             true
         }
+        jobToCancel?.cancel()
         if (shouldFlush) {
             onClearQueue()
             monitorPlayer.flush()
         }
+        return shouldFlush
     }
 
     /** 响应子进程感知到的白名单目标 App 录音状态变化（零 Hook `AudioRecordingCallback`）。 */
@@ -1675,39 +1690,53 @@ class VoiceChangerPipeline(
 
         when {
             action == "ABORT_MULTI" -> {
-                Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=true newUid=$targetUid")
-                stopInjectStagedClip(rearmForRetry = false, onlyIfInjecting = true)
-                _metrics.update {
-                    it.copy(lastError = "灌入途中检测到多个白名单应用同时开麦，已中止灌入防串台（草稿已保留）")
+                if (stopInjectStagedClip(
+                        rearmForRetry = false,
+                        expectedState = StagedClipState.INJECTING,
+                        errorMessage = "灌入途中检测到多个白名单应用同时开麦，已中止灌入防串台（草稿已保留）",
+                    )
+                ) {
+                    Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=true newUid=$targetUid")
                 }
             }
             action.startsWith("ABORT_UID:") -> {
-                Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=false prevUid=${action.substringAfter(':')} newUid=$targetUid")
-                stopInjectStagedClip(rearmForRetry = false, onlyIfInjecting = true)
-                _metrics.update {
-                    it.copy(lastError = "灌入途中检测到录音目标应用变更，已中止本次灌入（草稿已保留）")
+                if (stopInjectStagedClip(
+                        rearmForRetry = false,
+                        expectedState = StagedClipState.INJECTING,
+                        errorMessage = "灌入途中检测到录音目标应用变更，已中止本次灌入（草稿已保留）",
+                    )
+                ) {
+                    Log.w(TAG, "STAGED_INJECT_ABORTED_TARGET_CONFLICT multi=false prevUid=${action.substringAfter(':')} newUid=$targetUid")
                 }
             }
             action == "DISARM_MULTI" -> {
-                Log.w(TAG, "STAGED_INJECT_DISARMED_AMBIGUOUS_MULTI_TARGET")
-                stopInjectStagedClip(rearmForRetry = false)
-                _metrics.update {
-                    it.copy(lastError = "检测到多个白名单应用同时在录音，已暂停自动灌入防串台（草稿已保留，关闭多余应用后点「再备」即可）")
+                if (stopInjectStagedClip(
+                        rearmForRetry = false,
+                        expectedState = StagedClipState.READY,
+                        errorMessage = "检测到多个白名单应用同时在录音，已暂停自动灌入防串台（草稿已保留，关闭多余应用后点「再备」即可）",
+                    )
+                ) {
+                    Log.w(TAG, "STAGED_INJECT_DISARMED_AMBIGUOUS_MULTI_TARGET")
                 }
             }
             action.startsWith("DISARM_SWITCH:") -> {
-                Log.w(TAG, "STAGED_INJECT_DISARMED_TARGET_SWITCH boundUid=${action.substringAfter(':')} newUid=$targetUid")
-                stopInjectStagedClip(rearmForRetry = false)
-                _metrics.update {
-                    it.copy(lastError = "检测到切换到了其他应用，已取消自动灌入防误发（草稿已保留，需要发送请点「再备」）")
+                if (stopInjectStagedClip(
+                        rearmForRetry = false,
+                        expectedState = StagedClipState.READY,
+                        errorMessage = "检测到切换到了其他应用，已取消自动灌入防误发（草稿已保留，需要发送请点「再备」）",
+                    )
+                ) {
+                    Log.w(TAG, "STAGED_INJECT_DISARMED_TARGET_SWITCH boundUid=${action.substringAfter(':')} newUid=$targetUid")
                 }
             }
             action == "START_INJECT" -> {
                 startInjectStagedClip(triggeredByTargetApp = true, targetUid = targetUid)
             }
             action == "EARLY_REARM" -> {
-                Log.i(TAG, "STAGED_INJECT_ABORTED_EARLY remainingMs=${_metrics.value.stagedRemainingMs}")
-                stopInjectStagedClip(rearmForRetry = true, onlyIfInjecting = true)
+                val remMs = _metrics.value.stagedRemainingMs
+                if (stopInjectStagedClip(rearmForRetry = true, expectedState = StagedClipState.INJECTING)) {
+                    Log.i(TAG, "STAGED_INJECT_ABORTED_EARLY remainingMs=$remMs")
+                }
             }
         }
     }
@@ -1889,19 +1918,43 @@ class VoiceChangerPipeline(
         }
     }
 
-    private fun cancelStagedTransientWork() {
-        synchronized(stagedLock) {
-            stagedRecordCh?.close()
-            stagedRecordCh = null
-        }
-        stagedJob?.cancel()
+    private data class DetachedStagedHandles(
+        val recordCh: Channel<ByteArray>?,
+        val stagedJob: Job?,
+        val injectJob: Job?,
+        val previewPlayer: SmoothPreviewPlayer?,
+        val previewJob: Job?,
+    )
+
+    private fun detachStagedHandlesLocked(): DetachedStagedHandles {
+        val handles = DetachedStagedHandles(
+            recordCh = stagedRecordCh,
+            stagedJob = stagedJob,
+            injectJob = stagedInjectJob,
+            previewPlayer = stagedPreviewPlayer,
+            previewJob = stagedPreviewJob,
+        )
+        stagedRecordCh = null
         stagedJob = null
-        stagedInjectJob?.cancel()
         stagedInjectJob = null
-        stagedPreviewPlayer?.stopImmediately()
         stagedPreviewPlayer = null
-        stagedPreviewJob?.cancel()
         stagedPreviewJob = null
+        return handles
+    }
+
+    private fun releaseDetachedStagedHandles(handles: DetachedStagedHandles) {
+        handles.recordCh?.close()
+        handles.stagedJob?.cancel()
+        handles.injectJob?.cancel()
+        handles.previewPlayer?.stopImmediately()
+        handles.previewJob?.cancel()
+    }
+
+    private fun cancelStagedTransientWork() {
+        val detached = synchronized(stagedLock) {
+            detachStagedHandlesLocked()
+        }
+        releaseDetachedStagedHandles(detached)
     }
 
     private fun restoreStableStagedState() {
@@ -2344,6 +2397,8 @@ class VoiceChangerPipeline(
         playbackQueue?.let(::drainPlaybackQueue)
         playbackQueue?.close()
         playbackQueue = null
+        activeTranslationJob?.cancel()
+        activeTranslationJob = null
         activeTtsTurnJob?.cancel()
         activeTtsTurnJob = null
         activePlaybackJob?.cancel()

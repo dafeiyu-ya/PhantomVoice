@@ -311,8 +311,14 @@ class FloatingOverlayController(
         }
     }
 
+    private fun stopSnap(root: FrameLayout? = orbRoot) {
+        snapRunning = false
+        root?.removeCallbacks(snapFrameTick)
+    }
+
     private val snapFrameTick = object : Runnable {
         override fun run() {
+            if (!snapRunning) return
             val root = orbRoot ?: run {
                 snapRunning = false
                 return
@@ -600,7 +606,7 @@ class FloatingOverlayController(
                     orbTouchDown = true
                     lastOrbDownAtMs = SystemClock.uptimeMillis()
                     cancelPendingDragFlush(oRoot)
-                    snapRunning = false
+                    stopSnap(oRoot)
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain()
                     addScreenMovement(velocityTracker, ev)
@@ -833,7 +839,7 @@ class FloatingOverlayController(
             if (screenW <= 0 || screenH <= 0) return@post
 
             cancelPendingDragFlush(oRoot)
-            snapRunning = false
+            stopSnap(oRoot)
             if (expanded || panelSurfaceActive || animLoopRunning) {
                 forceHidePanelImmediately()
             }
@@ -881,7 +887,7 @@ class FloatingOverlayController(
 
         dockedHidden = true
         cancelPendingDragFlush(oRoot)
-        snapRunning = false
+        stopSnap(oRoot)
         forceHidePanelImmediately()
         fadeOutStatusBadge(immediate = true)
 
@@ -966,7 +972,7 @@ class FloatingOverlayController(
 
         expanded = true
         activeDrawer = OrbDrawerMode.NONE
-        snapRunning = false
+        stopSnap(oRoot)
         // 若在贴边滑行途中轻点展开，先立即对齐到最近侧边，杜绝圆球停在屏中与展开面板错位遮挡
         val preBounds = screenBounds()
         if (!isOrbAtEdge(oParams.x, preBounds.width())) {
@@ -1052,6 +1058,10 @@ class FloatingOverlayController(
             pRoot.animate().cancel()
             pRoot.alpha = 1f
             pRoot.visibility = View.VISIBLE
+            pBody.setMorphFractions(0f, 0f)
+            controls.alpha = 0f
+            drawer.visibility = View.GONE
+            drawer.alpha = 0f
             // 一次性预分配主条 + 抽屉最终画布，后续开关/切换抽屉 0 次纵向 relayoutWindow，彻底消灭底部先下后上错帧！
             positionPanelWindow()
             orbView?.let { pBody.syncWavePhase(it.currentWavePhaseRad()) }
@@ -1516,7 +1526,26 @@ class FloatingOverlayController(
                 toggleDrawer(OrbDrawerMode.VOICE)
             }
         }
-        val voiceWrap = LinearLayout(context).apply {
+        val voiceWrap = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxW = MeasureSpec.getSize(widthMeasureSpec)
+                val arrow = voiceArrowLink
+                val label = voiceLink
+                if (label != null && arrow != null && maxW > 0) {
+                    val arrowW = if (arrow.visibility == View.VISIBLE) {
+                        arrow.measure(
+                            MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST),
+                            heightMeasureSpec,
+                        )
+                        arrow.measuredWidth
+                    } else {
+                        0
+                    }
+                    label.maxWidth = (maxW - arrowW - paddingLeft - paddingRight).coerceAtLeast(0)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1529,19 +1558,19 @@ class FloatingOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
-            maxLines = 1
+            isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(2f).toInt(), dp(2f).toInt(), 0, dp(2f).toInt())
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { weight = 0f }
+            )
         }
         voiceArrowLink = TextView(context).apply {
             text = " ▾"
             setTextColor(INK_MAIN.toColorInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            maxLines = 1
+            isSingleLine = true
             setPadding(0, dp(2f).toInt(), dp(2f).toInt(), dp(2f).toInt())
         }
         voiceWrap.addView(voiceLink)
@@ -2342,9 +2371,11 @@ class FloatingOverlayController(
         orbView?.stopAnimating()
         releaseTapSoundPool()
 
-        // 立刻移除底层微标窗与中层面板窗
+        // 立刻移除底层微标窗与中层面板窗（先取消全部进行中动画，防 withEndAction 错触后续新实例）
         val bRoot = badgeRoot
         val pRoot = panelRoot
+        statusBadgeContainer?.animate()?.cancel()
+        pRoot?.animate()?.cancel()
         badgeRoot = null
         badgeParams = null
         statusBadgeContainer = null

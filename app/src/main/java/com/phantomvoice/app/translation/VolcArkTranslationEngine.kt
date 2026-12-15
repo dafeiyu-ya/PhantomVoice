@@ -7,6 +7,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -77,6 +79,7 @@ class VolcArkTranslationEngine(
                 }
             }
         } catch (te: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw te
             throw IOException("方舟翻译请求超时，请检查网络连接", te)
         } catch (ste: java.net.SocketTimeoutException) {
             throw IOException("方舟翻译响应超时，请检查网络连接", ste)

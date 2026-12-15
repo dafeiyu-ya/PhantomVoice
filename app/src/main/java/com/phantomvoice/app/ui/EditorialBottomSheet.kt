@@ -253,10 +253,12 @@ internal fun EditorialBottomSheetOverlay(
                 )
                 .pointerInput(dismissDistancePx, dismissVelocityPx) {
                     val tracker = VelocityTracker()
+                    var totalDragY = 0f
                     detectVerticalDragGestures(
                         onDragStart = {
                             focusManager.clearFocus()
                             keyboardController?.hide()
+                            totalDragY = 0f
                             tracker.resetTracking()
                             isDragging = true
                         },
@@ -269,7 +271,8 @@ internal fun EditorialBottomSheetOverlay(
                         },
                         onVerticalDrag = { change, dragAmount ->
                             change.consume()
-                            tracker.addPosition(change.uptimeMillis, change.position)
+                            totalDragY += dragAmount
+                            tracker.addPosition(change.uptimeMillis, Offset(0f, totalDragY))
                             val current = dragOffsetY.value
                             val next = if (current + dragAmount < 0f) {
                                 // 向上微拉柔和橡皮筋阻尼（最多上浮 10px）

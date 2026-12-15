@@ -43,6 +43,7 @@ class McpServerService : Service() {
     private lateinit var settingsStore: SettingsStore
     private lateinit var executor: PhantomMcpToolExecutor
 
+    private val serverLock = Any()
     @Volatile
     private var activeServer: LocalMcpHttpServer? = null
     @Volatile
@@ -70,8 +71,10 @@ class McpServerService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             val stopGen = ++startGeneration
-            stopping = true
-            foregroundActive = false
+            synchronized(serverLock) {
+                stopping = true
+                foregroundActive = false
+            }
             stopServerImmediate()
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             cancelNotification()
@@ -102,10 +105,12 @@ class McpServerService : Service() {
             return START_STICKY
         }
 
-        ++startGeneration
+        val myStartGen = ++startGeneration
         stopJob?.cancel()
         stopJob = null
-        stopping = false
+        synchronized(serverLock) {
+            stopping = false
+        }
         val startedFg = runCatching {
             startForeground(
                 NOTIFICATION_ID,
@@ -126,7 +131,15 @@ class McpServerService : Service() {
         }
         if (!startedFg) return START_NOT_STICKY
 
+        val alreadyObserving = observing
         observeSettingsIfNeeded()
+        if (alreadyObserving) {
+            // 刚经过 ACTION_STOP 尚未销毁时立刻再次 ACTION_START，settingsFlow 可能无新值发射；主动重同步一次防止停在「正在启动…」
+            scope.launch {
+                if (myStartGen != startGeneration || stopping) return@launch
+                applySettingsSnapshot(settingsStore.current())
+            }
+        }
         return START_STICKY
     }
 
@@ -138,22 +151,27 @@ class McpServerService : Service() {
         observing = true
         scope.launch {
             settingsStore.settingsFlow.collectLatest { settings ->
-                if (!settings.mcpServerEnabled) {
-                    stopServerAndSelf()
-                    return@collectLatest
-                }
-                val token = settings.mcpBearerToken.trim().ifEmpty {
-                    val generated = McpRuntimeHub.generateBearerToken()
-                    settingsStore.update { cur ->
-                        if (cur.mcpBearerToken.isBlank()) cur.copy(mcpBearerToken = generated) else cur
-                    }
-                    generated
-                }
-                latestToken = token
-                ensureHttpServerBound(settings.mcpServerPort)
-                updateOverlayKeepAliveAnchor(settings.mcpOverlayKeepAlive)
+                applySettingsSnapshot(settings)
             }
         }
+    }
+
+    private suspend fun applySettingsSnapshot(settings: PhantomSettings) {
+        if (stopping) return
+        if (!settings.mcpServerEnabled) {
+            stopServerAndSelf()
+            return
+        }
+        val token = settings.mcpBearerToken.trim().ifEmpty {
+            val generated = McpRuntimeHub.generateBearerToken()
+            settingsStore.update { cur ->
+                if (cur.mcpBearerToken.isBlank()) cur.copy(mcpBearerToken = generated) else cur
+            }
+            generated
+        }
+        latestToken = token
+        ensureHttpServerBound(settings.mcpServerPort)
+        updateOverlayKeepAliveAnchor(settings.mcpOverlayKeepAlive)
     }
 
     /**
@@ -210,62 +228,75 @@ class McpServerService : Service() {
         runCatching { wm.removeViewImmediate(anchor) }
     }
 
-    @Synchronized
     private fun ensureHttpServerBound(port: Int) {
-        if (activeServer != null && activePort == port) {
-            McpRuntimeHub.update { it.copy(running = true, port = port, lastError = "") }
-            return
-        }
-        runCatching { activeServer?.close() }
-        activeServer = null
-        activePort = -1
+        synchronized(serverLock) {
+            if (stopping) return
+            if (activeServer != null && activePort == port) {
+                McpRuntimeHub.update { it.copy(running = true, port = port, lastError = "") }
+                updateNotification(port, "127.0.0.1:$port/mcp · 供本地 AI 助手联动")
+                return
+            }
+            runCatching { activeServer?.close() }
+            activeServer = null
+            activePort = -1
 
-        val router = McpProtocolRouter(
-            serverVersion = BuildConfig.VERSION_NAME,
-            bearerTokenProvider = { latestToken },
-            executor = executor,
-            onToolInvoked = { toolName -> McpRuntimeHub.recordToolCall(toolName) },
-        )
-        val server = LocalMcpHttpServer(port = port, router = router)
-        try {
-            server.start()
-            activeServer = server
-            activePort = port
-            McpRuntimeHub.update {
-                it.copy(
-                    running = true,
-                    port = port,
-                    lastError = "",
-                )
+            val router = McpProtocolRouter(
+                serverVersion = BuildConfig.VERSION_NAME,
+                bearerTokenProvider = { latestToken },
+                executor = executor,
+                onToolInvoked = { toolName -> McpRuntimeHub.recordToolCall(toolName) },
+            )
+            val server = LocalMcpHttpServer(port = port, router = router)
+            try {
+                server.start()
+                if (stopping) {
+                    runCatching { server.close() }
+                    return
+                }
+                activeServer = server
+                activePort = port
+                McpRuntimeHub.update {
+                    it.copy(
+                        running = true,
+                        port = port,
+                        lastError = "",
+                    )
+                }
+                updateNotification(port, "127.0.0.1:$port/mcp · 供本地 AI 助手联动")
+                Log.i(TAG, "MCP_SERVER_STARTED http://127.0.0.1:$port/mcp")
+            } catch (t: Throwable) {
+                runCatching { server.close() }
+                val msg = "端口 $port 启动失败：${t.message ?: t.javaClass.simpleName}（可更换其他端口）"
+                Log.w(TAG, msg)
+                McpRuntimeHub.update {
+                    it.copy(
+                        running = false,
+                        port = port,
+                        lastError = msg,
+                    )
+                }
+                updateNotification(port, msg)
             }
-            updateNotification(port, "127.0.0.1:$port/mcp · 供本地 AI 助手联动")
-            Log.i(TAG, "MCP_SERVER_STARTED http://127.0.0.1:$port/mcp")
-        } catch (t: Throwable) {
-            runCatching { server.close() }
-            val msg = "端口 $port 启动失败：${t.message ?: t.javaClass.simpleName}（可更换其他端口）"
-            Log.w(TAG, msg)
-            McpRuntimeHub.update {
-                it.copy(
-                    running = false,
-                    port = port,
-                    lastError = msg,
-                )
-            }
-            updateNotification(port, msg)
         }
     }
 
     private fun stopServerImmediate() {
-        runCatching { activeServer?.close() }
-        activeServer = null
-        activePort = -1
+        val toClose = synchronized(serverLock) {
+            val s = activeServer
+            activeServer = null
+            activePort = -1
+            s
+        }
+        runCatching { toClose?.close() }
         mainHandler.post { removeOverlayKeepAliveAnchorOnMain() }
         McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
     }
 
     private fun stopServerAndSelf() {
-        stopping = true
-        foregroundActive = false
+        synchronized(serverLock) {
+            stopping = true
+            foregroundActive = false
+        }
         stopServerImmediate()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         cancelNotification()
@@ -318,12 +349,16 @@ class McpServerService : Service() {
     }
 
     override fun onDestroy() {
-        stopping = true
-        foregroundActive = false
+        val toClose = synchronized(serverLock) {
+            stopping = true
+            foregroundActive = false
+            val s = activeServer
+            activeServer = null
+            activePort = -1
+            s
+        }
         cancelNotification()
-        runCatching { activeServer?.close() }
-        activeServer = null
-        activePort = -1
+        runCatching { toClose?.close() }
         removeOverlayKeepAliveAnchorOnMain()
         mainHandler.removeCallbacksAndMessages(null)
         McpRuntimeHub.update { it.copy(running = false, overlayKeepAliveAttached = false) }

@@ -131,6 +131,9 @@ class LocalMonitorPlayer(
     private val isPlaying = AtomicBoolean(false)
     private val lifecycleLock = Any()
     private val trackLock = Any()
+    private val workerGen = AtomicLong(0L)
+    @Volatile
+    private var activeTrackGen: Long = 0L
     private val unsafeRouteHits = java.util.concurrent.atomic.AtomicInteger(0)
     private val lastErrorCallbackAtMs = AtomicLong(0L)
     private val lastErrorCallbackGen = AtomicLong(-1L)
@@ -177,7 +180,9 @@ class LocalMonitorPlayer(
 
     fun release() {
         val workerToJoin: Thread?
+        val releasedGen: Long
         synchronized(lifecycleLock) {
+            releasedGen = workerGen.get()
             running.set(false)
             queue.close()
             synchronized(trackLock) {
@@ -192,7 +197,7 @@ class LocalMonitorPlayer(
         workerToJoin?.interrupt()
         runCatching { workerToJoin?.join(800) }
         isPlaying.set(false)
-        releaseTrack()
+        releaseTrack(expectedGen = releasedGen)
     }
 
     private fun writeInterruptible(track: AudioTrack, data: ShortArray, startOffset: Int, expectedGen: Long): Int {
@@ -237,6 +242,7 @@ class LocalMonitorPlayer(
     private fun ensureWorkerStarted() {
         synchronized(lifecycleLock) {
             if (running.get() && worker?.isAlive == true) return
+            val myGen = workerGen.incrementAndGet()
             queue.reopen()
             running.set(true)
             worker = Thread({
@@ -250,7 +256,7 @@ class LocalMonitorPlayer(
             var idleSilenceElapsedMs = 0L
             var seenFlushGen = queue.currentGeneration()
             try {
-                while (running.get()) {
+                while (running.get() && workerGen.get() == myGen) {
                     val flushNow = queue.currentGeneration()
                     if (flushNow != seenFlushGen) {
                         seenFlushGen = flushNow
@@ -440,7 +446,7 @@ class LocalMonitorPlayer(
                                 upsampler.reset()
                                 continue
                             }
-                            releaseTrack()
+                            releaseTrack(expectedGen = myGen)
                             playing = false
                             isPlaying.set(false)
                             reportPlaybackErrorDeduped(item.generation, "本地音频轨启动失败")
@@ -476,7 +482,7 @@ class LocalMonitorPlayer(
                             }
                         }
                         if (audioWriteFailed) {
-                            releaseTrack()
+                            releaseTrack(expectedGen = myGen)
                             playing = false
                             isPlaying.set(false)
                             reportPlaybackErrorDeduped(item.generation, "本地音频轨写入异常")
@@ -488,7 +494,7 @@ class LocalMonitorPlayer(
                         if (writeRes > 0) {
                             runCatching { onPlaybackSuccess() }
                         } else if (writeRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
-                            releaseTrack()
+                            releaseTrack(expectedGen = myGen)
                             playing = false
                             isPlaying.set(false)
                             reportPlaybackErrorDeduped(item.generation, "本地音频轨写入异常")
@@ -497,8 +503,10 @@ class LocalMonitorPlayer(
                 }
             } catch (_: InterruptedException) {
             } finally {
-                isPlaying.set(false)
-                releaseTrack()
+                if (workerGen.get() == myGen) {
+                    isPlaying.set(false)
+                }
+                releaseTrack(expectedGen = myGen)
             }
         }, "pv-local-monitor").apply {
             isDaemon = true
@@ -622,12 +630,14 @@ class LocalMonitorPlayer(
                 }
             }
             runCatching { created.addOnRoutingChangedListener(listener, null) }
+            val ownerGen = workerGen.get()
             val accepted = synchronized(trackLock) {
-                if (!running.get()) {
+                if (!running.get() || workerGen.get() != ownerGen) {
                     false
                 } else {
                     activeRoutingListener = listener
                     activeTrack = created
+                    activeTrackGen = ownerGen
                     trackForCommunication = wantComm
                     true
                 }
@@ -645,14 +655,18 @@ class LocalMonitorPlayer(
         }
     }
 
-    private fun releaseTrack() {
+    private fun releaseTrack(expectedGen: Long? = null) {
         val t: AudioTrack?
         val listener: AudioRouting.OnRoutingChangedListener?
         synchronized(trackLock) {
+            if (expectedGen != null && activeTrackGen != expectedGen) {
+                return
+            }
             t = activeTrack
             listener = activeRoutingListener
             activeTrack = null
             activeRoutingListener = null
+            activeTrackGen = 0L
             trackForCommunication = null
         }
         if (t != null) {
@@ -704,16 +718,19 @@ class LocalMonitorPlayer(
  */
 class SmoothPreviewPlayer {
     private val stopped = AtomicBoolean(false)
+    private val trackLock = Any()
     @Volatile
     private var activeTrack: AudioTrack? = null
 
     fun stopImmediately() {
         stopped.set(true)
-        val t = activeTrack
-        if (t != null) {
-            runCatching { t.pause() }
-            runCatching { t.flush() }
-            runCatching { t.stop() }
+        synchronized(trackLock) {
+            val t = activeTrack
+            if (t != null) {
+                runCatching { t.pause() }
+                runCatching { t.flush() }
+                runCatching { t.stop() }
+            }
         }
     }
 
@@ -760,7 +777,18 @@ class SmoothPreviewPlayer {
             runCatching { track.release() }
             return
         }
-        activeTrack = track
+        val accepted = synchronized(trackLock) {
+            if (stopped.get()) {
+                false
+            } else {
+                activeTrack = track
+                true
+            }
+        }
+        if (!accepted) {
+            runCatching { track.release() }
+            return
+        }
 
         val upsampler = PcmUpsamplerTo48kStereo()
         val leadSilence = ShortArray(rate * 2 * 80 / 1000) // 80ms 唤醒蓝牙/扬声器通道
@@ -813,8 +841,14 @@ class SmoothPreviewPlayer {
                 }
             }
 
-            if (stopped.get() || Thread.currentThread().isInterrupted) return
-            track.play()
+            val playOk = synchronized(trackLock) {
+                if (stopped.get() || Thread.currentThread().isInterrupted || activeTrack !== track) {
+                    false
+                } else {
+                    runCatching { track.play(); true }.getOrDefault(false)
+                }
+            }
+            if (!playOk) return
             startedPlayback = true
 
             // 补写预灌阶段未写完的半帧
@@ -852,11 +886,15 @@ class SmoothPreviewPlayer {
                 }
             }
         } finally {
-            activeTrack = null
-            runCatching { track.pause() }
-            runCatching { track.flush() }
-            runCatching { track.stop() }
-            runCatching { track.release() }
+            synchronized(trackLock) {
+                if (activeTrack === track) {
+                    activeTrack = null
+                }
+                runCatching { track.pause() }
+                runCatching { track.flush() }
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
             if (prevPriority != null) {
                 runCatching { Process.setThreadPriority(prevPriority) }
             }

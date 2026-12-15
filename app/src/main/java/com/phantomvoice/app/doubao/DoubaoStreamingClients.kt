@@ -254,6 +254,7 @@ class DoubaoTtsConnectionPool : Closeable {
     private val closed = AtomicBoolean(false)
     private val dropPendingAfterTurn = AtomicBoolean(false)
     private val liveSocketRef = AtomicReference<DoubaoWebSocket?>(null)
+    private val connectingSocketRef = AtomicReference<DoubaoWebSocket?>(null)
     @Volatile
     private var liveConfigSig: String = ""
     @Volatile
@@ -273,6 +274,9 @@ class DoubaoTtsConnectionPool : Closeable {
                 if (closed.get()) return@withLock
                 dropPendingAfterTurn.set(false)
                 ensureConnectedLocked(config, voice)
+                if (closed.get() || dropPendingAfterTurn.getAndSet(false)) {
+                    dropLocked()
+                }
             }
         }
     }
@@ -318,14 +322,15 @@ class DoubaoTtsConnectionPool : Closeable {
                             onAudio24k(chunk)
                         },
                     )
-                    if (!reusable || dropPendingAfterTurn.getAndSet(false)) {
+                    val dropRequested = dropPendingAfterTurn.getAndSet(false)
+                    if (!reusable || dropRequested) {
                         Log.i(TAG, "TTS 3.0 socket ended non-reusable (closed/empty/drop), dropping from pool")
                         dropLocked()
                     } else {
                         lastActiveAtMs = System.currentTimeMillis()
                     }
-                    // 复用旧连接时若残留服务端空闲 final 导致 0 字节返回，立即重建重试一次，杜绝整句静默吞掉
-                    if (!audioDelivered && attempt == 1 && reusedExisting && !closed.get()) {
+                    // 复用旧连接时若残留服务端空闲 final 导致 0 字节返回，立即重建重试一次，杜绝整句静默吞掉；若外部已请求释放则不再重试
+                    if (!audioDelivered && attempt == 1 && reusedExisting && !closed.get() && !dropRequested) {
                         Log.i(TAG, "TTS 3.0 reused socket returned 0 bytes, reconnecting once")
                         continue
                     }
@@ -381,6 +386,12 @@ class DoubaoTtsConnectionPool : Closeable {
             .build()
 
         val socket = DoubaoWebSocket(request)
+        connectingSocketRef.set(socket)
+        if (closed.get()) {
+            connectingSocketRef.compareAndSet(socket, null)
+            runCatching { socket.close() }
+            throw CancellationException("TTS pool closed")
+        }
         try {
             withTimeout(CONNECT_TIMEOUT_MS) {
                 socket.awaitReady(timeoutMs = CONNECT_TIMEOUT_MS)
@@ -409,6 +420,10 @@ class DoubaoTtsConnectionPool : Closeable {
                             liveSocketRef.set(socket)
                             liveConfigSig = sig
                             lastActiveAtMs = System.currentTimeMillis()
+                            if (closed.get()) {
+                                dropLocked()
+                                throw CancellationException("TTS pool closed after handshake")
+                            }
                             Log.i(TAG, "TTS_3_0_POOL_CONNECTED voice=$speakerId")
                             return@withTimeout
                         }
@@ -425,6 +440,8 @@ class DoubaoTtsConnectionPool : Closeable {
         } catch (t: Throwable) {
             runCatching { socket.close() }
             throw t
+        } finally {
+            connectingSocketRef.compareAndSet(socket, null)
         }
         return socket to false
     }
@@ -499,6 +516,7 @@ class DoubaoTtsConnectionPool : Closeable {
     override fun close() {
         closed.set(true)
         dropPendingAfterTurn.set(false)
+        connectingSocketRef.getAndSet(null)?.let { runCatching { it.close() } }
         val s = liveSocketRef.getAndSet(null)
         liveConfigSig = ""
         lastActiveAtMs = 0L
@@ -813,7 +831,27 @@ object DoubaoStreamingClients {
         }
         val cleanFull = IncrementalClauseEmitter.stripPunc(full)
         val cleanPrev = IncrementalClauseEmitter.stripPunc(prev)
+        if (cleanPrev.isEmpty()) return full
         if (cleanFull.startsWith(cleanPrev) && cleanFull.length > cleanPrev.length) {
+            return IncrementalClauseEmitter.sliceAfterCleanChars(full, cleanPrev.length).trim()
+        }
+        // 兼容 ASR 终包 ITN 改写（如「明天三点见」->「明天3点见，不见不散」）：
+        // 先在预期边界附近锚定已播后缀，找不到但终包更长时按已播净字数安全切片，避免丢掉尾句或重复播报前缀。
+        val maxAnchor = minOf(6, cleanPrev.length)
+        for (anchorLen in maxAnchor downTo 2) {
+            val suffix = cleanPrev.takeLast(anchorLen)
+            val searchStart = (cleanPrev.length - anchorLen - 6).coerceAtLeast(0)
+            val hit = cleanFull.indexOf(suffix, startIndex = searchStart)
+            if (hit in searchStart..(cleanPrev.length + 4)) {
+                val endIdx = hit + anchorLen
+                return if (endIdx < cleanFull.length) {
+                    IncrementalClauseEmitter.sliceAfterCleanChars(full, endIdx).trim()
+                } else {
+                    ""
+                }
+            }
+        }
+        if (cleanFull.length > cleanPrev.length) {
             return IncrementalClauseEmitter.sliceAfterCleanChars(full, cleanPrev.length).trim()
         }
         return ""

@@ -210,7 +210,7 @@ class SubtitleOverlayController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextColor(INK_SUB)
             gravity = Gravity.CENTER_HORIZONTAL
-            maxLines = 1
+            isSingleLine = true
             maxWidth = maxTextW
             ellipsize = TextUtils.TruncateAt.START
             setPadding(0, 0, 0, dpInt(1f))
@@ -336,7 +336,9 @@ class SubtitleOverlayController(
 
     private fun clampSubtitleY(bounds: Rect, yPx: Int): Int {
         val minY = dpInt(28f)
-        val maxY = (bounds.height() * 0.82f).toInt().coerceAtLeast(minY)
+        val estH = maxOf(rootView?.height ?: 0, dpInt(108f))
+        val byHeight = (bounds.height() - estH - dpInt(16f)).coerceAtLeast(minY)
+        val maxY = minOf((bounds.height() * 0.82f).toInt(), byHeight).coerceAtLeast(minY)
         return yPx.coerceIn(minY, maxY)
     }
 

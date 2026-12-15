@@ -325,7 +325,7 @@ class OverlayTextInputActivity : ComponentActivity() {
                 engineRunning = PhantomRuntimeHub.snapshot.value.runState == EngineRunState.RUNNING
                 syncEngineStateUi()
                 if (!engineRunning) {
-                    editText.hint = "请先在主页启动变声…"
+                    showTitleError("引擎未运行 · 草稿已保留")
                     return@setOnClickListener
                 }
                 submitSynthesis()
@@ -448,6 +448,9 @@ class OverlayTextInputActivity : ComponentActivity() {
             entranceDone = true
             cardContainer.translationY = -computeSafeImeLift(lastImeBottomPx).toFloat()
         }
+        submitting = false
+        synthBtn.isEnabled = true
+        clearBtnView.isEnabled = true
         voiceNameLabel = intent.getStringExtra(EXTRA_VOICE_NAME).orEmpty().ifBlank { voiceNameLabel }
         val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
         translateTargetLabel = intent.getStringExtra(EXTRA_TRANSLATE_TARGET_LABEL).orEmpty().trim()
@@ -455,9 +458,13 @@ class OverlayTextInputActivity : ComponentActivity() {
         showingTransientError = false
         refreshHeaderAndHint()
         syncEngineStateUi()
-        if (savedDraft.isEmpty() && initialText.isNotEmpty() && editText.text.isNullOrEmpty()) {
-            editText.setText(initialText)
-            editText.setSelection(initialText.length)
+        if (savedDraft.isEmpty()) {
+            if (initialText.isNotEmpty()) {
+                editText.setText(initialText)
+                editText.setSelection(initialText.length)
+            } else if (!editText.text.isNullOrEmpty()) {
+                editText.setText("")
+            }
         }
     }
 
@@ -488,13 +495,15 @@ class OverlayTextInputActivity : ComponentActivity() {
 
     private fun applyLiveSnapshot(snap: RuntimeSnapshot) {
         engineRunning = snap.runState == EngineRunState.RUNNING
-        if (snap.speakerId.isNotBlank()) {
-            voiceNameLabel = DoubaoVoicePresets.displayName(snap.speakerId, snap.customVoices)
-        }
-        translateTargetLabel = if (snap.recordTranslateEnabled) {
-            TranslationLanguages.displayName(TranslationLanguages.normalizeTarget(snap.recordTargetLang))
-        } else {
-            ""
+        if (snap.runState != EngineRunState.STOPPED) {
+            if (snap.speakerId.isNotBlank()) {
+                voiceNameLabel = DoubaoVoicePresets.displayName(snap.speakerId, snap.customVoices)
+            }
+            translateTargetLabel = if (snap.recordTranslateEnabled) {
+                TranslationLanguages.displayName(TranslationLanguages.normalizeTarget(snap.recordTargetLang))
+            } else {
+                ""
+            }
         }
         refreshHeaderAndHint()
         syncEngineStateUi()

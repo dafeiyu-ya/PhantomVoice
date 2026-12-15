@@ -563,16 +563,23 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
             return HeadsetAudioGuard.TIP_REMOTE_DUBBING_NEEDS_HEADSET
         }
         updateSettings { latest ->
+            val disableListenToPreventIdleBurn = !wantOn && latest.remoteListenEnabled && !latest.remoteSubtitleOverlayEnabled
             latest.copy(
-                remoteListenEnabled = if (wantOn) true else latest.remoteListenEnabled,
+                remoteListenEnabled = when {
+                    wantOn -> true
+                    disableListenToPreventIdleBurn -> false
+                    else -> latest.remoteListenEnabled
+                },
                 remoteVoiceDubbingEnabled = wantOn,
+                remoteSubtitleOverlayEnabled = if (disableListenToPreventIdleBurn) true else latest.remoteSubtitleOverlayEnabled,
+                subtitleOverlayTouchLocked = if (disableListenToPreventIdleBurn) true else latest.subtitleOverlayTouchLocked,
             )
         }
         return when {
             wantOn && runtime.value.runState == EngineRunState.RUNNING -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_ENABLED
             wantOn -> "已开启翻译对方声音 · 启动引擎后将自动静音所选轨原声并播报译文"
             cur.remoteSubtitleOverlayEnabled -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_DISABLED
-            else -> "已关闭翻译对方声音 · 已恢复对方原声（悬浮字幕当前已关）"
+            else -> "已关闭翻译对方声音并停止「听对方」，恢复原声且避免后台耗额度"
         }
     }
 
@@ -603,17 +610,18 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
      */
     fun toggleRemoteSubtitleOverlay(): String? {
         val cur = settings.value
-        val (nextListen, nextOverlay, nextLocked) = VoiceChangerService.resolveOrbSubtitleToggle(cur)
-        updateSettings {
-            it.copy(
+        val (previewListen, previewOverlay, _) = VoiceChangerService.resolveOrbSubtitleToggle(cur)
+        updateSettings { latest ->
+            val (nextListen, nextOverlay, nextLocked) = VoiceChangerService.resolveOrbSubtitleToggle(latest)
+            latest.copy(
                 remoteListenEnabled = nextListen,
                 remoteSubtitleOverlayEnabled = nextOverlay,
                 subtitleOverlayTouchLocked = nextLocked,
             )
         }
         return when {
-            !nextListen && cur.remoteListenEnabled -> "已关闭「听对方」，停止下行识别避免消耗额度"
-            nextListen && !nextOverlay -> "悬浮字幕已关闭，继续语音播报对方译文"
+            !previewListen && cur.remoteListenEnabled -> "已关闭「听对方」，停止下行识别避免消耗额度"
+            previewListen && !previewOverlay -> "悬浮字幕已关闭，继续语音播报对方译文"
             else -> null
         }
     }
