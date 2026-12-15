@@ -16,6 +16,7 @@ import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.ProtectedPackages
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.SettingsStore
+import com.phantomvoice.app.data.SettingsTransitions
 import com.phantomvoice.app.data.VoiceCategory
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.data.VoicePreset
@@ -26,6 +27,7 @@ import com.phantomvoice.app.engine.SmoothPreviewPlayer
 import com.phantomvoice.app.engine.StagedClipState
 import com.phantomvoice.app.service.EngineRunState
 import com.phantomvoice.app.service.PhantomRuntimeHub
+import com.phantomvoice.app.service.StartPreflightGuard
 import com.phantomvoice.app.service.VoiceChangerService
 import com.phantomvoice.app.translation.TranslationEngineType
 import com.phantomvoice.app.translation.TranslationLanguages
@@ -315,44 +317,11 @@ class PhantomMcpToolExecutor(
         if (preApply.isError || patchTransform == null) return preApply
 
         val updated = patchTransform(settingsStore.current())
-        if (updated.targetPackages.isEmpty()) {
+        StartPreflightGuard.evaluateConfig(updated)?.let { blocker ->
             return McpToolCallResult(
-                text = "无法启动：尚未勾选任何目标应用。请先调用 list_target_apps 查找并添加到白名单（例如微信、QQ、Telegram）。",
+                text = "无法启动：${blocker.message}",
                 isError = true,
             )
-        }
-        val usingStandaloneAst2 = updated.sceneMode == SceneMode.TRANSLATE &&
-            updated.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
-        val usingArkTranslate = updated.sceneMode == SceneMode.TRANSLATE &&
-            updated.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
-        val usingArkForRecordSend = updated.sceneMode == SceneMode.RECORD_SEND &&
-            updated.recordTranslateEnabled
-        val needsRemoteTranslationKeys = updated.sceneMode == SceneMode.TRANSLATE && updated.remoteListenEnabled
-        val needsRecordSendAiKeys = updated.sceneMode == SceneMode.RECORD_SEND && updated.voiceMode == VoiceMode.PASSTHROUGH
-        if (updated.voiceMode == VoiceMode.AI_CHANGE || needsRemoteTranslationKeys || needsRecordSendAiKeys) {
-            if (usingStandaloneAst2) {
-                if (!updated.effectiveLiveInterpret2Config().isConfigured()) {
-                    return McpToolCallResult(
-                        text = "无法启动：尚未在幻声AI「设置 → 豆包语音服务」或「同声传译 2.0」填写火山引擎 API Key（出于安全原因，MCP 不提供密钥写入）。",
-                        isError = true,
-                    )
-                }
-            } else if (!updated.effectiveAsrConfig().isConfigured() || !updated.effectiveTtsConfig().isConfigured()) {
-                return McpToolCallResult(
-                    text = "无法启动：尚未在幻声AI「设置 → 豆包语音服务」填写火山引擎 API Key（出于安全原因，MCP 不提供密钥写入）。",
-                    isError = true,
-                )
-            } else if ((usingArkTranslate || usingArkForRecordSend) && !updated.arkTranslation.isConfigured()) {
-                val hint = if (usingArkForRecordSend) {
-                    "无法启动：录音发送已开启「变声翻译」，尚未在幻声AI「设置 → 04 · 翻译引擎」填写火山方舟 API Key（或先关闭 record_translate_enabled）。"
-                } else {
-                    "无法启动：当前实时翻译使用「火山方舟」引擎，尚未在幻声AI「设置 → 04 翻译引擎」填写火山方舟 API Key（或先切换为同声传译 2.0）。"
-                }
-                return McpToolCallResult(
-                    text = hint,
-                    isError = true,
-                )
-            }
         }
 
         val curState = PhantomRuntimeHub.snapshot.value.runState
@@ -384,26 +353,18 @@ class PhantomMcpToolExecutor(
             )
         }
 
-        // 启动前前置校验后端权限（Shizuku / Root），未就绪直接拒绝并返回清晰原因，且不污染已保存配置
-        when (updated.bridgeBackendMode) {
-            BridgeBackendMode.SHIZUKU -> {
-                val st = ShizukuBridgeHelper.queryStatus(context)
-                if (!st.isReady) {
-                    return McpToolCallResult(
-                        text = "无法启动：${st.summary}。请先完成 Shizuku 启动与授权后再试。",
-                        isError = true,
-                    )
-                }
-            }
-            BridgeBackendMode.ROOT_KSU -> {
-                val rootOk = withContext(Dispatchers.IO) { AudioBridgeHost.probeRootAvailable() }
-                if (!rootOk) {
-                    return McpToolCallResult(
-                        text = "无法启动：未检测到 Root（KernelSU）超级用户授权，请先授权或在幻声AI 设置中切换为 Shizuku 免 Root 模式。",
-                        isError = true,
-                    )
-                }
-            }
+        // 启动前前置校验后端权限（Shizuku / Root），复用 StartPreflightGuard 单一真相源，未就绪直接拒绝且不污染已保存配置
+        val backendBlocker = when (updated.bridgeBackendMode) {
+            BridgeBackendMode.SHIZUKU -> StartPreflightGuard.evaluateShizuku(ShizukuBridgeHelper.queryStatus(context))
+            BridgeBackendMode.ROOT_KSU -> StartPreflightGuard.evaluateRoot(
+                withContext(Dispatchers.IO) { AudioBridgeHost.probeRootAvailable() },
+            )
+        }
+        if (backendBlocker != null) {
+            return McpToolCallResult(
+                text = "无法启动：${backendBlocker.message}",
+                isError = true,
+            )
         }
 
         // 所有启动前检查通过后，再正式按增量补丁原子落盘本次参数变更（L01：写失败不启动服务）
@@ -1325,11 +1286,6 @@ class PhantomMcpToolExecutor(
             val mergedTargets = (latest.targetPackages + addSet) - removeSet
             val finalScene = if (hasSceneArg) nextScene else latest.sceneMode
             val rawVoiceMode = if (hasVoiceModeArg) nextVoiceMode else latest.voiceMode
-            val finalVoiceMode = if (finalScene == SceneMode.RECORD_SEND && rawVoiceMode == VoiceMode.PASSTHROUGH) {
-                VoiceMode.AI_CHANGE
-            } else {
-                rawVoiceMode
-            }
             val finalTrEngine = if (hasTrEngineArg) nextTrEngine else latest.translationEngine
             // 在 update(latest) 原子闭包内做语种归一化，防止并发 update_voice_settings 互相覆盖未传入的一侧语种
             val baseOutSrc = if (hasOutSrcArg) nextSrcLang else latest.translationSourceLang
@@ -1347,51 +1303,11 @@ class PhantomMcpToolExecutor(
                 TranslationLanguages.applyTargetChange(baseRemSrc, baseRemTgt, finalTrEngine)
             }
 
-            val rawRemoteListen = if (hasRemoteListenArg) nextRemoteListen else latest.remoteListenEnabled
-            val rawRemoteDubbing = if (hasRemoteDubbingArg) nextRemoteDubbing else latest.remoteVoiceDubbingEnabled
-            val rawRemoteSubOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else latest.remoteSubtitleOverlayEnabled
-            // 与主界面/悬浮球防空烧规则保持三端 SSOT 一致：
-            // 1) 关闭听对方总开关时同步归零翻译对方声音；
-            // 2) 显式开启听对方且未显式关字幕时，若语音与字幕原为全关，自动恢复字幕开启；
-            // 3) 关闭最后一个输出时自动停掉听对方总开关（并恢复字幕默认开），杜绝无声无字幕空烧 API。
-            val explicitEnableListenOnly = hasRemoteListenArg && nextRemoteListen &&
-                !(hasRemoteSubtitleOverlayArg && !nextRemoteSubtitleOverlay)
-            val finalRemoteListen: Boolean
-            val finalRemoteDubbing: Boolean
-            val finalRemoteSubOverlay: Boolean
-            when {
-                !rawRemoteListen -> {
-                    finalRemoteListen = false
-                    finalRemoteDubbing = false
-                    finalRemoteSubOverlay = rawRemoteSubOverlay
-                }
-                !rawRemoteDubbing && !rawRemoteSubOverlay -> {
-                    if (explicitEnableListenOnly) {
-                        finalRemoteListen = true
-                        finalRemoteDubbing = false
-                        finalRemoteSubOverlay = true
-                    } else {
-                        finalRemoteListen = false
-                        finalRemoteDubbing = false
-                        finalRemoteSubOverlay = true
-                    }
-                }
-                else -> {
-                    finalRemoteListen = true
-                    finalRemoteDubbing = rawRemoteDubbing
-                    finalRemoteSubOverlay = rawRemoteSubOverlay
-                }
-            }
-            val finalSubtitleTouchLocked = if (!finalRemoteListen || !finalRemoteSubOverlay) {
-                true
-            } else {
-                latest.subtitleOverlayTouchLocked
-            }
-            HeadsetAudioGuard.sanitizeSettings(
+            val withBaseFields = SettingsTransitions.enforceRecordSendVoiceMode(
                 latest.copy(
                     speakerId = if (hasVoiceArg) nextSpeaker else latest.speakerId,
                     sceneMode = finalScene,
-                    voiceMode = finalVoiceMode,
+                    voiceMode = rawVoiceMode,
                     localMonitorEnabled = if (hasEarMonitorArg) nextEarMonitor else latest.localMonitorEnabled,
                     floatingOverlayEnabled = if (hasOverlayArg) nextOverlay else latest.floatingOverlayEnabled,
                     endpointSilenceMs = if (hasSilenceArg) nextSilenceMs else latest.endpointSilenceMs,
@@ -1400,17 +1316,20 @@ class PhantomMcpToolExecutor(
                     translationEngine = finalTrEngine,
                     translationSourceLang = if (hasOutLangArg) resolvedOutSrc else latest.translationSourceLang,
                     translationTargetLang = if (hasOutLangArg) resolvedOutTgt else latest.translationTargetLang,
-                    remoteListenEnabled = finalRemoteListen,
-                    remoteVoiceDubbingEnabled = finalRemoteDubbing,
-                    remoteSubtitleOverlayEnabled = finalRemoteSubOverlay,
-                    subtitleOverlayTouchLocked = finalSubtitleTouchLocked,
                     remoteSourceLang = if (hasRemoteLangArg) resolvedRemSrc else latest.remoteSourceLang,
                     remoteTargetLang = if (hasRemoteLangArg) resolvedRemTgt else latest.remoteTargetLang,
                     recordTranslateEnabled = if (hasRecordTranslateArg) nextRecordTranslate else latest.recordTranslateEnabled,
                     recordTargetLang = if (hasRecordTargetLangArg) nextRecordTgtLang else latest.recordTargetLang,
                 ),
-                headsetConnected = headsetConnected,
             )
+            // 与主界面/悬浮球共享 SettingsTransitions 单一真相源，保持防空烧与字幕锁状态三端严格一致
+            val withRemoteListen = SettingsTransitions.applyRemoteListenPatch(
+                cur = withBaseFields,
+                remoteListen = if (hasRemoteListenArg) nextRemoteListen else null,
+                remoteDubbing = if (hasRemoteDubbingArg) nextRemoteDubbing else null,
+                remoteSubtitleOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else null,
+            )
+            HeadsetAudioGuard.sanitizeSettings(withRemoteListen, headsetConnected = headsetConnected)
         }
 
         val summary = buildString {

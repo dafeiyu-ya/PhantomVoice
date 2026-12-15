@@ -430,8 +430,8 @@ class DoubaoTtsConnectionPool : Closeable {
                         }
                         "error" -> {
                             val errObj = obj.optJSONObject("error")
-                            val code = errObj?.optString("code", "ERR").orEmpty()
-                            val msg = errObj?.optString("message", "豆包 3.0 建连失败").orEmpty()
+                            val code = errObj?.optSafeString("code", "ERR").orEmpty().ifEmpty { "ERR" }
+                            val msg = errObj?.optSafeString("message", "豆包 3.0 建连失败").orEmpty().ifEmpty { "豆包 3.0 建连失败" }
                             throw DoubaoApiException("TTS3_$code", "豆包 3.0 建连失败（$code）：$msg")
                         }
                     }
@@ -495,8 +495,8 @@ class DoubaoTtsConnectionPool : Closeable {
                 }
                 "error" -> {
                     val errObj = obj.optJSONObject("error")
-                    val code = errObj?.optString("code", "ERR").orEmpty()
-                    val msg = errObj?.optString("message", "豆包 3.0 语音合成失败").orEmpty()
+                    val code = errObj?.optSafeString("code", "ERR").orEmpty().ifEmpty { "ERR" }
+                    val msg = errObj?.optSafeString("message", "豆包 3.0 语音合成失败").orEmpty().ifEmpty { "豆包 3.0 语音合成失败" }
                     throw DoubaoApiException("TTS3_$code", "豆包 3.0 合成失败（$code）：$msg")
                 }
             }

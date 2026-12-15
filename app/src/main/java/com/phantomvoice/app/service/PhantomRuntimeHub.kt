@@ -3,6 +3,7 @@ package com.phantomvoice.app.service
 import com.phantomvoice.app.bridge.BridgeTelemetry
 import com.phantomvoice.app.data.BridgeBackendMode
 import com.phantomvoice.app.data.CustomVoicePreset
+import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.engine.PipelineMetrics
@@ -54,7 +55,36 @@ data class RuntimeSnapshot(
     val bridgeBackendMode: BridgeBackendMode = BridgeBackendMode.ROOT_KSU,
     val telemetry: BridgeTelemetry = BridgeTelemetry(),
     val metrics: PipelineMetrics = PipelineMetrics(),
-)
+) {
+    /**
+     * 将 [PhantomSettings] 中驱动运行态 UI/悬浮球/通知栏的全部字段原子投影至快照，
+     * 避免在服务层多处重复维护 19 字段手工拷贝样板。
+     */
+    fun withSettings(
+        settings: PhantomSettings,
+        includeBridgeBackend: Boolean = false,
+    ): RuntimeSnapshot = copy(
+        sceneMode = settings.sceneMode,
+        mode = settings.voiceMode,
+        speakerId = settings.speakerId,
+        customVoices = settings.customVoices,
+        translationEngine = settings.translationEngine,
+        liveInterpret2PreserveTimbre = !settings.liveInterpret2.denoise,
+        translationSourceLang = settings.translationSourceLang,
+        translationTargetLang = settings.translationTargetLang,
+        recordTranslateEnabled = settings.recordTranslateEnabled,
+        recordTargetLang = settings.recordTargetLang,
+        remoteSourceLang = settings.remoteSourceLang,
+        remoteTargetLang = settings.remoteTargetLang,
+        remoteListenEnabled = settings.remoteListenEnabled,
+        remoteVoiceDubbingEnabled = settings.remoteVoiceDubbingEnabled,
+        remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
+        subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
+        overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
+        overlayTapSoundEnabled = settings.overlayTapSoundEnabled,
+        bridgeBackendMode = if (includeBridgeBackend) settings.bridgeBackendMode else bridgeBackendMode,
+    )
+}
 
 object PhantomRuntimeHub {
     private val _snapshot = MutableStateFlow(RuntimeSnapshot())

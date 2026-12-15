@@ -21,6 +21,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.phantomvoice.app.BuildConfig
 import com.phantomvoice.app.MainActivity
+import com.phantomvoice.app.PhantomVoiceApp
 import com.phantomvoice.app.R
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SettingsStore
@@ -63,7 +64,7 @@ class McpServerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        settingsStore = SettingsStore(applicationContext)
+        settingsStore = PhantomVoiceApp.settingsStore(applicationContext)
         executor = PhantomMcpToolExecutor(applicationContext, settingsStore)
         ensureNotificationChannel()
     }
@@ -75,7 +76,7 @@ class McpServerService : Service() {
                 stopping = true
                 foregroundActive = false
             }
-            stopServerImmediate()
+            stopServerImmediate(expectedStartGen = stopGen)
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             cancelNotification()
             stopJob?.cancel()
@@ -280,16 +281,29 @@ class McpServerService : Service() {
         }
     }
 
-    private fun stopServerImmediate() {
+    private fun stopServerImmediate(expectedStartGen: Long? = null) {
         val toClose = synchronized(serverLock) {
+            if (expectedStartGen != null && expectedStartGen != startGeneration) return
             val s = activeServer
             activeServer = null
             activePort = -1
             s
         }
         runCatching { toClose?.close() }
-        mainHandler.post { removeOverlayKeepAliveAnchorOnMain() }
-        McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
+        val shouldFinalize = synchronized(serverLock) {
+            expectedStartGen == null || (expectedStartGen == startGeneration && stopping)
+        }
+        if (shouldFinalize) {
+            mainHandler.post {
+                val stillValid = synchronized(serverLock) {
+                    expectedStartGen == null || (expectedStartGen == startGeneration && stopping)
+                }
+                if (stillValid) {
+                    removeOverlayKeepAliveAnchorOnMain()
+                }
+            }
+            McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
+        }
     }
 
     private fun stopServerAndSelf(expectedStartGen: Long) {
@@ -303,9 +317,19 @@ class McpServerService : Service() {
             s
         }
         runCatching { toClose?.close() }
-        mainHandler.post { removeOverlayKeepAliveAnchorOnMain() }
-        McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
-        if (expectedStartGen == startGeneration && stopping) {
+        val shouldFinalize = synchronized(serverLock) {
+            expectedStartGen == startGeneration && stopping
+        }
+        if (shouldFinalize) {
+            mainHandler.post {
+                val stillStopping = synchronized(serverLock) {
+                    expectedStartGen == startGeneration && stopping
+                }
+                if (stillStopping) {
+                    removeOverlayKeepAliveAnchorOnMain()
+                }
+            }
+            McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             cancelNotification()
             stopSelf()

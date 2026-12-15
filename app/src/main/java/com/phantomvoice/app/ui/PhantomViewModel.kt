@@ -13,6 +13,7 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.phantomvoice.app.PhantomVoiceApp
 import com.phantomvoice.app.bridge.AudioBridgeHost
 import com.phantomvoice.app.bridge.ShizukuBridgeHelper
 import com.phantomvoice.app.bridge.ShizukuStatus
@@ -23,7 +24,7 @@ import com.phantomvoice.app.data.DoubaoVoicePresets
 import com.phantomvoice.app.data.InstalledAppEntry
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
-import com.phantomvoice.app.data.SettingsStore
+import com.phantomvoice.app.data.SettingsTransitions
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.doubao.DoubaoStreamingClients
 import com.phantomvoice.app.engine.HeadsetAudioGuard
@@ -57,7 +58,7 @@ import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
 class PhantomViewModel(application: Application) : AndroidViewModel(application) {
-    private val store = SettingsStore(application)
+    private val store = PhantomVoiceApp.settingsStore(application)
     private val audioManager = application.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var headsetDeviceCallback: AudioDeviceCallback? = null
@@ -130,10 +131,13 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         }
         // 冷启动时确保旧版 2.0 音色平滑迁移至 3.0 默认「团子」；引擎未运行时回到「实时对话」首屏并按耳机状态硬清洗
         viewModelScope.launch {
-            val isStopped = PhantomRuntimeHub.snapshot.value.runState == EngineRunState.STOPPED
+            val curRunState = PhantomRuntimeHub.snapshot.value.runState
+            val isStopped = curRunState == EngineRunState.STOPPED
             val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
             _headsetConnected.value = hasHeadset
-            PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+            if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+                PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+            }
             store.update { cur ->
                 val validSpeaker = if (DoubaoVoicePresets.isSupportedSpeaker(cur.speakerId, cur.customVoices)) {
                     cur.speakerId
@@ -179,11 +183,15 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     private fun syncHeadsetConnection() {
         val connected = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
         _headsetConnected.value = connected
-        PhantomRuntimeHub.update { it.copy(headsetConnected = connected) }
         val curRunState = PhantomRuntimeHub.snapshot.value.runState
-        if (!connected && (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR)) {
-            viewModelScope.launch {
-                store.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+        // 引擎运行/启动期间由 VoiceChangerService 的 800ms 蓝牙切轨防抖机制独占权威状态，
+        // ViewModel 仅在待命或错误态同步 RuntimeSnapshot 并清洗外放不安全开关。
+        if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+            PhantomRuntimeHub.update { it.copy(headsetConnected = connected) }
+            if (!connected) {
+                viewModelScope.launch {
+                    store.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+                }
             }
         }
     }
@@ -313,7 +321,10 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
             _headsetConnected.value = hasHeadset
-            PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+            val curRunState = PhantomRuntimeHub.snapshot.value.runState
+            if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+                PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+            }
             store.update { cur ->
                 val updated = transform(cur)
                 if (cur.doubaoAsr.apiKey != updated.doubaoAsr.apiKey) {
@@ -453,14 +464,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectSceneMode(sceneMode: SceneMode) {
-        updateSettings { cur ->
-            val nextVoiceMode = if (sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
-                VoiceMode.AI_CHANGE
-            } else {
-                cur.voiceMode
-            }
-            cur.copy(sceneMode = sceneMode, voiceMode = nextVoiceMode)
-        }
+        updateSettings { cur -> SettingsTransitions.applySceneMode(cur, sceneMode) }
         val state = runtime.value.runState
         if (state == EngineRunState.RUNNING || state == EngineRunState.STARTING) {
             VoiceChangerService.switchSceneMode(getApplication(), sceneMode)
@@ -539,21 +543,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleRemoteListen() {
-        updateSettings { cur ->
-            val next = !cur.remoteListenEnabled
-            val nextDubbing = if (!next) false else cur.remoteVoiceDubbingEnabled
-            val nextSubOverlay = if (next && !nextDubbing && !cur.remoteSubtitleOverlayEnabled) {
-                true
-            } else {
-                cur.remoteSubtitleOverlayEnabled
-            }
-            cur.copy(
-                remoteListenEnabled = next,
-                remoteVoiceDubbingEnabled = nextDubbing,
-                remoteSubtitleOverlayEnabled = nextSubOverlay,
-                subtitleOverlayTouchLocked = if (!next) true else cur.subtitleOverlayTouchLocked,
-            )
-        }
+        updateSettings { cur -> SettingsTransitions.toggleRemoteListen(cur) }
     }
 
     /**
@@ -566,25 +556,16 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         val wantOn = !cur.remoteVoiceDubbingEnabled
         val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
         _headsetConnected.value = hasHeadset
-        PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+        val curRunState = runtime.value.runState
+        if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+            PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
+        }
         if (wantOn && !HeadsetAudioGuard.canEnableRemoteVoiceDubbing(hasHeadset)) {
             return HeadsetAudioGuard.TIP_REMOTE_DUBBING_NEEDS_HEADSET
         }
-        updateSettings { latest ->
-            val disableListenToPreventIdleBurn = !wantOn && latest.remoteListenEnabled && !latest.remoteSubtitleOverlayEnabled
-            latest.copy(
-                remoteListenEnabled = when {
-                    wantOn -> true
-                    disableListenToPreventIdleBurn -> false
-                    else -> latest.remoteListenEnabled
-                },
-                remoteVoiceDubbingEnabled = wantOn,
-                remoteSubtitleOverlayEnabled = if (disableListenToPreventIdleBurn) true else latest.remoteSubtitleOverlayEnabled,
-                subtitleOverlayTouchLocked = if (disableListenToPreventIdleBurn) true else latest.subtitleOverlayTouchLocked,
-            )
-        }
+        updateSettings { latest -> SettingsTransitions.toggleRemoteVoiceDubbing(latest, wantOn) }
         return when {
-            wantOn && runtime.value.runState == EngineRunState.RUNNING -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_ENABLED
+            wantOn && curRunState == EngineRunState.RUNNING -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_ENABLED
             wantOn -> "已开启翻译对方声音 · 启动引擎后将自动静音所选轨原声并播报译文"
             cur.remoteSubtitleOverlayEnabled -> HeadsetAudioGuard.TIP_REMOTE_DUBBING_DISABLED
             else -> "已关闭翻译对方声音并停止「听对方」，恢复原声且避免后台耗额度"
@@ -603,7 +584,6 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         val wantOn = !cur.localMonitorEnabled
         val hasHeadset = HeadsetAudioGuard.isHeadsetOutputConnected(audioManager)
         _headsetConnected.value = hasHeadset
-        PhantomRuntimeHub.update { it.copy(headsetConnected = hasHeadset) }
         if (wantOn && !HeadsetAudioGuard.canEnableMonitor(cur.sceneMode, hasHeadset)) {
             return HeadsetAudioGuard.TIP_MONITOR_NEEDS_HEADSET
         }
@@ -618,18 +598,11 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
      */
     fun toggleRemoteSubtitleOverlay(): String? {
         val cur = settings.value
-        val (previewListen, previewOverlay, _) = VoiceChangerService.resolveOrbSubtitleToggle(cur)
-        updateSettings { latest ->
-            val (nextListen, nextOverlay, nextLocked) = VoiceChangerService.resolveOrbSubtitleToggle(latest)
-            latest.copy(
-                remoteListenEnabled = nextListen,
-                remoteSubtitleOverlayEnabled = nextOverlay,
-                subtitleOverlayTouchLocked = nextLocked,
-            )
-        }
+        val preview = SettingsTransitions.toggleRemoteSubtitleOverlay(cur)
+        updateSettings { latest -> SettingsTransitions.toggleRemoteSubtitleOverlay(latest) }
         return when {
-            !previewListen && cur.remoteListenEnabled -> "已关闭「听对方」，停止下行识别避免消耗额度"
-            previewListen && !previewOverlay -> "悬浮字幕已关闭，继续语音播报对方译文"
+            !preview.remoteListenEnabled && cur.remoteListenEnabled -> "已关闭「听对方」，停止下行识别避免消耗额度"
+            preview.remoteListenEnabled && !preview.remoteSubtitleOverlayEnabled -> "悬浮字幕已关闭，继续语音播报对方译文"
             else -> null
         }
     }

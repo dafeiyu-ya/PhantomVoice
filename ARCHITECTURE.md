@@ -6,7 +6,7 @@
 
 </div>
 
-> 本文档严格对应 **v2.4.3** 最新代码实现，面向希望理解零 Hook 双独立 AudioPolicy 音频桥、双后端 IPC、双向实时翻译与录音变声翻译链路、Android 16+ 原生实况通知、三层悬浮球架构与本地 MCP 服务的开发者。
+> 本文档严格对应 **v2.4.4** 最新代码实现，面向希望理解零 Hook 双独立 AudioPolicy 音频桥、双后端 IPC、双向实时翻译与录音变声翻译链路、Android 16+ 原生实况通知、三层悬浮球架构与本地 MCP 服务的开发者。
 
 ---
 
@@ -16,7 +16,7 @@
 
 ```text
 com.phantomvoice.app
-├── MainActivity.kt / PhantomVoiceApp.kt       # 宿主入口、Edge-to-Edge 与权限请求
+├── MainActivity.kt / PhantomVoiceApp.kt       # 宿主入口、进程单例 SettingsStore、Edge-to-Edge 与权限请求
 ├── bridge/                                    # 零 Hook AudioPolicy 双后端音频桥与 IPC
 │   ├── AudioBridgeHost.kt                     # 宿主管控：拉起/守护/注销 Root 或 Shizuku 子进程
 │   ├── AudioBridgeChildMain.kt                # 独立受控子进程入口（uid=1000 / uid=2000）
@@ -39,8 +39,8 @@ com.phantomvoice.app
 ├── service/                                   # 前台编排服务、实况通知与状态总线
 │   ├── VoiceChangerService.kt                 # 主前台服务：统筹音频桥、流水线、浮窗与来电退让
 │   ├── LiveUpdateNotificationHelper.kt        # Android 16+ 标准 AOSP 实况通知（Promoted Ongoing / ProgressStyle）
-│   ├── PhantomRuntimeHub.kt                   # 跨界面/服务单向响应状态快照（RuntimeSnapshot）
-│   └── StartPreflightGuard.kt                 # 启动前白名单 / 密钥 / Shizuku / Root / 麦克风预检
+│   ├── PhantomRuntimeHub.kt                   # 跨界面/服务单向响应状态快照（RuntimeSnapshot + withSettings 投影）
+│   └── StartPreflightGuard.kt                 # 启动前白名单 / 密钥 / Shizuku / Root 预检（UI / Service / MCP 共享 SSOT）
 ├── overlay/                                   # 独立 WindowManager 悬浮交互层
 │   ├── FloatingOverlayController.kt           # 三层解耦波浪悬浮球（微标窗 / 面板窗 / 固定圆球窗 + 可选展开音效）
 │   ├── SubtitleOverlayController.kt           # 自适应紧凑点击穿透暖纸双语悬浮字幕条（支持解锁拖动定位）
@@ -52,9 +52,11 @@ com.phantomvoice.app
 │   ├── PhantomMcpToolExecutor.kt              # 7 个业务工具执行与硬隔离校验
 │   ├── McpRuntimeHub.kt                       # MCP 运行状态快照
 │   └── McpEngineLaunchActivity.kt             # 后台 MCP 唤醒前台服务的受控透明跳板
-├── data/                                      # 持久化配置、音色库与白名单数据
+├── data/                                      # 持久化配置、状态收敛、音色库与白名单数据
 │   ├── PhantomSettings.kt                     # kotlinx.serialization 不可变配置模型
-│   ├── SettingsStore.kt                       # DataStore 持久化与参数边界清洗
+│   ├── SettingsStore.kt                       # DataStore 持久化与参数边界清洗（PhantomVoiceApp 进程共享）
+│   ├── SettingsTransitions.kt                 # 纯 Kotlin 状态转换 SSOT（场景归位 / 听对方防空烧 / 降级恢复）
+│   ├── JsonSafeExt.kt                         # Android org.json null 安全取值扩展（避免字面量 "null" 污染）
 │   ├── DoubaoVoicePresets.kt                  # 69 款内置豆包 3.0 音色与自定义声音复刻管理
 │   └── AppWhitelistProvider.kt                # 第三方白名单扫描、系统硬隔离过滤与图标缓存
 └── ui/                                        # Warm Minimalism 暖纸编辑风 Compose 界面

@@ -22,6 +22,7 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.phantomvoice.app.MainActivity
+import com.phantomvoice.app.PhantomVoiceApp
 import com.phantomvoice.app.bridge.AudioBridgeHost
 import com.phantomvoice.app.bridge.BridgeTelemetry
 import com.phantomvoice.app.data.AppWhitelistProvider
@@ -31,6 +32,7 @@ import com.phantomvoice.app.data.DownlinkAudioTrack
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.SettingsStore
+import com.phantomvoice.app.data.SettingsTransitions
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.engine.HeadsetAudioGuard
 import com.phantomvoice.app.engine.HostMicCapture
@@ -41,7 +43,6 @@ import com.phantomvoice.app.engine.VoiceChangerPipeline
 import com.phantomvoice.app.overlay.FloatingOverlayController
 import com.phantomvoice.app.overlay.OverlayTextInputActivity
 import com.phantomvoice.app.overlay.SubtitleOverlayController
-import com.phantomvoice.app.translation.TranslationEngineType
 import com.phantomvoice.app.translation.TranslationLanguages
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -146,7 +147,7 @@ class VoiceChangerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        settingsStore = SettingsStore(applicationContext)
+        settingsStore = PhantomVoiceApp.settingsStore(applicationContext)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         mainHandler = Handler(Looper.getMainLooper())
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -196,46 +197,15 @@ class VoiceChangerService : Service() {
             settingsStore.settingsFlow.collectLatest { rawSettings ->
                 val prev = settingsState.value
                 // 录音发送模式下严禁原声透传：无论冷启还是切换，一律自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
-                val settings = if (rawSettings.sceneMode == SceneMode.RECORD_SEND &&
-                    rawSettings.voiceMode == VoiceMode.PASSTHROUGH
-                ) {
+                val settings = SettingsTransitions.enforceRecordSendVoiceMode(rawSettings)
+                if (settings !== rawSettings) {
                     scope.launch {
-                        settingsStore.update { cur ->
-                            if (cur.sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
-                                cur.copy(voiceMode = VoiceMode.AI_CHANGE)
-                            } else {
-                                cur
-                            }
-                        }
+                        settingsStore.update { cur -> SettingsTransitions.enforceRecordSendVoiceMode(cur) }
                     }
-                    rawSettings.copy(voiceMode = VoiceMode.AI_CHANGE)
-                } else {
-                    rawSettings
                 }
                 settingsState.value = settings
                 modeState.value = settings.voiceMode
-                PhantomRuntimeHub.update {
-                    it.copy(
-                        sceneMode = settings.sceneMode,
-                        speakerId = settings.speakerId,
-                        customVoices = settings.customVoices,
-                        translationEngine = settings.translationEngine,
-                        liveInterpret2PreserveTimbre = !settings.liveInterpret2.denoise,
-                        translationSourceLang = settings.translationSourceLang,
-                        translationTargetLang = settings.translationTargetLang,
-                        recordTranslateEnabled = settings.recordTranslateEnabled,
-                        recordTargetLang = settings.recordTargetLang,
-                        remoteSourceLang = settings.remoteSourceLang,
-                        remoteTargetLang = settings.remoteTargetLang,
-                        remoteListenEnabled = settings.remoteListenEnabled,
-                        remoteVoiceDubbingEnabled = settings.remoteVoiceDubbingEnabled,
-                        remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
-                        subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
-                        overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
-                        overlayTapSoundEnabled = settings.overlayTapSoundEnabled,
-                        mode = settings.voiceMode,
-                    )
-                }
+                PhantomRuntimeHub.update { it.withSettings(settings) }
                 val wantRemoteCapture = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
                 val prevWantRemoteCapture = lastCollectedWantRemoteCapture
                 lastCollectedWantRemoteCapture = wantRemoteCapture
@@ -454,20 +424,9 @@ class VoiceChangerService : Service() {
                             settingsStore.update { cur -> cur.copy(speakerId = DoubaoVoicePresets.DEFAULT_V3_SPEAKER_ID) }
                         }
                     }
-                    val settings = if (normalizedSpeaker.sceneMode == SceneMode.RECORD_SEND &&
-                        normalizedSpeaker.voiceMode == VoiceMode.PASSTHROUGH
-                    ) {
-                        normalizedSpeaker.copy(voiceMode = VoiceMode.AI_CHANGE).also {
-                            settingsStore.update { cur ->
-                                if (cur.sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
-                                    cur.copy(voiceMode = VoiceMode.AI_CHANGE)
-                                } else {
-                                    cur
-                                }
-                            }
-                        }
-                    } else {
-                        normalizedSpeaker
+                    val settings = SettingsTransitions.enforceRecordSendVoiceMode(normalizedSpeaker)
+                    if (settings !== normalizedSpeaker) {
+                        settingsStore.update { cur -> SettingsTransitions.enforceRecordSendVoiceMode(cur) }
                     }
                     settingsState.value = settings
                     modeState.value = settings.voiceMode
@@ -478,20 +437,41 @@ class VoiceChangerService : Service() {
         }
     }
 
-    private fun setMode(mode: VoiceMode) {
-        val effectiveMode = if (settingsState.value.sceneMode == SceneMode.RECORD_SEND && mode == VoiceMode.PASSTHROUGH) {
-            VoiceMode.AI_CHANGE
-        } else {
-            mode
-        }
-        modeState.value = effectiveMode
-        settingsState.value = settingsState.value.copy(voiceMode = effectiveMode)
+    /**
+     * 统一乐观更新服务内设置状态、持久化 DataStore、同步 RuntimeSnapshot 与悬浮球/字幕/通知栏，
+     * 消除 11 处悬浮球/快捷切换方法的重复模板。
+     */
+    private fun applyOptimisticSetting(
+        refreshSubtitle: Boolean = false,
+        refreshNotification: Boolean = false,
+        syncRemoteCapture: Boolean = false,
+        transform: (PhantomSettings) -> PhantomSettings,
+    ): PhantomSettings {
+        val optimistic = transform(settingsState.value)
+        settingsState.value = optimistic
+        modeState.value = optimistic.voiceMode
         scope.launch {
-            settingsStore.update { it.copy(voiceMode = effectiveMode) }
+            settingsStore.update(transform)
         }
-        PhantomRuntimeHub.update { it.copy(mode = effectiveMode) }
-        overlayController?.render(PhantomRuntimeHub.snapshot.value)
-        updateNotification()
+        PhantomRuntimeHub.update { it.withSettings(optimistic) }
+        if (syncRemoteCapture) {
+            dispatchRemoteCaptureEnabled(optimistic.sceneMode == SceneMode.TRANSLATE && optimistic.remoteListenEnabled)
+        }
+        val snap = PhantomRuntimeHub.snapshot.value
+        overlayController?.render(snap)
+        if (refreshSubtitle) {
+            subtitleOverlayController?.update(snap)
+        }
+        if (refreshNotification) {
+            updateNotification()
+        }
+        return optimistic
+    }
+
+    private fun setMode(mode: VoiceMode) {
+        applyOptimisticSetting(refreshNotification = true) { cur ->
+            SettingsTransitions.enforceRecordSendVoiceMode(cur.copy(voiceMode = mode))
+        }
     }
 
     private fun setSceneMode(sceneMode: SceneMode) {
@@ -502,38 +482,16 @@ class VoiceChangerService : Service() {
         if (dropMonitor) {
             pipeline?.flushMonitor()
         }
-        val autoSwitchFromPassthrough = sceneMode == SceneMode.RECORD_SEND &&
-            (modeState.value == VoiceMode.PASSTHROUGH || settingsState.value.voiceMode == VoiceMode.PASSTHROUGH)
-        val optimisticSettings = HeadsetAudioGuard.sanitizeSettings(
-            settingsState.value.copy(
-                sceneMode = sceneMode,
-                voiceMode = if (autoSwitchFromPassthrough) VoiceMode.AI_CHANGE else settingsState.value.voiceMode,
-            ),
-            hasHeadset,
-        )
-        settingsState.value = optimisticSettings
-        modeState.value = optimisticSettings.voiceMode
-        scope.launch {
-            settingsStore.update { cur ->
-                val adjusted = if (sceneMode == SceneMode.RECORD_SEND && cur.voiceMode == VoiceMode.PASSTHROUGH) {
-                    cur.copy(sceneMode = sceneMode, voiceMode = VoiceMode.AI_CHANGE)
-                } else {
-                    cur.copy(sceneMode = sceneMode)
-                }
-                HeadsetAudioGuard.sanitizeSettings(adjusted, hasHeadset)
-            }
-        }
-        PhantomRuntimeHub.update {
-            it.copy(
-                sceneMode = optimisticSettings.sceneMode,
-                mode = optimisticSettings.voiceMode,
+        applyOptimisticSetting(
+            refreshSubtitle = true,
+            refreshNotification = true,
+            syncRemoteCapture = true,
+        ) { cur ->
+            HeadsetAudioGuard.sanitizeSettings(
+                SettingsTransitions.applySceneMode(cur, sceneMode),
+                hasHeadset,
             )
         }
-        dispatchRemoteCaptureEnabled(sceneMode == SceneMode.TRANSLATE && optimisticSettings.remoteListenEnabled)
-        val snap = PhantomRuntimeHub.snapshot.value
-        overlayController?.render(snap)
-        subtitleOverlayController?.update(snap)
-        updateNotification()
     }
 
     /**
@@ -542,205 +500,92 @@ class VoiceChangerService : Service() {
      * - 纯字幕模式下：关闭字幕时同步停掉下行内录（防后台空跑云端识别耗额度），开启时恢复「听对方 + 悬浮字幕」。
      */
     private fun toggleSubtitleOverlayFromOrb() {
-        val cur = settingsState.value
-        val (nextListen, nextSubOverlay, nextLocked) = resolveOrbSubtitleToggle(cur)
-        settingsState.value = cur.copy(
-            remoteListenEnabled = nextListen,
-            remoteSubtitleOverlayEnabled = nextSubOverlay,
-            subtitleOverlayTouchLocked = nextLocked,
-        )
-        scope.launch {
-            settingsStore.update {
-                it.copy(
-                    remoteListenEnabled = nextListen,
-                    remoteSubtitleOverlayEnabled = nextSubOverlay,
-                    subtitleOverlayTouchLocked = nextLocked,
-                )
-            }
+        applyOptimisticSetting(refreshSubtitle = true, syncRemoteCapture = true) { cur ->
+            SettingsTransitions.toggleRemoteSubtitleOverlay(cur)
         }
-        PhantomRuntimeHub.update {
-            it.copy(
-                remoteListenEnabled = nextListen,
-                remoteSubtitleOverlayEnabled = nextSubOverlay,
-                subtitleOverlayTouchLocked = nextLocked,
-            )
-        }
-        dispatchRemoteCaptureEnabled(cur.sceneMode == SceneMode.TRANSLATE && nextListen)
-        val snap = PhantomRuntimeHub.snapshot.value
-        overlayController?.render(snap)
-        subtitleOverlayController?.update(snap)
     }
 
     private fun toggleSubtitleTouchLocked() {
         val cur = settingsState.value
         if (!cur.remoteListenEnabled || !cur.remoteSubtitleOverlayEnabled) {
             // 未开启听对方或未开启悬浮字幕时长按「字幕」：自动开启并直接进入拖动解锁态，绝不静默篡改隐藏态锁状态
-            settingsState.value = cur.copy(
-                remoteListenEnabled = true,
-                remoteSubtitleOverlayEnabled = true,
-                subtitleOverlayTouchLocked = false,
-            )
-            scope.launch {
-                settingsStore.update {
-                    it.copy(
-                        remoteListenEnabled = true,
-                        remoteSubtitleOverlayEnabled = true,
-                        subtitleOverlayTouchLocked = false,
-                    )
-                }
-            }
-            PhantomRuntimeHub.update {
-                it.copy(
+            applyOptimisticSetting(refreshSubtitle = true, syncRemoteCapture = true) { latest ->
+                latest.copy(
                     remoteListenEnabled = true,
                     remoteSubtitleOverlayEnabled = true,
                     subtitleOverlayTouchLocked = false,
                 )
             }
-            dispatchRemoteCaptureEnabled(cur.sceneMode == SceneMode.TRANSLATE)
-            val snap = PhantomRuntimeHub.snapshot.value
-            overlayController?.render(snap)
-            subtitleOverlayController?.update(snap)
             return
         }
         setSubtitleTouchLocked(!cur.subtitleOverlayTouchLocked)
     }
 
     private fun setSubtitleTouchLocked(locked: Boolean) {
-        settingsState.value = settingsState.value.copy(subtitleOverlayTouchLocked = locked)
-        scope.launch {
-            settingsStore.update { it.copy(subtitleOverlayTouchLocked = locked) }
-        }
-        PhantomRuntimeHub.update { it.copy(subtitleOverlayTouchLocked = locked) }
-        val snap = PhantomRuntimeHub.snapshot.value
-        overlayController?.render(snap)
-        subtitleOverlayController?.update(snap)
+        applyOptimisticSetting(refreshSubtitle = true) { it.copy(subtitleOverlayTouchLocked = locked) }
     }
 
     private fun swapTranslationLanguages() {
-        val cur = settingsState.value
-        val (nextSrc, nextTgt) = TranslationLanguages.applySwap(
-            cur.translationSourceLang,
-            cur.translationTargetLang,
-            cur.translationEngine,
-        )
-        settingsState.value = cur.copy(translationSourceLang = nextSrc, translationTargetLang = nextTgt)
-        scope.launch {
-            settingsStore.update {
-                it.copy(
-                    translationSourceLang = nextSrc,
-                    translationTargetLang = nextTgt,
-                )
-            }
-        }
-        PhantomRuntimeHub.update {
-            it.copy(
-                translationSourceLang = nextSrc,
-                translationTargetLang = nextTgt,
+        applyOptimisticSetting(refreshSubtitle = true, refreshNotification = true) { cur ->
+            val (nextSrc, nextTgt) = TranslationLanguages.applySwap(
+                cur.translationSourceLang,
+                cur.translationTargetLang,
+                cur.translationEngine,
             )
+            cur.copy(translationSourceLang = nextSrc, translationTargetLang = nextTgt)
         }
-        val snap = PhantomRuntimeHub.snapshot.value
-        overlayController?.render(snap)
-        subtitleOverlayController?.update(snap)
-        updateNotification()
     }
 
     private fun selectTranslationTargetLang(code: String) {
-        val cur = settingsState.value
-        val (nextSrc, nextTgt) = TranslationLanguages.applyTargetChange(
-            cur.translationSourceLang,
-            code,
-            cur.translationEngine,
-        )
-        settingsState.value = cur.copy(translationSourceLang = nextSrc, translationTargetLang = nextTgt)
-        scope.launch {
-            settingsStore.update {
-                it.copy(
-                    translationSourceLang = nextSrc,
-                    translationTargetLang = nextTgt,
-                )
-            }
-        }
-        PhantomRuntimeHub.update {
-            it.copy(
-                translationSourceLang = nextSrc,
-                translationTargetLang = nextTgt,
+        applyOptimisticSetting(refreshSubtitle = true, refreshNotification = true) { cur ->
+            val (nextSrc, nextTgt) = TranslationLanguages.applyTargetChange(
+                cur.translationSourceLang,
+                code,
+                cur.translationEngine,
             )
+            cur.copy(translationSourceLang = nextSrc, translationTargetLang = nextTgt)
         }
-        val snap = PhantomRuntimeHub.snapshot.value
-        overlayController?.render(snap)
-        subtitleOverlayController?.update(snap)
-        updateNotification()
     }
 
     private fun toggleRecordTranslateFromOverlay() {
-        val cur = settingsState.value
-        val next = !cur.recordTranslateEnabled
-        settingsState.value = cur.copy(recordTranslateEnabled = next)
-        scope.launch {
-            settingsStore.update { it.copy(recordTranslateEnabled = next) }
+        applyOptimisticSetting(refreshNotification = true) { cur ->
+            cur.copy(recordTranslateEnabled = !cur.recordTranslateEnabled)
         }
-        PhantomRuntimeHub.update { it.copy(recordTranslateEnabled = next) }
-        overlayController?.render(PhantomRuntimeHub.snapshot.value)
-        updateNotification()
     }
 
     private fun selectRecordTargetLangFromOverlay(code: String) {
         val normalized = TranslationLanguages.normalizeTarget(code)
-        val cur = settingsState.value
-        settingsState.value = cur.copy(recordTranslateEnabled = true, recordTargetLang = normalized)
-        scope.launch {
-            settingsStore.update { it.copy(recordTranslateEnabled = true, recordTargetLang = normalized) }
+        applyOptimisticSetting(refreshNotification = true) { cur ->
+            cur.copy(recordTranslateEnabled = true, recordTargetLang = normalized)
         }
-        PhantomRuntimeHub.update { it.copy(recordTranslateEnabled = true, recordTargetLang = normalized) }
-        overlayController?.render(PhantomRuntimeHub.snapshot.value)
-        updateNotification()
     }
 
     private fun selectRemoteSourceLang(code: String) {
-        val cur = settingsState.value
-        val (nextSource, nextTarget) = TranslationLanguages.applySourceChange(
-            code,
-            cur.remoteTargetLang,
-            cur.translationEngine,
-        )
-        settingsState.value = cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
-        scope.launch {
-            settingsStore.update { it.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget) }
+        applyOptimisticSetting(refreshSubtitle = true) { cur ->
+            val (nextSource, nextTarget) = TranslationLanguages.applySourceChange(
+                code,
+                cur.remoteTargetLang,
+                cur.translationEngine,
+            )
+            cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
         }
-        PhantomRuntimeHub.update { it.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget) }
-        val snap = PhantomRuntimeHub.snapshot.value
-        overlayController?.render(snap)
-        subtitleOverlayController?.update(snap)
     }
 
     private fun selectRemoteTargetLang(code: String) {
-        val cur = settingsState.value
-        val (nextSource, nextTarget) = TranslationLanguages.applyTargetChange(
-            cur.remoteSourceLang,
-            code,
-            cur.translationEngine,
-        )
-        settingsState.value = cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
-        scope.launch {
-            settingsStore.update { it.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget) }
+        applyOptimisticSetting(refreshSubtitle = true) { cur ->
+            val (nextSource, nextTarget) = TranslationLanguages.applyTargetChange(
+                cur.remoteSourceLang,
+                code,
+                cur.translationEngine,
+            )
+            cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
         }
-        PhantomRuntimeHub.update { it.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget) }
-        val snap = PhantomRuntimeHub.snapshot.value
-        overlayController?.render(snap)
-        subtitleOverlayController?.update(snap)
     }
 
     private fun toggleLiveInterpret2PreserveTimbre() {
-        val cur = settingsState.value
-        val nextDenoise = !cur.liveInterpret2.denoise
-        settingsState.value = cur.copy(liveInterpret2 = cur.liveInterpret2.copy(denoise = nextDenoise))
-        scope.launch {
-            settingsStore.update { latest ->
-                latest.copy(liveInterpret2 = latest.liveInterpret2.copy(denoise = nextDenoise))
-            }
+        applyOptimisticSetting { cur ->
+            cur.copy(liveInterpret2 = cur.liveInterpret2.copy(denoise = !cur.liveInterpret2.denoise))
         }
-        PhantomRuntimeHub.update { it.copy(liveInterpret2PreserveTimbre = !nextDenoise) }
-        overlayController?.render(PhantomRuntimeHub.snapshot.value)
     }
 
     private fun handleOverlayRecordPrimary() {
@@ -867,44 +712,15 @@ class VoiceChangerService : Service() {
                 return@launch
             }
 
-            val usingStandaloneAst2 = settings.sceneMode == SceneMode.TRANSLATE &&
-                settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
-            val needsRemoteTranslationKeys = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
-            if (settings.voiceMode == VoiceMode.AI_CHANGE || needsRemoteTranslationKeys) {
-                if (usingStandaloneAst2) {
-                    if (!settings.effectiveLiveInterpret2Config().isConfigured()) {
-                        PhantomRuntimeHub.update {
-                            it.copy(
-                                runState = EngineRunState.ERROR,
-                                statusMessage = "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填写火山引擎 API Key",
-                            )
-                        }
-                        stopSelfSafely(keepErrorState = true)
-                        return@launch
-                    }
-                } else if (!settings.effectiveAsrConfig().isConfigured() || !settings.effectiveTtsConfig().isConfigured()) {
-                    PhantomRuntimeHub.update {
-                        it.copy(
-                            runState = EngineRunState.ERROR,
-                            statusMessage = "请先在「设置 → 豆包语音服务」填写火山引擎 API Key",
-                        )
-                    }
-                    stopSelfSafely(keepErrorState = true)
-                    return@launch
-                } else if (((settings.sceneMode == SceneMode.TRANSLATE &&
-                    settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION) ||
-                    (settings.sceneMode == SceneMode.RECORD_SEND && settings.recordTranslateEnabled)) &&
-                    !settings.arkTranslation.isConfigured()
-                ) {
-                    PhantomRuntimeHub.update {
-                        it.copy(
-                            runState = EngineRunState.ERROR,
-                            statusMessage = "请先在「设置 → 04 · 翻译引擎」填写火山方舟 API Key",
-                        )
-                    }
-                    stopSelfSafely(keepErrorState = true)
-                    return@launch
+            StartPreflightGuard.evaluateSpeechKeys(settings)?.let { blocker ->
+                PhantomRuntimeHub.update {
+                    it.copy(
+                        runState = EngineRunState.ERROR,
+                        statusMessage = blocker.message,
+                    )
                 }
+                stopSelfSafely(keepErrorState = true)
+                return@launch
             }
 
             activeTargetSignature = settings.targetPackages
@@ -916,28 +732,9 @@ class VoiceChangerService : Service() {
             activeMuteOriginalRemote = muteOriginalRemote
             val backendLabel = if (settings.bridgeBackendMode == BridgeBackendMode.SHIZUKU) "Shizuku 免 Root" else "Root"
             PhantomRuntimeHub.update {
-                it.copy(
+                it.withSettings(settings, includeBridgeBackend = true).copy(
                     runState = EngineRunState.STARTING,
-                    sceneMode = settings.sceneMode,
                     activeTargetCount = uids.size,
-                    speakerId = settings.speakerId,
-                    customVoices = settings.customVoices,
-                    translationEngine = settings.translationEngine,
-                    liveInterpret2PreserveTimbre = !settings.liveInterpret2.denoise,
-                    translationSourceLang = settings.translationSourceLang,
-                    translationTargetLang = settings.translationTargetLang,
-                    recordTranslateEnabled = settings.recordTranslateEnabled,
-                    recordTargetLang = settings.recordTargetLang,
-                    remoteSourceLang = settings.remoteSourceLang,
-                    remoteTargetLang = settings.remoteTargetLang,
-                    remoteListenEnabled = settings.remoteListenEnabled,
-                    remoteVoiceDubbingEnabled = settings.remoteVoiceDubbingEnabled,
-                    remoteSubtitleOverlayEnabled = settings.remoteSubtitleOverlayEnabled,
-                    subtitleOverlayTouchLocked = settings.subtitleOverlayTouchLocked,
-                    overlayEdgeGravityEnabled = settings.overlayEdgeGravityEnabled,
-                    overlayTapSoundEnabled = settings.overlayTapSoundEnabled,
-                    bridgeBackendMode = settings.bridgeBackendMode,
-                    mode = settings.voiceMode,
                     statusMessage = "正在拉起 $backendLabel 音频桥（白名单 ${uids.size} 个应用）…",
                 )
             }
@@ -987,7 +784,12 @@ class VoiceChangerService : Service() {
                 startDeferred.await()
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 cancelledBeforeStart.set(true)
-                startDeferred.cancel(ce)
+                if (!startDeferred.completeExceptionally(ce)) {
+                    // startDeferred 已在恢复前完成：由调用侧接管并异步释放刚创建的 AudioBridgeHost，防止孤儿子进程/AudioPolicy 泄漏
+                    hostHolder.getAndSet(null)?.let { orphan ->
+                        enqueueAsyncTeardown(null, null, null, orphan)
+                    }
+                }
                 throw ce
             }
 
@@ -1013,6 +815,7 @@ class VoiceChangerService : Service() {
 
             // 代次/来电/用户停机竞态防护（修复 B9）：握手返回时若已失效，立即释放刚建好的子进程与句柄
             if (myGen != launchGeneration || !userWantsRunning || yieldedForCall) {
+                hostHolder.compareAndSet(host, null)
                 enqueueAsyncTeardown(null, null, null, host)
                 return@launch
             }
@@ -1139,22 +942,9 @@ class VoiceChangerService : Service() {
                     val cur = settingsState.value
                     if (!cur.remoteVoiceDubbingEnabled) return@post
                     remotePipeline?.flushPlayback()
-                    val restoreSub = cur.remoteListenEnabled && !cur.remoteSubtitleOverlayEnabled
-                    settingsState.value = cur.copy(
-                        remoteVoiceDubbingEnabled = false,
-                        remoteSubtitleOverlayEnabled = if (restoreSub) true else cur.remoteSubtitleOverlayEnabled,
-                    )
+                    settingsState.value = SettingsTransitions.fallbackDisableRemoteDubbing(cur)
                     scope.launch {
-                        settingsStore.update { latest ->
-                            latest.copy(
-                                remoteVoiceDubbingEnabled = false,
-                                remoteSubtitleOverlayEnabled = if (latest.remoteListenEnabled && !latest.remoteSubtitleOverlayEnabled) {
-                                    true
-                                } else {
-                                    latest.remoteSubtitleOverlayEnabled
-                                },
-                            )
-                        }
+                        settingsStore.update { latest -> SettingsTransitions.fallbackDisableRemoteDubbing(latest) }
                     }
                     PhantomRuntimeHub.update {
                         it.copy(
@@ -1246,19 +1036,9 @@ class VoiceChangerService : Service() {
                                 mainHandler.post {
                                     if (myGen == launchGeneration && settingsState.value.remoteVoiceDubbingEnabled) {
                                         remotePipeline?.flushPlayback()
-                                        val cur = settingsState.value
-                                        val restoreSub = cur.remoteListenEnabled && !cur.remoteSubtitleOverlayEnabled
-                                        settingsState.value = cur.copy(
-                                            remoteVoiceDubbingEnabled = false,
-                                            remoteSubtitleOverlayEnabled = if (restoreSub) true else cur.remoteSubtitleOverlayEnabled,
-                                        )
+                                        settingsState.value = SettingsTransitions.fallbackDisableRemoteDubbing(settingsState.value)
                                         scope.launch {
-                                            settingsStore.update {
-                                                it.copy(
-                                                    remoteVoiceDubbingEnabled = false,
-                                                    remoteSubtitleOverlayEnabled = if (it.remoteListenEnabled && !it.remoteSubtitleOverlayEnabled) true else it.remoteSubtitleOverlayEnabled,
-                                                )
-                                            }
+                                            settingsStore.update { latest -> SettingsTransitions.fallbackDisableRemoteDubbing(latest) }
                                         }
                                     }
                                 }
@@ -1375,19 +1155,9 @@ class VoiceChangerService : Service() {
                     ) {
                         activeMuteOriginalRemote = t.muteOriginalActive
                         remotePipeline?.flushPlayback()
-                        val cur = settingsState.value
-                        val restoreSub = cur.remoteListenEnabled && !cur.remoteSubtitleOverlayEnabled
-                        settingsState.value = cur.copy(
-                            remoteVoiceDubbingEnabled = false,
-                            remoteSubtitleOverlayEnabled = if (restoreSub) true else cur.remoteSubtitleOverlayEnabled,
-                        )
+                        settingsState.value = SettingsTransitions.fallbackDisableRemoteDubbing(settingsState.value)
                         scope.launch {
-                            settingsStore.update {
-                                it.copy(
-                                    remoteVoiceDubbingEnabled = false,
-                                    remoteSubtitleOverlayEnabled = if (it.remoteListenEnabled && !it.remoteSubtitleOverlayEnabled) true else it.remoteSubtitleOverlayEnabled,
-                                )
-                            }
+                            settingsStore.update { latest -> SettingsTransitions.fallbackDisableRemoteDubbing(latest) }
                         }
                     }
                     PhantomRuntimeHub.update { snap ->
@@ -1930,12 +1700,14 @@ class VoiceChangerService : Service() {
                     try {
                         prevStart?.join()
                         awaitPendingTeardown()
-                        if (cancelledBeforeStart.get() || resultDeferred.isCancelled) {
+                        if (cancelledBeforeStart.get() || resultDeferred.isCancelled || resultDeferred.isCompleted) {
                             resultDeferred.cancel()
                             return@launch
                         }
                         val res = starter()
-                        if (cancelledBeforeStart.get() || !resultDeferred.complete(res)) {
+                        // 以 CompletableDeferred.complete 的原子 CAS 结果作为唯一所有权交接点：
+                        // 若返回 false（已被取消），由此处负责回收；若返回 true 且调用方 await 时被取消，由调用方 catch 块回收。
+                        if (!resultDeferred.complete(res)) {
                             res.getOrNull()?.let { orphan ->
                                 enqueueAsyncTeardown(null, null, null, orphan)
                             }
@@ -2108,19 +1880,12 @@ class VoiceChangerService : Service() {
         }
 
         internal fun resolveOrbSubtitleToggle(cur: PhantomSettings): Triple<Boolean, Boolean, Boolean> {
-            if (!cur.remoteListenEnabled) {
-                return Triple(true, true, cur.subtitleOverlayTouchLocked)
-            }
-            if (cur.remoteVoiceDubbingEnabled) {
-                val nextOverlay = !cur.remoteSubtitleOverlayEnabled
-                val nextLocked = if (!nextOverlay) true else cur.subtitleOverlayTouchLocked
-                return Triple(true, nextOverlay, nextLocked)
-            }
-            return if (cur.remoteSubtitleOverlayEnabled) {
-                Triple(false, true, true)
-            } else {
-                Triple(true, true, cur.subtitleOverlayTouchLocked)
-            }
+            val next = SettingsTransitions.toggleRemoteSubtitleOverlay(cur)
+            return Triple(
+                next.remoteListenEnabled,
+                next.remoteSubtitleOverlayEnabled,
+                next.subtitleOverlayTouchLocked,
+            )
         }
     }
 }

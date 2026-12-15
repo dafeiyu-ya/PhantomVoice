@@ -2446,4 +2446,43 @@ class CoreIntegrationAndSecurityTest {
             scope2.cancel()
         }
     }
+
+    @Test
+    fun localMcpHttpServerCloseImmediatelyUnblocksBlockedClientSocket() {
+        val router = McpProtocolRouter(
+            serverVersion = "2.4.4-test",
+            bearerTokenProvider = { "secret-token-123456" },
+            executor = object : McpToolExecutor {
+                override suspend fun execute(name: String, arguments: JSONObject): McpToolCallResult =
+                    McpToolCallResult(text = "ok")
+            },
+        )
+        val server = LocalMcpHttpServer(port = 0, router = router)
+        server.start()
+        val client = Socket("127.0.0.1", server.boundPort)
+        try {
+            // 发送半截请求头让服务端阻塞在 input.read()，验证 close() 立即打断活跃连接而非苦等 15s 超时
+            client.soTimeout = 3_000
+            client.getOutputStream().write("POST /mcp HTTP/1.1\r\n".toByteArray(Charsets.ISO_8859_1))
+            client.getOutputStream().flush()
+            Thread.sleep(100L)
+
+            val startMs = System.currentTimeMillis()
+            server.close()
+            val readOutcome = runCatching { client.getInputStream().read() }
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            assertTrue(
+                "close() 必须在 2 秒内立即打断阻塞中的客户端连接（实际 ${elapsedMs}ms）",
+                elapsedMs < 2_000L,
+            )
+            assertTrue(
+                "客户端应立即收到 EOF(-1) 或连接重置异常，实际=$readOutcome",
+                readOutcome.isFailure || readOutcome.getOrNull() == -1,
+            )
+        } finally {
+            runCatching { client.close() }
+            runCatching { server.close() }
+        }
+    }
 }

@@ -2396,4 +2396,175 @@ class PhantomVoiceUnitTest {
         player.reopen()
         player.release()
     }
+
+    @Test
+    fun settingsTransitionsEnforceRecordSendAndAntiIdleBurnAcrossAllEntryPoints() {
+        // 1. RECORD_SEND 严禁 PASSTHROUGH，但保留 MUTE
+        val passthrough = PhantomSettings(sceneMode = SceneMode.REALTIME_CHAT, voiceMode = VoiceMode.PASSTHROUGH)
+        val toRecord = com.phantomvoice.app.data.SettingsTransitions.applySceneMode(passthrough, SceneMode.RECORD_SEND)
+        assertEquals(SceneMode.RECORD_SEND, toRecord.sceneMode)
+        assertEquals(VoiceMode.AI_CHANGE, toRecord.voiceMode)
+
+        val muted = PhantomSettings(sceneMode = SceneMode.REALTIME_CHAT, voiceMode = VoiceMode.MUTE)
+        val mutedToRecord = com.phantomvoice.app.data.SettingsTransitions.applySceneMode(muted, SceneMode.RECORD_SEND)
+        assertEquals(VoiceMode.MUTE, mutedToRecord.voiceMode)
+
+        // 2. toggleRemoteListen 关闭时同步关配音与锁字幕；开启且原全关时自动恢复字幕
+        val listeningDubbingUnlocked = PhantomSettings(
+            remoteListenEnabled = true,
+            remoteVoiceDubbingEnabled = true,
+            remoteSubtitleOverlayEnabled = false,
+            subtitleOverlayTouchLocked = false,
+        )
+        val toggledOff = com.phantomvoice.app.data.SettingsTransitions.toggleRemoteListen(listeningDubbingUnlocked)
+        assertFalse(toggledOff.remoteListenEnabled)
+        assertFalse(toggledOff.remoteVoiceDubbingEnabled)
+        assertTrue(toggledOff.subtitleOverlayTouchLocked)
+
+        val toggledBackOn = com.phantomvoice.app.data.SettingsTransitions.toggleRemoteListen(toggledOff)
+        assertTrue(toggledBackOn.remoteListenEnabled)
+        assertFalse(toggledBackOn.remoteVoiceDubbingEnabled)
+        assertTrue("重新开启听对方且无语音无字幕时必须自动恢复悬浮字幕", toggledBackOn.remoteSubtitleOverlayEnabled)
+
+        // 3. toggleRemoteVoiceDubbing 开启联动听对方；纯语音关闭时自动停掉听对方并恢复字幕防空烧
+        val dubOn = com.phantomvoice.app.data.SettingsTransitions.toggleRemoteVoiceDubbing(
+            PhantomSettings(remoteListenEnabled = false, remoteVoiceDubbingEnabled = false, remoteSubtitleOverlayEnabled = false),
+            wantOn = true,
+        )
+        assertTrue(dubOn.remoteListenEnabled)
+        assertTrue(dubOn.remoteVoiceDubbingEnabled)
+        assertFalse(dubOn.remoteSubtitleOverlayEnabled)
+
+        val dubOffNoSub = com.phantomvoice.app.data.SettingsTransitions.toggleRemoteVoiceDubbing(dubOn, wantOn = false)
+        assertFalse("纯语音关闭配音时必须自动关听对方防空烧", dubOffNoSub.remoteListenEnabled)
+        assertFalse(dubOffNoSub.remoteVoiceDubbingEnabled)
+        assertTrue(dubOffNoSub.remoteSubtitleOverlayEnabled)
+        assertTrue(dubOffNoSub.subtitleOverlayTouchLocked)
+
+        // 4. MCP 批量 applyRemoteListenPatch 与 UI/悬浮球规则严格一致
+        val mcpCloseLastOutput = com.phantomvoice.app.data.SettingsTransitions.applyRemoteListenPatch(
+            cur = PhantomSettings(
+                remoteListenEnabled = true,
+                remoteVoiceDubbingEnabled = false,
+                remoteSubtitleOverlayEnabled = true,
+                subtitleOverlayTouchLocked = false,
+            ),
+            remoteSubtitleOverlay = false,
+        )
+        assertFalse(mcpCloseLastOutput.remoteListenEnabled)
+        assertTrue(mcpCloseLastOutput.remoteSubtitleOverlayEnabled)
+        assertTrue(mcpCloseLastOutput.subtitleOverlayTouchLocked)
+
+        val mcpEnableListenOnly = com.phantomvoice.app.data.SettingsTransitions.applyRemoteListenPatch(
+            cur = PhantomSettings(
+                remoteListenEnabled = false,
+                remoteVoiceDubbingEnabled = false,
+                remoteSubtitleOverlayEnabled = false,
+            ),
+            remoteListen = true,
+        )
+        assertTrue(mcpEnableListenOnly.remoteListenEnabled)
+        assertTrue(mcpEnableListenOnly.remoteSubtitleOverlayEnabled)
+
+        val mcpCloseListenClearsDubbing = com.phantomvoice.app.data.SettingsTransitions.applyRemoteListenPatch(
+            cur = listeningDubbingUnlocked,
+            remoteListen = false,
+        )
+        assertFalse(mcpCloseListenClearsDubbing.remoteListenEnabled)
+        assertFalse(mcpCloseListenClearsDubbing.remoteVoiceDubbingEnabled)
+        assertTrue(mcpCloseListenClearsDubbing.subtitleOverlayTouchLocked)
+
+        // 5. fallbackDisableRemoteDubbing 降级关配音且恢复隐藏的字幕
+        val fallback = com.phantomvoice.app.data.SettingsTransitions.fallbackDisableRemoteDubbing(listeningDubbingUnlocked)
+        assertTrue(fallback.remoteListenEnabled)
+        assertFalse(fallback.remoteVoiceDubbingEnabled)
+        assertTrue(fallback.remoteSubtitleOverlayEnabled)
+    }
+
+    @Test
+    fun startPreflightGuardConfigAndSpeechKeysMatchAcrossCallers() {
+        val emptyTarget = PhantomSettings(targetPackages = emptySet())
+        assertEquals(
+            StartBlockerAction.GO_APPS,
+            StartPreflightGuard.evaluateConfig(emptyTarget)?.primaryAction,
+        )
+
+        val recordPassthroughNoKey = PhantomSettings(
+            targetPackages = setOf("com.tencent.mm"),
+            sceneMode = SceneMode.RECORD_SEND,
+            voiceMode = VoiceMode.PASSTHROUGH,
+        )
+        assertEquals(
+            StartBlockerAction.GO_SETTINGS,
+            StartPreflightGuard.evaluateSpeechKeys(recordPassthroughNoKey)?.primaryAction,
+        )
+
+        val recordTranslateNoArk = PhantomSettings(
+            targetPackages = setOf("com.tencent.mm"),
+            sceneMode = SceneMode.RECORD_SEND,
+            voiceMode = VoiceMode.AI_CHANGE,
+            recordTranslateEnabled = true,
+            doubaoAsr = com.phantomvoice.app.data.DoubaoEndpointConfig(apiKey = "doubao-key"),
+        )
+        assertEquals(
+            com.phantomvoice.app.service.StartBlockerSettingsSection.TRANSLATION_ENGINE,
+            StartPreflightGuard.evaluateSpeechKeys(recordTranslateNoArk)?.settingsSection,
+        )
+
+        val okRecordTranslate = recordTranslateNoArk.copy(
+            arkTranslation = ArkTranslationConfig(apiKey = "ark-key"),
+        )
+        assertNull(StartPreflightGuard.evaluateConfig(okRecordTranslate))
+        assertNull(StartPreflightGuard.evaluateSpeechKeys(okRecordTranslate))
+    }
+
+    @Test
+    fun runtimeSnapshotWithSettingsProjectsAllFieldsWithoutLeakingBackendByDefault() {
+        val settings = PhantomSettings(
+            sceneMode = SceneMode.TRANSLATE,
+            voiceMode = VoiceMode.MUTE,
+            speakerId = "zh_female_test",
+            translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+            liveInterpret2 = com.phantomvoice.app.data.LiveInterpret2Config(denoise = true),
+            translationSourceLang = "zh",
+            translationTargetLang = "ja",
+            recordTranslateEnabled = true,
+            recordTargetLang = "ko",
+            remoteSourceLang = "ja",
+            remoteTargetLang = "zh",
+            remoteListenEnabled = true,
+            remoteVoiceDubbingEnabled = true,
+            remoteSubtitleOverlayEnabled = false,
+            subtitleOverlayTouchLocked = false,
+            overlayEdgeGravityEnabled = false,
+            overlayTapSoundEnabled = true,
+            bridgeBackendMode = BridgeBackendMode.SHIZUKU,
+        )
+        val base = com.phantomvoice.app.service.RuntimeSnapshot(
+            bridgeBackendMode = BridgeBackendMode.ROOT_KSU,
+        )
+        val projected = base.withSettings(settings)
+        assertEquals(SceneMode.TRANSLATE, projected.sceneMode)
+        assertEquals(VoiceMode.MUTE, projected.mode)
+        assertEquals("zh_female_test", projected.speakerId)
+        assertEquals(TranslationEngineType.LIVE_INTERPRET_2, projected.translationEngine)
+        assertFalse(projected.liveInterpret2PreserveTimbre)
+        assertEquals("ja", projected.translationTargetLang)
+        assertTrue(projected.recordTranslateEnabled)
+        assertEquals("ko", projected.recordTargetLang)
+        assertTrue(projected.remoteListenEnabled)
+        assertTrue(projected.remoteVoiceDubbingEnabled)
+        assertFalse(projected.remoteSubtitleOverlayEnabled)
+        assertFalse(projected.subtitleOverlayTouchLocked)
+        assertFalse(projected.overlayEdgeGravityEnabled)
+        assertTrue(projected.overlayTapSoundEnabled)
+        assertEquals(
+            "默认投影不应提前篡改实际运行中的 bridgeBackendMode",
+            BridgeBackendMode.ROOT_KSU,
+            projected.bridgeBackendMode,
+        )
+
+        val projectedWithBackend = base.withSettings(settings, includeBridgeBackend = true)
+        assertEquals(BridgeBackendMode.SHIZUKU, projectedWithBackend.bridgeBackendMode)
+    }
 }

@@ -4,6 +4,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SceneMode
+import com.phantomvoice.app.data.SettingsTransitions
 
 /**
  * 耳机连接检测与外放防回声硬保护策略（单一事实来源）：
@@ -64,29 +65,20 @@ object HeadsetAudioGuard {
 
     /** 代码层硬保护清洗：非录音发送场景未连耳机时复位耳返；未连耳机时自动关闭「翻译对方声音」并恢复原声（若字幕已关则同步恢复悬浮字幕防后台空烧）。 */
     fun sanitizeSettings(settings: PhantomSettings, headsetConnected: Boolean): PhantomSettings {
-        val nextMonitor = if (headsetConnected || settings.sceneMode == SceneMode.RECORD_SEND) {
-            settings.localMonitorEnabled
+        val afterDubbing = if (!headsetConnected) {
+            SettingsTransitions.fallbackDisableRemoteDubbing(settings)
+        } else {
+            settings
+        }
+        val nextMonitor = if (headsetConnected || afterDubbing.sceneMode == SceneMode.RECORD_SEND) {
+            afterDubbing.localMonitorEnabled
         } else {
             false
         }
-        val nextDubbing = settings.remoteVoiceDubbingEnabled && headsetConnected
-        val nextSubOverlay = if (settings.remoteVoiceDubbingEnabled && !nextDubbing &&
-            !settings.remoteSubtitleOverlayEnabled
-        ) {
-            true
+        return if (nextMonitor == afterDubbing.localMonitorEnabled) {
+            afterDubbing
         } else {
-            settings.remoteSubtitleOverlayEnabled
+            afterDubbing.copy(localMonitorEnabled = nextMonitor)
         }
-        if (nextMonitor == settings.localMonitorEnabled &&
-            nextDubbing == settings.remoteVoiceDubbingEnabled &&
-            nextSubOverlay == settings.remoteSubtitleOverlayEnabled
-        ) {
-            return settings
-        }
-        return settings.copy(
-            localMonitorEnabled = nextMonitor,
-            remoteVoiceDubbingEnabled = nextDubbing,
-            remoteSubtitleOverlayEnabled = nextSubOverlay,
-        )
     }
 }

@@ -45,6 +45,18 @@ object StartPreflightGuard {
         shizukuStatus: ShizukuStatus?,
         rootAvailable: Boolean?,
     ): StartPreflightBlocker? {
+        evaluateConfig(settings)?.let { return it }
+        return when (settings.bridgeBackendMode) {
+            BridgeBackendMode.SHIZUKU -> evaluateShizuku(shizukuStatus)
+            BridgeBackendMode.ROOT_KSU -> evaluateRoot(rootAvailable)
+        }
+    }
+
+    /**
+     * 仅校验启动所需的业务配置（白名单非空 + 语音/翻译密钥就绪），不含后端 Root/Shizuku 探活。
+     * 供 UI 预检、服务启动与本地 MCP 共享同一真相源。
+     */
+    fun evaluateConfig(settings: PhantomSettings): StartPreflightBlocker? {
         if (settings.targetPackages.isEmpty()) {
             return StartPreflightBlocker(
                 title = "请先选择目标应用",
@@ -53,7 +65,13 @@ object StartPreflightGuard {
                 primaryAction = StartBlockerAction.GO_APPS,
             )
         }
+        return evaluateSpeechKeys(settings)
+    }
 
+    /**
+     * 仅校验当前场景/模式所需的火山语音与翻译密钥配置，供已独立解析目标 UID 的服务层直接复用。
+     */
+    fun evaluateSpeechKeys(settings: PhantomSettings): StartPreflightBlocker? {
         val usingStandaloneAst2 = settings.sceneMode == SceneMode.TRANSLATE &&
             settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
         val usingArkTranslate = settings.sceneMode == SceneMode.TRANSLATE &&
@@ -101,11 +119,7 @@ object StartPreflightGuard {
                 )
             }
         }
-
-        return when (settings.bridgeBackendMode) {
-            BridgeBackendMode.SHIZUKU -> evaluateShizuku(shizukuStatus)
-            BridgeBackendMode.ROOT_KSU -> evaluateRoot(rootAvailable)
-        }
+        return null
     }
 
     fun evaluateShizuku(status: ShizukuStatus?): StartPreflightBlocker? {

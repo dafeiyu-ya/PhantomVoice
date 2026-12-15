@@ -11,6 +11,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,9 @@ class LocalMcpHttpServer(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectionLimiter = Semaphore(permits = MAX_CONCURRENT_CONNECTIONS)
     private val queuedConnections = AtomicInteger(0)
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    @Volatile
+    private var closed = false
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
@@ -79,19 +83,22 @@ class LocalMcpHttpServer(
                     }
                     continue
                 }
-                val connJob = launch {
+                activeSockets.add(client)
+                if (closed) {
+                    activeSockets.remove(client)
+                    runCatching { client.close() }
+                    queuedConnections.decrementAndGet()
+                    break
+                }
+                launch {
                     try {
                         connectionLimiter.withPermit {
                             handleConnection(client)
                         }
                     } finally {
+                        activeSockets.remove(client)
                         runCatching { client.close() }
                         queuedConnections.decrementAndGet()
-                    }
-                }
-                connJob.invokeOnCompletion { err ->
-                    if (err != null) {
-                        runCatching { client.close() }
                     }
                 }
             }
@@ -297,10 +304,16 @@ class LocalMcpHttpServer(
     }
 
     override fun close() {
+        closed = true
         runCatching { serverSocket?.close() }
         serverSocket = null
         acceptJob?.cancel()
         acceptJob = null
+        // 主动关闭阻塞在 input.read() 或排队等待信号量的全部活跃客户端 socket，确保零挂起立即停服
+        activeSockets.forEach { socket ->
+            runCatching { socket.close() }
+        }
+        activeSockets.clear()
         scope.cancel()
     }
 

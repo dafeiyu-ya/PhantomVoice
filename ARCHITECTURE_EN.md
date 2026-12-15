@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.4.3** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation & Record-and-Send voice translation pipelines, Android 16+ standard Live Updates, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.4.4** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation & Record-and-Send voice translation pipelines, Android 16+ standard Live Updates, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
@@ -16,7 +16,7 @@ PhantomVoice is a single-module Android application (Kotlin + Jetpack Compose + 
 
 ```text
 com.phantomvoice.app
-├── MainActivity.kt / PhantomVoiceApp.kt       # App entry, edge-to-edge setup & runtime permissions
+├── MainActivity.kt / PhantomVoiceApp.kt       # App entry, process-shared SettingsStore, edge-to-edge & permissions
 ├── bridge/                                    # Zero-Hook AudioPolicy dual-backend bridge & IPC
 │   ├── AudioBridgeHost.kt                     # Host manager: spawn, supervise & tear down Root/Shizuku child
 │   ├── AudioBridgeChildMain.kt                # Controlled child process (uid=1000 / uid=2000)
@@ -39,8 +39,8 @@ com.phantomvoice.app
 ├── service/                                   # Foreground orchestration, Live Updates & state hub
 │   ├── VoiceChangerService.kt                 # Primary FGS coordinating bridge, pipelines, overlays & call yield
 │   ├── LiveUpdateNotificationHelper.kt        # Android 16+ AOSP Live Updates (Promoted Ongoing / ProgressStyle)
-│   ├── PhantomRuntimeHub.kt                   # Unidirectional reactive RuntimeSnapshot hub
-│   └── StartPreflightGuard.kt                 # Preflight checks (apps, keys, Shizuku/Root, mic)
+│   ├── PhantomRuntimeHub.kt                   # Unidirectional reactive RuntimeSnapshot hub (+ withSettings projection)
+│   └── StartPreflightGuard.kt                 # Shared SSOT preflight checks (apps, keys, Shizuku/Root) for UI/Service/MCP
 ├── overlay/                                   # Dedicated WindowManager overlay layer
 │   ├── FloatingOverlayController.kt           # Three-layer decoupled wavy floating orb (+ optional expand SFX)
 │   ├── SubtitleOverlayController.kt           # Adaptive compact click-through bilingual subtitle bar
@@ -52,9 +52,11 @@ com.phantomvoice.app
 │   ├── PhantomMcpToolExecutor.kt              # 7 business tools with strict isolation checks
 │   ├── McpRuntimeHub.kt                       # MCP runtime snapshot
 │   └── McpEngineLaunchActivity.kt             # Controlled trampoline for background MCP engine start
-├── data/                                      # Persistence, voice presets & app whitelist
+├── data/                                      # Persistence, pure domain transitions, voice presets & whitelist
 │   ├── PhantomSettings.kt                     # Immutable kotlinx.serialization settings model
-│   ├── SettingsStore.kt                       # DataStore persistence & bounds sanitization
+│   ├── SettingsStore.kt                       # DataStore persistence & bounds sanitization (shared via PhantomVoiceApp)
+│   ├── SettingsTransitions.kt                 # Pure Kotlin SSOT state reducers (scene rules, anti-idle-burn, fallbacks)
+│   ├── JsonSafeExt.kt                         # Null-safe Android org.json string helpers (prevents literal "null")
 │   ├── DoubaoVoicePresets.kt                  # 69 built-in Doubao 3.0 voices & custom voice-cloning presets
 │   └── AppWhitelistProvider.kt                # Third-party app scanner, hard isolation & icon cache
 └── ui/                                        # Warm Minimalism Jetpack Compose UI
