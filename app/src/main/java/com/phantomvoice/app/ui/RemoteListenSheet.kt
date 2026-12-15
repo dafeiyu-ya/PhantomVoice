@@ -338,8 +338,9 @@ internal fun RemoteListenSheetOverlay(
                         )
                         Text(
                             text = when {
-                                !subtitleOverlayOn && remoteOn && dubbingOn -> "已关闭，仅听译文语音"
-                                !subtitleOverlayOn -> "已关闭，可在下方查看译文"
+                                !remoteOn -> "开启上方「听对方」后显示双语字幕"
+                                !subtitleOverlayOn && dubbingOn -> "已关闭，仅听译文语音"
+                                !subtitleOverlayOn -> "已关闭，点击重新开启"
                                 !hasOverlayPermission -> "需先授予悬浮窗权限才能显示"
                                 effectiveUnlocked -> "拖动字幕条调整，点锁定完成"
                                 else -> "屏幕显示对方双语字幕"
@@ -356,7 +357,7 @@ internal fun RemoteListenSheetOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (subtitleOverlayOn) {
+                        if (remoteOn && subtitleOverlayOn) {
                             val lockBg by animateColorAsState(
                                 targetValue = when {
                                     effectiveUnlocked -> TerracottaSoft
@@ -413,7 +414,7 @@ internal fun RemoteListenSheetOverlay(
                         }
 
                         Switch(
-                            checked = subtitleOverlayOn,
+                            checked = remoteOn && subtitleOverlayOn,
                             onCheckedChange = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onToggleSubtitleOverlay()

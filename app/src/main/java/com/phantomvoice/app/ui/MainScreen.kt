@@ -147,6 +147,7 @@ import com.phantomvoice.app.overlay.OverlayTextInputActivity
 import com.phantomvoice.app.service.EngineRunState
 import com.phantomvoice.app.service.RuntimeSnapshot
 import com.phantomvoice.app.service.StartBlockerAction
+import com.phantomvoice.app.service.StartBlockerSettingsSection
 import com.phantomvoice.app.translation.TranslationEngineType
 import com.phantomvoice.app.translation.TranslationLanguages
 import kotlinx.coroutines.delay
@@ -671,7 +672,13 @@ fun PhantomMainScreen(
                             viewModel.dismissStartBlocker()
                             when (action) {
                                 StartBlockerAction.GO_APPS -> switchTab(1)
-                                StartBlockerAction.GO_SETTINGS -> switchTab(2)
+                                StartBlockerAction.GO_SETTINGS -> when (activeBlocker.settingsSection) {
+                                    StartBlockerSettingsSection.DOUBAO_API ->
+                                        openSettingsSection(SettingsFocusTarget.DOUBAO_API)
+                                    StartBlockerSettingsSection.TRANSLATION_ENGINE ->
+                                        openSettingsSection(SettingsFocusTarget.TRANSLATION_ENGINE)
+                                    StartBlockerSettingsSection.NONE -> switchTab(2)
+                                }
                                 StartBlockerAction.OPEN_SHIZUKU -> {
                                     if (!viewModel.openShizukuApp()) {
                                         showTransientTip("无法打开 Shizuku，请手动启动")

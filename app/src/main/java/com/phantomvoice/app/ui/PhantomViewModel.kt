@@ -596,24 +596,25 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         return if (wantOn) HeadsetAudioGuard.TIP_MONITOR_OPENED else null
     }
 
-    /** 切换屏幕上是否显示听对方悬浮双语字幕条（关闭后可纯听译文或在本页查看译文）。 */
+    /**
+     * 切换屏幕上是否显示听对方悬浮双语字幕条（与悬浮球「字幕」按钮统一策略）：
+     * - 开启「翻译对方声音」时：仅独立开关悬浮字幕条，继续耳机播报译文；
+     * - 纯字幕模式下：关闭悬浮字幕时自动连同关闭「听对方」，避免后台继续识别翻译白耗额度。
+     */
     fun toggleRemoteSubtitleOverlay(): String? {
         val cur = settings.value
-        val wantOn = !cur.remoteSubtitleOverlayEnabled
+        val (nextListen, nextOverlay, nextLocked) = VoiceChangerService.resolveOrbSubtitleToggle(cur)
         updateSettings {
             it.copy(
-                remoteSubtitleOverlayEnabled = wantOn,
-                subtitleOverlayTouchLocked = if (!wantOn) true else it.subtitleOverlayTouchLocked,
+                remoteListenEnabled = nextListen,
+                remoteSubtitleOverlayEnabled = nextOverlay,
+                subtitleOverlayTouchLocked = nextLocked,
             )
         }
-        return if (!wantOn) {
-            if (cur.remoteListenEnabled && cur.remoteVoiceDubbingEnabled) {
-                "悬浮字幕已关闭，继续语音播报对方译文"
-            } else {
-                "悬浮字幕已关闭，可在「听对方」抽屉底部查看译文"
-            }
-        } else {
-            null
+        return when {
+            !nextListen && cur.remoteListenEnabled -> "已关闭「听对方」，停止下行识别避免消耗额度"
+            nextListen && !nextOverlay -> "悬浮字幕已关闭，继续语音播报对方译文"
+            else -> null
         }
     }
 

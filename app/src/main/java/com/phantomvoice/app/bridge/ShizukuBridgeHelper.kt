@@ -153,11 +153,11 @@ object ShizukuBridgeHelper {
         val shizukuUid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
         val appProcess = resolveAppProcessPath()
         val cmd: Array<String> = if (shizukuUid == 0) {
-            val inner = "env CLASSPATH=${quotePosixShellArg(apkPath)} ${quotePosixShellArg(appProcess)} /system/bin ${quotePosixShellArg(mainClass)}"
+            val inner = "exec env CLASSPATH=${quotePosixShellArg(apkPath)} ${quotePosixShellArg(appProcess)} /system/bin ${quotePosixShellArg(mainClass)}"
             arrayOf(
                 "sh",
                 "-c",
-                "if command -v su >/dev/null 2>&1; then exec su 2000 -c ${quotePosixShellArg(inner)}; else exec $inner; fi",
+                "if command -v su >/dev/null 2>&1; then exec su 2000 -c ${quotePosixShellArg(inner)}; else $inner; fi",
             )
         } else {
             arrayOf(

@@ -2142,4 +2142,43 @@ class PhantomVoiceUnitTest {
         assertTrue(afterStop.stagedHasClip)
         assertEquals(0, afterStop.stagedRecordingMs)
     }
+
+    @Test
+    fun startPreflightBlocksRecordSendTranslationWhenArkKeyMissingAndTargetsExactSection() {
+        val shizukuReady = com.phantomvoice.app.bridge.ShizukuStatus(
+            availability = com.phantomvoice.app.bridge.ShizukuAvailability.READY,
+            summary = "ready",
+        )
+        val missingDoubao = PhantomSettings(
+            sceneMode = SceneMode.RECORD_SEND,
+            voiceMode = VoiceMode.AI_CHANGE,
+            targetPackages = setOf("com.tencent.mm"),
+            doubaoAsr = com.phantomvoice.app.data.DoubaoEndpointConfig(apiKey = ""),
+            recordTranslateEnabled = false,
+            bridgeBackendMode = BridgeBackendMode.SHIZUKU,
+        )
+        val doubaoBlocker = StartPreflightGuard.evaluate(missingDoubao, shizukuReady, rootAvailable = true)
+        assertEquals(StartBlockerAction.GO_SETTINGS, doubaoBlocker?.primaryAction)
+        assertEquals(
+            com.phantomvoice.app.service.StartBlockerSettingsSection.DOUBAO_API,
+            doubaoBlocker?.settingsSection,
+        )
+
+        val missingRecordArk = missingDoubao.copy(
+            doubaoAsr = com.phantomvoice.app.data.DoubaoEndpointConfig(apiKey = "test-doubao-key"),
+            recordTranslateEnabled = true,
+            arkTranslation = ArkTranslationConfig(apiKey = ""),
+        )
+        val arkBlocker = StartPreflightGuard.evaluate(missingRecordArk, shizukuReady, rootAvailable = true)
+        assertEquals(StartBlockerAction.GO_SETTINGS, arkBlocker?.primaryAction)
+        assertEquals(
+            com.phantomvoice.app.service.StartBlockerSettingsSection.TRANSLATION_ENGINE,
+            arkBlocker?.settingsSection,
+        )
+
+        val configuredRecordArk = missingRecordArk.copy(
+            arkTranslation = ArkTranslationConfig(apiKey = "test-ark-key"),
+        )
+        assertNull(StartPreflightGuard.evaluate(configuredRecordArk, shizukuReady, rootAvailable = true))
+    }
 }

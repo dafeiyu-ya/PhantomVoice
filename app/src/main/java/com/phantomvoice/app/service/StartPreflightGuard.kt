@@ -18,11 +18,18 @@ enum class StartBlockerAction {
     OPEN_APP_SETTINGS,
 }
 
+enum class StartBlockerSettingsSection {
+    NONE,
+    DOUBAO_API,
+    TRANSLATION_ENGINE,
+}
+
 data class StartPreflightBlocker(
     val title: String,
     val message: String,
     val primaryLabel: String,
     val primaryAction: StartBlockerAction,
+    val settingsSection: StartBlockerSettingsSection = StartBlockerSettingsSection.NONE,
     val secondaryLabel: String = "知道了",
 )
 
@@ -51,6 +58,8 @@ object StartPreflightGuard {
             settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
         val usingArkTranslate = settings.sceneMode == SceneMode.TRANSLATE &&
             settings.translationEngine == TranslationEngineType.ARK_SEED_TRANSLATION
+        val usingRecordArkTranslate = settings.sceneMode == SceneMode.RECORD_SEND &&
+            settings.recordTranslateEnabled
         val needsRemoteTranslationKeys = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
         val needsRecordSendAiKeys = settings.sceneMode == SceneMode.RECORD_SEND && settings.voiceMode == VoiceMode.PASSTHROUGH
         if (settings.voiceMode == VoiceMode.AI_CHANGE || needsRemoteTranslationKeys || needsRecordSendAiKeys) {
@@ -61,23 +70,34 @@ object StartPreflightGuard {
             }
             if (!speechConfigured) {
                 val hint = if (usingStandaloneAst2) {
-                    "请先在「设置 → 豆包语音服务」或「同声传译 2.0」填写火山引擎 API Key 后再启动。"
+                    "请先在「设置 → 03 / 04」填写同声传译 2.0 密钥后再启动。"
                 } else {
-                    "请先在「设置 → 豆包语音服务」填写火山引擎 API Key 后再启动。"
+                    "请先在「设置 → 03 · 豆包语音服务」填写火山引擎 API Key 后再启动。"
                 }
                 return StartPreflightBlocker(
                     title = "尚未配置语音服务密钥",
                     message = hint,
                     primaryLabel = "前往设置",
                     primaryAction = StartBlockerAction.GO_SETTINGS,
+                    settingsSection = if (usingStandaloneAst2) {
+                        StartBlockerSettingsSection.TRANSLATION_ENGINE
+                    } else {
+                        StartBlockerSettingsSection.DOUBAO_API
+                    },
                 )
             }
-            if (usingArkTranslate && !settings.arkTranslation.isConfigured()) {
+            if ((usingArkTranslate || usingRecordArkTranslate) && !settings.arkTranslation.isConfigured()) {
+                val msg = if (usingRecordArkTranslate) {
+                    "当前已开启「录音发送 · 变声翻译」，请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key，或先关闭变声翻译后再启动。"
+                } else {
+                    "当前实时翻译使用「火山方舟」引擎，请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key，或切换为「同声传译 2.0」后再启动。"
+                }
                 return StartPreflightBlocker(
                     title = "尚未配置方舟翻译密钥",
-                    message = "当前实时翻译使用「火山方舟」引擎，请先在「设置 → 04 翻译引擎」填入火山方舟 API Key，或切换为「同声传译 2.0」后再启动。",
+                    message = msg,
                     primaryLabel = "前往设置",
                     primaryAction = StartBlockerAction.GO_SETTINGS,
+                    settingsSection = StartBlockerSettingsSection.TRANSLATION_ENGINE,
                 )
             }
         }
