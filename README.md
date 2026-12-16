@@ -90,7 +90,7 @@
 ## 开发者与技术文档
 
 - 想了解零 Hook 双后端音频桥、IPC 通道、双向实时翻译数据流、三层悬浮球架构与 MCP 安全边界，请阅读完整架构文档：**[ARCHITECTURE.md](./ARCHITECTURE.md)**。
-- 从源码构建（需 JDK 21 与 Android SDK，本地配置 `local.properties` 指定 `sdk.dir`）：
+- 从源码构建（需 **JDK 21**、**Gradle 9.x** 与 **Android SDK 37.2**，在项目根目录 `local.properties` 指定 `sdk.dir`；无签名 keystore 时可先构建 `:app:assembleDebug`）：
   ```bash
   gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
   ```

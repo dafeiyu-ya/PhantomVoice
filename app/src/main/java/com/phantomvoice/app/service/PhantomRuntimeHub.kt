@@ -93,15 +93,20 @@ object PhantomRuntimeHub {
     private val _appInForeground = MutableStateFlow(false)
     val appInForeground: StateFlow<Boolean> = _appInForeground.asStateFlow()
 
-    /** M06：按 requestToken 独立分槽的同进程受理回执表，杜绝 MCP 与文字浮卡并发覆盖单槽。 */
-    private val synthesizeWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    internal data class SynthesizeAck(
+        val accepted: Boolean,
+        val reqSeq: Long = 0L,
+    )
+
+    /** M06：按 requestToken 独立分槽的同进程受理回执表，携带精确分配的 reqSeq 杜绝异步投影竞态。 */
+    private val synthesizeWaiters = ConcurrentHashMap<String, CompletableDeferred<SynthesizeAck>>()
 
     fun setAppInForeground(foreground: Boolean) {
         _appInForeground.value = foreground
     }
 
-    internal fun registerSynthesizeWaiter(token: String): CompletableDeferred<Boolean> {
-        val d = CompletableDeferred<Boolean>()
+    internal fun registerSynthesizeWaiter(token: String): CompletableDeferred<SynthesizeAck> {
+        val d = CompletableDeferred<SynthesizeAck>()
         if (token.isNotBlank()) {
             // 若服务端回执已抢先到达，直接复用并移出该一次性已完成条目，避免被新建未完成 Deferred 覆盖
             val early = synthesizeWaiters.remove(token)
@@ -127,17 +132,18 @@ object PhantomRuntimeHub {
         }
     }
 
-    internal fun reportSynthesizeTokenResult(token: String, accepted: Boolean) {
+    internal fun reportSynthesizeTokenResult(token: String, accepted: Boolean, reqSeq: Long = 0L) {
         if (token.isBlank()) return
+        val ack = SynthesizeAck(accepted = accepted, reqSeq = if (accepted) reqSeq else 0L)
         val existing = synthesizeWaiters.remove(token)
         if (existing != null) {
-            existing.complete(accepted)
+            existing.complete(ack)
         } else {
             // 若派单方未预先登记或回执先到，仍保留一次性已完成条目供短时提取（上限防堆积）
             if (synthesizeWaiters.size >= 32) {
                 synthesizeWaiters.entries.removeIf { it.value.isCompleted }
             }
-            synthesizeWaiters[token] = CompletableDeferred(accepted)
+            synthesizeWaiters[token] = CompletableDeferred(ack)
         }
     }
 

@@ -438,7 +438,7 @@ class VolcLiveInterpret2Engine(
                     Log.i(TAG, "AST2_SESSION_STARTED mode=$effectiveMode $resolvedSource->$resolvedTarget")
 
                     val finishSent = CompletableDeferred<Unit>()
-                    var abortedByBackpressure = false
+                    val abortedByBackpressure = java.util.concurrent.atomic.AtomicBoolean(false)
                     val sendJob: Job = launch(Dispatchers.IO) {
                         val batch = ByteArrayOutputStream(CHUNK_BYTES_80MS * 2)
                         var canceled = false
@@ -449,7 +449,7 @@ class VolcLiveInterpret2Engine(
                                 batch.write(frame)
                                 if (batch.size() >= CHUNK_BYTES_80MS) {
                                     if (ws.queueSize() > MAX_WS_QUEUE_BYTES) {
-                                        abortedByBackpressure = true
+                                        abortedByBackpressure.set(true)
                                         skipFinish = true
                                         batch.reset()
                                         val err = IllegalStateException("同声传译 2.0 网络发送队列拥塞，请检查网络连接")
@@ -664,7 +664,7 @@ class VolcLiveInterpret2Engine(
                     } finally {
                         postFinishWatchdog.cancel()
                         sendJob.cancel()
-                        if (abortedByBackpressure) {
+                        if (abortedByBackpressure.get()) {
                             runCatching { ws.cancel() }
                         }
                     }

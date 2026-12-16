@@ -90,7 +90,7 @@
 ## Developers & Technical Docs
 
 - For the Zero-Hook dual-backend audio bridge, IPC protocol, bidirectional translation pipelines, three-layer floating orb internals, and MCP security model, see **[ARCHITECTURE_EN.md](./ARCHITECTURE_EN.md)**.
-- Build from source (requires JDK 21, Android SDK, and `sdk.dir` in `local.properties`):
+- Build from source (requires **JDK 21**, **Gradle 9.x**, and **Android SDK 37.2** with `sdk.dir` in `local.properties`; without a release keystore, use `:app:assembleDebug`):
   ```bash
   gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
   ```

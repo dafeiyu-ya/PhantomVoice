@@ -2938,4 +2938,125 @@ class CoreIntegrationAndSecurityTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun uplinkAst2PerSentenceSynthTokenSurvivesSentence1StartAndSynthesizeForSeqReturnsExactSeq() = runBlocking {
+        // 1. 同会话连续两句：Sentence 1 开播释放自身令牌时，绝不提前清掉正在等待语音的 Sentence 2 的 synthesizingActive
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                endpointSilenceMs = 300,
+                vadRmsThreshold = 300,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2"),
+            ),
+        )
+        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
+        val sentence1AudioInjected = CompletableDeferred<Unit>()
+        val sentence2SubtitleEmitted = CompletableDeferred<Unit>()
+        val allowSentence2Audio = CompletableDeferred<Unit>()
+        val sentence2AudioInjected = CompletableDeferred<Unit>()
+
+        val fakeAst2 = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                audioFrames16k.receive()
+                // Sentence 1：字幕 -> 音频（先入队） -> 句尾
+                onSourceSubtitle("第一句")
+                onTranslatedSubtitle("Sentence one")
+                onTranslatedAudio24k(ByteArray(9_600) { 1 })
+                onTranslatedAudioSentenceEnd()
+                // Sentence 2：立即收到译文字幕，但音频尚未到达
+                onSourceSubtitle("第二句")
+                onTranslatedSubtitle("Sentence two")
+                sentence2SubtitleEmitted.complete(Unit)
+                // 等待主测试校验完 Sentence 1 已开播且 synthesizingActive 仍为 true 后，再吐出 Sentence 2 音频
+                allowSentence2Audio.await()
+                onTranslatedAudio24k(ByteArray(9_600) { 2 })
+                onTranslatedAudioSentenceEnd()
+                for (ignored in audioFrames16k) { /* keep open */ }
+            }
+        }
+        val pipe = VoiceChangerPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = { chunk ->
+                if (chunk.isNotEmpty() && chunk[0] == 1.toByte()) {
+                    sentence1AudioInjected.complete(Unit)
+                } else if (chunk.isNotEmpty() && chunk[0] == 2.toByte()) {
+                    sentence2AudioInjected.complete(Unit)
+                }
+            },
+            onInject16k = {},
+            onClearQueue = {},
+            liveInterpret2Engine = fakeAst2,
+        )
+        val micCh = Channel<ByteArray>(capacity = 128)
+        pipe.start(micCh)
+        try {
+            repeat(5) { micCh.send(pcm16Frame(450)) }
+            withTimeout(2000L) {
+                sentence1AudioInjected.await()
+                sentence2SubtitleEmitted.await()
+            }
+            delay(80L)
+            assertTrue(
+                "Sentence 1 开播释放的是自身令牌，Sentence 2 等待音频期间 synthesizingActive 必须保持 true",
+                pipe.metrics.value.synthesizingActive,
+            )
+            allowSentence2Audio.complete(Unit)
+            withTimeout(2000L) { sentence2AudioInjected.await() }
+            delay(80L)
+            assertFalse(
+                "Sentence 2 开播后全部逐句令牌释放完毕，synthesizingActive 必须归零",
+                pipe.metrics.value.synthesizingActive,
+            )
+        } finally {
+            micCh.close()
+            pipe.stop()
+            scope.cancel()
+        }
+
+        // 2. synthesizeTextClipForSeq 正常受理返回严格递增正序号，空白文本拒绝返回 0L
+        val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val recSettings = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                doubaoAsr = DoubaoEndpointConfig(apiKey = "fake-key"),
+            ),
+        )
+        val recPipe = VoiceChangerPipeline(
+            scope = scope2,
+            settingsFlow = recSettings,
+            modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE),
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            ttsStreamOverride = { _, _, _, emit -> emit(ByteArray(4_800) { 3 }) },
+        )
+        try {
+            assertEquals("空白文本必须被拒绝并返回 0L", 0L, recPipe.synthesizeTextClipForSeq("   ", requestToken = "empty-tok"))
+            val seq1 = recPipe.synthesizeTextClipForSeq("第一条测试", requestToken = "seq-tok-1")
+            val seq2 = recPipe.synthesizeTextClipForSeq("第二条测试", requestToken = "seq-tok-2")
+            assertTrue("受理后必须返回正数序号", seq1 > 0L)
+            assertTrue("连续受理序号必须严格递增", seq2 > seq1)
+            assertEquals(seq2, recPipe.metrics.value.stagedRequestSeq)
+        } finally {
+            recPipe.stop()
+            scope2.cancel()
+        }
+    }
 }

@@ -394,19 +394,23 @@ class VoiceChangerService : Service() {
                 val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                 val reqToken = intent.getStringExtra(EXTRA_REQUEST_TOKEN).orEmpty()
                 val speakerOverride = intent.getStringExtra(EXTRA_SPEAKER_ID)
-                val accepted = if (text.isNotBlank() &&
+                val assignedSeq = if (text.isNotBlank() &&
                     settingsState.value.sceneMode == SceneMode.RECORD_SEND &&
                     modeState.value == VoiceMode.AI_CHANGE
                 ) {
-                    pipeline?.synthesizeTextClip(
+                    pipeline?.synthesizeTextClipForSeq(
                         text = text,
                         requestToken = reqToken,
                         speakerIdOverride = speakerOverride,
-                    ) == true
+                    ) ?: 0L
                 } else {
-                    false
+                    0L
                 }
-                PhantomRuntimeHub.reportSynthesizeTokenResult(reqToken, accepted)
+                PhantomRuntimeHub.reportSynthesizeTokenResult(
+                    token = reqToken,
+                    accepted = assignedSeq > 0L,
+                    reqSeq = assignedSeq,
+                )
                 return START_NOT_STICKY
             }
             ACTION_PREVIEW_STAGED -> {
@@ -503,7 +507,7 @@ class VoiceChangerService : Service() {
         settingsState.value = optimistic
         modeState.value = optimistic.voiceMode
         pendingOptimisticWrites++
-        val mySeq = ++optimisticWriteSeq
+        ++optimisticWriteSeq
         scope.launch {
             var saved = false
             try {
@@ -642,6 +646,7 @@ class VoiceChangerService : Service() {
             )
             cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
         }
+        clearStaleRemoteErrorAfterManualChange()
     }
 
     private fun selectRemoteTargetLang(code: String) {
@@ -652,6 +657,16 @@ class VoiceChangerService : Service() {
                 cur.translationEngine,
             )
             cur.copy(remoteSourceLang = nextSource, remoteTargetLang = nextTarget)
+        }
+        clearStaleRemoteErrorAfterManualChange()
+    }
+
+    private fun clearStaleRemoteErrorAfterManualChange() {
+        if (PhantomRuntimeHub.snapshot.value.remoteLastError.isNotBlank()) {
+            PhantomRuntimeHub.update { it.copy(remoteLastError = "") }
+            val snap = PhantomRuntimeHub.snapshot.value
+            overlayController?.render(snap)
+            subtitleOverlayController?.update(snap)
         }
     }
 

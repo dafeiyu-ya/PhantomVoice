@@ -690,12 +690,12 @@ class OverlayTextInputActivity : ComponentActivity() {
         }
         // 统一 1.5s 回执生命周期：即使浮卡被提前关闭也能清掉匹配草稿；若 1.2s 后才迟到受理且浮卡未发起新提交，直接收起避免重复合成
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
-            val accepted = try {
+            val ack = try {
                 withTimeoutOrNull(1_500L) { waiter.await() }
             } finally {
                 PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             }
-            if (accepted == true) {
+            if (ack?.accepted == true) {
                 val isCurrentOrClosed = isFinishing || isDestroyed || dismissing || activeSubmitToken == reqToken
                 if (savedDraft == rawText && isCurrentOrClosed) {
                     savedDraft = ""
@@ -708,7 +708,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         }
         submitJob?.cancel()
         submitJob = lifecycleScope.launch {
-            val accepted: Boolean? = withTimeoutOrNull(1_200L) { waiter.await() }
+            val accepted: Boolean? = withTimeoutOrNull(1_200L) { waiter.await() }?.accepted
             if (activeSubmitToken != reqToken) return@launch
             submitting = false
             if (!isFinishing && !isDestroyed) {

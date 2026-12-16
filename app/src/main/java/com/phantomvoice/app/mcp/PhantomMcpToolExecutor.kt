@@ -795,24 +795,29 @@ class PhantomMcpToolExecutor(
                             isError = true,
                         )
                     }
-                    if (dispatchWaiter.isCompleted && runCatching { dispatchWaiter.await() }.getOrNull() == false) {
-                        val err = liveSnap.metrics.lastError.trim()
-                        return McpToolCallResult(
-                            text = if (err.isNotBlank()) "合成指令被引擎拒绝：$err" else "合成指令被引擎拒绝（可能已停止或场景已切换），请先确认引擎处于录音发送模式。",
-                            isError = true,
-                        )
-                    }
-                    val p = liveSnap.metrics
-                    // C01：仅按本次专属 requestToken 精准认领服务分配的序号，绝不误认用户并发发起的手动录音序号
-                    if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq) {
-                        if (p.stagedRequestToken == reqToken) {
-                            assignedReqSeq = p.stagedRequestSeq
-                        } else if (dispatchWaiter.isCompleted && runCatching { dispatchWaiter.await() }.getOrNull() == true) {
+                    val ack = if (dispatchWaiter.isCompleted) runCatching { dispatchWaiter.await() }.getOrNull() else null
+                    if (ack != null) {
+                        if (!ack.accepted) {
+                            val err = liveSnap.metrics.lastError.trim()
                             return McpToolCallResult(
-                                text = "语音条合成失败：已被更新的语音条请求替代。",
+                                text = if (err.isNotBlank()) "合成指令被引擎拒绝：$err" else "合成指令被引擎拒绝（可能已停止或场景已切换），请先确认引擎处于录音发送模式。",
                                 isError = true,
                             )
                         }
+                        if (assignedReqSeq == 0L && ack.reqSeq > 0L) {
+                            assignedReqSeq = ack.reqSeq
+                        }
+                    }
+                    val p = liveSnap.metrics
+                    // C01：优先采用回执携带的精确 reqSeq，其次按专属 requestToken 认领；仅当快照序号严格大于本请求序号时才判被替代
+                    if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq && p.stagedRequestToken == reqToken) {
+                        assignedReqSeq = p.stagedRequestSeq
+                    }
+                    if (assignedReqSeq > 0L && p.stagedRequestSeq > assignedReqSeq && p.stagedRequestToken != reqToken) {
+                        return McpToolCallResult(
+                            text = "语音条合成失败：已被更新的语音条请求替代。",
+                            isError = true,
+                        )
                     }
                     if (assignedReqSeq > 0L && p.stagedSettledSeq >= assignedReqSeq && p.stagedRequestSeq >= assignedReqSeq) {
                         val isFreshReady = p.stagedRequestSeq == assignedReqSeq &&

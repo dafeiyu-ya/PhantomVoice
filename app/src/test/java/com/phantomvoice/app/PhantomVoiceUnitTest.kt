@@ -1807,13 +1807,17 @@ class PhantomVoiceUnitTest {
             writer.closeGracefully(100L)
         }
 
-        // M06：PhantomRuntimeHub 独立分槽回执不互相覆盖
+        // M06：PhantomRuntimeHub 独立分槽回执不互相覆盖且精确透传 reqSeq
         val waiterA = com.phantomvoice.app.service.PhantomRuntimeHub.registerSynthesizeWaiter("tok-A")
         val waiterB = com.phantomvoice.app.service.PhantomRuntimeHub.registerSynthesizeWaiter("tok-B")
-        com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult("tok-A", true)
+        com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult("tok-A", true, reqSeq = 42L)
         com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult("tok-B", false)
-        assertTrue(waiterA.await())
-        assertFalse(waiterB.await())
+        val ackA = waiterA.await()
+        val ackB = waiterB.await()
+        assertTrue(ackA.accepted)
+        assertEquals(42L, ackA.reqSeq)
+        assertFalse(ackB.accepted)
+        assertEquals(0L, ackB.reqSeq)
     }
 
     @Test
@@ -2596,11 +2600,12 @@ class PhantomVoiceUnitTest {
     @Test
     fun phantomRuntimeHubRegisterSynthesizeWaiterReusesEarlyReceipt() {
         val token = "early-receipt-token-${System.nanoTime()}"
-        com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult(token, accepted = true)
+        com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult(token, accepted = true, reqSeq = 9L)
         val deferred = com.phantomvoice.app.service.PhantomRuntimeHub.registerSynthesizeWaiter(token)
         assertTrue("早到的回执必须被 registerSynthesizeWaiter 直接复用而非覆写", deferred.isCompleted)
         val result = kotlinx.coroutines.runBlocking { deferred.await() }
-        assertTrue(result)
+        assertTrue(result.accepted)
+        assertEquals(9L, result.reqSeq)
         com.phantomvoice.app.service.PhantomRuntimeHub.clearSynthesizeWaiter(token)
     }
 

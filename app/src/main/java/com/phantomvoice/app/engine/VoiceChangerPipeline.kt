@@ -199,6 +199,7 @@ class VoiceChangerPipeline(
     private val highestCommittedTurnSeq = AtomicLong(0L)
     private val highestSubtitleTurnSeq = AtomicLong(0L)
     private val lastSubtitleSourceTurnSeq = AtomicLong(0L)
+    private val synthCountLock = Any()
     private val activeTtsSynthCount = AtomicInteger(0)
     private val turnOrderLock = Any()
     private var lastTurnDone: CountDownLatch? = null
@@ -336,16 +337,38 @@ class VoiceChangerPipeline(
         }
     }
 
+    /** 原子校验当前代次并认领一次合成态计数，彻底消除跨 configEpoch 的 TOCTOU 泄漏。 */
+    private fun claimSynthesizingForEpoch(epoch: Long): Boolean = synchronized(synthCountLock) {
+        if (epoch != configEpoch.get()) return false
+        activeTtsSynthCount.incrementAndGet()
+        _metrics.update { it.copy(synthesizingActive = true) }
+        true
+    }
+
+    /** 原子校验当前代次并释放一次合成态计数；归零时同步清零 synthesizingActive。 */
+    private fun releaseSynthesizingForEpoch(epoch: Long) {
+        synchronized(synthCountLock) {
+            if (epoch != configEpoch.get()) return
+            val rem = activeTtsSynthCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+            if (rem == 0) {
+                _metrics.update { it.copy(synthesizingActive = false) }
+            }
+        }
+    }
+
     private fun invalidateLiveEpoch(
         clearStagedTransient: Boolean,
         prewarmIfNeeded: Boolean,
         disarmStagedAutoSend: Boolean = false,
     ) {
-        configEpoch.incrementAndGet()
+        synchronized(synthCountLock) {
+            configEpoch.incrementAndGet()
+            activeTtsSynthCount.set(0)
+            _metrics.update { it.copy(synthesizingActive = false) }
+        }
         highestCommittedTurnSeq.set(0L)
         highestSubtitleTurnSeq.set(0L)
         lastSubtitleSourceTurnSeq.set(0L)
-        activeTtsSynthCount.set(0)
         synchronized(turnOrderLock) {
             lastTurnDone?.countDown()
             lastTurnDone = null
@@ -546,18 +569,14 @@ class VoiceChangerPipeline(
                     continue
                 }
 
+                val synthClaimed = claimSynthesizingForEpoch(item.epoch)
+                if (!synthClaimed) continue
                 val synthFlagReleased = java.util.concurrent.atomic.AtomicBoolean(false)
                 fun releaseSynthActive() {
                     if (synthFlagReleased.compareAndSet(false, true)) {
-                        if (item.epoch != configEpoch.get()) return
-                        val rem = activeTtsSynthCount.updateAndGet { (it - 1).coerceAtLeast(0) }
-                        if (rem == 0) {
-                            _metrics.update { it.copy(synthesizingActive = false) }
-                        }
+                        releaseSynthesizingForEpoch(item.epoch)
                     }
                 }
-                activeTtsSynthCount.incrementAndGet()
-                _metrics.update { it.copy(synthesizingActive = true) }
 
                 val streamTurn = StreamingSpeechTurn(
                     text = speakText,
@@ -1328,14 +1347,24 @@ class VoiceChangerPipeline(
         text: String,
         requestToken: String = "",
         speakerIdOverride: String? = null,
-    ): Boolean {
+    ): Boolean = synthesizeTextClipForSeq(text, requestToken, speakerIdOverride) > 0L
+
+    /**
+     * 文字直转语音条并返回实际分配的严格递增请求序号（拒绝时返回 `0L`），
+     * 供服务回执精确传递给 MCP，彻底消除同步回执与异步 Hub 投影间的序号竞态。
+     */
+    fun synthesizeTextClipForSeq(
+        text: String,
+        requestToken: String = "",
+        speakerIdOverride: String? = null,
+    ): Long {
         val normToken = requestToken.trim()
         // 接受替换意图即先同步解除旧语音条 READY 自动发送态并原子认领严格递增代次，杜绝校验早退或启动窗口内误发旧稿（修复 A01）
         val reqSeq = disarmAndClaimStagedSeq(normToken)
         val cleaned = text.trim()
         if (cleaned.isEmpty()) {
             settleStagedFailure(reqSeq, "请输入要合成的文字")
-            return false
+            return 0L
         }
         val baseSettings = settingsFlow.value
         val normSpeaker = speakerIdOverride?.trim()?.takeIf { it.isNotEmpty() }
@@ -1343,18 +1372,18 @@ class VoiceChangerPipeline(
         val ttsConfig = effectiveSettings.effectiveTtsConfig()
         if (!ttsConfig.isConfigured() && ttsStreamOverride == null) {
             settleStagedFailure(reqSeq, "请先在「设置 → 豆包语音服务」填入火山引擎 API Key")
-            return false
+            return 0L
         }
         if (effectiveSettings.recordTranslateEnabled &&
             !effectiveSettings.arkTranslation.isConfigured() &&
             translationEngine is VolcArkTranslationEngine
         ) {
             settleStagedFailure(reqSeq, "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key")
-            return false
+            return 0L
         }
         val synthJob: Job
         synchronized(stagedLock) {
-            if (activeStagedOwnerSeq != reqSeq) return false
+            if (activeStagedOwnerSeq != reqSeq) return 0L
             _metrics.update {
                 it.copy(
                     stagedState = StagedClipState.SYNTHESIZING,
@@ -1375,7 +1404,7 @@ class VoiceChangerPipeline(
             stagedJob = synthJob
         }
         synthJob.start()
-        return true
+        return reqSeq
     }
 
     /** 仅在本地耳机/扬声器平滑试听当前缓存好的变声片段，不向目标 App 灌入（仅 READY/DONE 允许试听，防录制/灌入串音或合成中错播旧稿）。 */
@@ -2133,22 +2162,23 @@ class VoiceChangerPipeline(
                 var currentAstTurn: StreamingSpeechTurn? = null
                 var currentAstBytes = 0
                 var orderAwaited = false
-                val astSynthHolding = java.util.concurrent.atomic.AtomicBoolean(false)
-                fun claimAstSynthActive() {
-                    if (turnEpoch != configEpoch.get()) return
-                    if (astSynthHolding.compareAndSet(false, true)) {
-                        activeTtsSynthCount.incrementAndGet()
-                        _metrics.update { it.copy(synthesizingActive = true) }
-                    }
-                }
-                fun releaseAstSynthActive() {
-                    if (astSynthHolding.compareAndSet(true, false)) {
-                        if (turnEpoch != configEpoch.get()) return
-                        val rem = activeTtsSynthCount.updateAndGet { (it - 1).coerceAtLeast(0) }
-                        if (rem == 0) {
-                            _metrics.update { it.copy(synthesizingActive = false) }
+                // Per-sentence 独立释放令牌：同会话连续说多句时，前句入队即移交所有权给 StreamingSpeechTurn，
+                // 绝不会因为共享单布尔位导致第 1 句开播提前清掉第 2 句的「正在生成语音…」态。
+                var pendingAstSentenceRelease: (() -> Unit)? = null
+                fun claimAstSentenceSynth() {
+                    if (pendingAstSentenceRelease != null) return
+                    if (!claimSynthesizingForEpoch(turnEpoch)) return
+                    val released = java.util.concurrent.atomic.AtomicBoolean(false)
+                    pendingAstSentenceRelease = {
+                        if (released.compareAndSet(false, true)) {
+                            releaseSynthesizingForEpoch(turnEpoch)
                         }
                     }
+                }
+                fun releasePendingAstSentenceSynth() {
+                    val pending = pendingAstSentenceRelease
+                    pendingAstSentenceRelease = null
+                    pending?.invoke()
                 }
                 fun ensureAudioOrderReady(): Boolean {
                     if (!orderAwaited) {
@@ -2218,7 +2248,7 @@ class VoiceChangerPipeline(
                                 firstTranslatedAt = System.currentTimeMillis()
                             }
                             if (currentAstTurn == null && modeFlow.value == VoiceMode.AI_CHANGE) {
-                                claimAstSynthActive()
+                                claimAstSentenceSynth()
                             }
                             val anchor = if (turnSeq == latestAst2TurnSeq.get()) ast2SentenceAnchorMs else startedAt
                             _metrics.update {
@@ -2232,7 +2262,7 @@ class VoiceChangerPipeline(
                         onTranslatedAudio24k = { chunk24k ->
                             if (turnEpoch != configEpoch.get() || chunk24k.isEmpty()) return@runSession
                             if (!ensureAudioOrderReady()) {
-                                releaseAstSynthActive()
+                                releasePendingAstSentenceSynth()
                                 return@runSession
                             }
                             if (modeFlow.value == VoiceMode.AI_CHANGE &&
@@ -2241,29 +2271,32 @@ class VoiceChangerPipeline(
                                 val remainingCap = (MAX_LIVE_SENTENCE_PCM_BYTES - currentAstBytes).coerceAtLeast(0)
                                 if (remainingCap > 0) {
                                     val slice = if (chunk24k.size <= remainingCap) chunk24k else chunk24k.copyOf(remainingCap)
-                                    val turn = currentAstTurn ?: StreamingSpeechTurn(
-                                        text = latestTranslated.ifBlank { _metrics.value.liveSubtitle },
-                                        // 每回合独立记录说话停顿时刻，防止多回合并发时被后句时间戳覆写失真
-                                        enqueuedAtMs = turnLastSpeechMs.get().coerceAtLeast(startedAt),
-                                        epoch = turnEpoch,
-                                        prebufferBytes = LIVE_FEED_CHUNK_BYTES,
-                                        turnSeq = turnSeq,
-                                        onPlaybackStarted = ::releaseAstSynthActive,
-                                    ).also {
-                                        currentAstTurn = it
-                                        enqueueSpeechTurn(speechQueue, it)
+                                    val turn = currentAstTurn ?: run {
+                                        val transferredRelease = pendingAstSentenceRelease.also {
+                                            pendingAstSentenceRelease = null
+                                        } ?: {}
+                                        StreamingSpeechTurn(
+                                            text = latestTranslated.ifBlank { _metrics.value.liveSubtitle },
+                                            // 每回合独立记录说话停顿时刻，防止多回合并发时被后句时间戳覆写失真
+                                            enqueuedAtMs = turnLastSpeechMs.get().coerceAtLeast(startedAt),
+                                            epoch = turnEpoch,
+                                            prebufferBytes = LIVE_FEED_CHUNK_BYTES,
+                                            turnSeq = turnSeq,
+                                            onPlaybackStarted = transferredRelease,
+                                        ).also {
+                                            currentAstTurn = it
+                                            enqueueSpeechTurn(speechQueue, it)
+                                        }
                                     }
                                     currentAstBytes += slice.size
                                     turn.chunks.trySend(slice)
                                 }
                             } else {
-                                releaseAstSynthActive()
+                                releasePendingAstSentenceSynth()
                             }
                         },
                         onTranslatedAudioSentenceEnd = {
-                            if (currentAstTurn == null) {
-                                releaseAstSynthActive()
-                            }
+                            releasePendingAstSentenceSynth()
                             currentAstTurn?.chunks?.close()
                             currentAstTurn = null
                             currentAstBytes = 0
@@ -2306,9 +2339,7 @@ class VoiceChangerPipeline(
                     if (activeAst2LastSpeechMsRef === turnLastSpeechMs) {
                         activeAst2LastSpeechMsRef = null
                     }
-                    if (currentAstTurn == null) {
-                        releaseAstSynthActive()
-                    }
+                    releasePendingAstSentenceSynth()
                     myTurnDone.countDown()
                     jobRef?.let { activeAsrJobs.remove(it) }
                     currentAstTurn?.chunks?.close()
@@ -2548,8 +2579,11 @@ class VoiceChangerPipeline(
 
     fun stop() {
         startGeneration.incrementAndGet()
-        configEpoch.incrementAndGet()
-        activeTtsSynthCount.set(0)
+        synchronized(synthCountLock) {
+            configEpoch.incrementAndGet()
+            activeTtsSynthCount.set(0)
+            _metrics.update { it.copy(synthesizingActive = false) }
+        }
         activeAst2LastSpeechMsRef = null
         controlObserverJob?.cancel()
         controlObserverJob = null
