@@ -61,6 +61,8 @@ class McpServerService : Service() {
     private var stopJob: Job? = null
     @Volatile
     private var startGeneration: Long = 0L
+    @Volatile
+    private var latestStartId: Int = -1
 
     override fun onCreate() {
         super.onCreate()
@@ -70,6 +72,7 @@ class McpServerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         if (intent?.action == ACTION_STOP) {
             val stopGen = ++startGeneration
             synchronized(serverLock) {
@@ -96,12 +99,14 @@ class McpServerService : Service() {
 
         if (intent?.action == ACTION_REFRESH_KEEP_ALIVE) {
             if (!foregroundActive || stopping) {
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
+            val curGen = startGeneration
             scope.launch {
+                if (curGen != startGeneration || stopping) return@launch
                 val cur = settingsStore.current()
-                updateOverlayKeepAliveAnchor(cur.mcpOverlayKeepAlive)
+                updateOverlayKeepAliveAnchor(cur.mcpOverlayKeepAlive, expectedStartGen = curGen)
             }
             return START_STICKY
         }
@@ -160,6 +165,10 @@ class McpServerService : Service() {
     private suspend fun applySettingsSnapshot(settings: PhantomSettings, expectedStartGen: Long) {
         if (stopping || expectedStartGen != startGeneration) return
         if (!settings.mcpServerEnabled) {
+            // 二次核验最新持久化状态，避免快速「关→开」时滞后回流的旧 false 误杀刚重启的新服务
+            val latestPersisted = runCatching { settingsStore.current() }.getOrNull()
+            if (stopping || expectedStartGen != startGeneration) return
+            if (latestPersisted != null && latestPersisted.mcpServerEnabled) return
             stopServerAndSelf(expectedStartGen)
             return
         }
@@ -170,17 +179,19 @@ class McpServerService : Service() {
             }
             generated
         }
+        if (stopping || expectedStartGen != startGeneration) return
         latestToken = token
-        ensureHttpServerBound(settings.mcpServerPort)
-        updateOverlayKeepAliveAnchor(settings.mcpOverlayKeepAlive)
+        ensureHttpServerBound(settings.mcpServerPort, expectedStartGen = expectedStartGen)
+        updateOverlayKeepAliveAnchor(settings.mcpOverlayKeepAlive, expectedStartGen = expectedStartGen)
     }
 
     /**
      * 可选防冻结保活锚点：挂载 1×1 px 全透明不可触摸悬浮窗，
      * 令 ColorOS Hans 墓碑识别为 `importance=floatWindow` 而永不冻结 127.0.0.1 端口。
      */
-    private fun updateOverlayKeepAliveAnchor(enabled: Boolean) {
+    private fun updateOverlayKeepAliveAnchor(enabled: Boolean, expectedStartGen: Long) {
         mainHandler.post {
+            if (stopping || expectedStartGen != startGeneration) return@post
             val shouldAttach = enabled && activeServer != null && Settings.canDrawOverlays(applicationContext)
             if (shouldAttach) {
                 if (keepAliveAnchor != null) {
@@ -229,9 +240,9 @@ class McpServerService : Service() {
         runCatching { wm.removeViewImmediate(anchor) }
     }
 
-    private fun ensureHttpServerBound(port: Int) {
+    private fun ensureHttpServerBound(port: Int, expectedStartGen: Long) {
         synchronized(serverLock) {
-            if (stopping) return
+            if (stopping || expectedStartGen != startGeneration) return
             if (activeServer != null && activePort == port) {
                 McpRuntimeHub.update { it.copy(running = true, port = port, lastError = "") }
                 updateNotification(port, "127.0.0.1:$port/mcp · 供本地 AI 助手联动")
@@ -250,7 +261,7 @@ class McpServerService : Service() {
             val server = LocalMcpHttpServer(port = port, router = router)
             try {
                 server.start()
-                if (stopping) {
+                if (stopping || expectedStartGen != startGeneration) {
                     runCatching { server.close() }
                     return
                 }
@@ -317,22 +328,23 @@ class McpServerService : Service() {
             s
         }
         runCatching { toClose?.close() }
-        val shouldFinalize = synchronized(serverLock) {
-            expectedStartGen == startGeneration && stopping
-        }
-        if (shouldFinalize) {
-            mainHandler.post {
-                val stillStopping = synchronized(serverLock) {
-                    expectedStartGen == startGeneration && stopping
-                }
-                if (stillStopping) {
-                    removeOverlayKeepAliveAnchorOnMain()
+        // 全部生命周期收尾切回主线程与 onStartCommand 天然串行，配合 startId 杜绝并发新启动被旧停服误杀
+        val stopTargetStartId = latestStartId
+        mainHandler.post {
+            val stillStopping = synchronized(serverLock) {
+                expectedStartGen == startGeneration && stopping
+            }
+            if (stillStopping) {
+                removeOverlayKeepAliveAnchorOnMain()
+                McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                cancelNotification()
+                if (stopTargetStartId >= 0) {
+                    stopSelf(stopTargetStartId)
+                } else {
+                    stopSelf()
                 }
             }
-            McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            cancelNotification()
-            stopSelf()
         }
     }
 

@@ -144,6 +144,9 @@ class VoiceChangerService : Service() {
     private val remoteCaptureDesiredFlow = MutableStateFlow(false)
 
     private var stopGeneration: Int = 0
+    private var pendingOptimisticWrites: Int = 0
+    private var deferredCollectedSettings: PhantomSettings? = null
+    private var lastCollectedWantRemoteCapture: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -192,65 +195,14 @@ class VoiceChangerService : Service() {
         registerHeadsetProtection()
 
         scope.launch {
-            // 独立记录上一次已提交处理的下行捕获态，杜绝悬浮球乐观预写 settingsState.value 掩盖边沿跳变（绕过 M01/M03）
-            var lastCollectedWantRemoteCapture = false
             settingsStore.settingsFlow.collectLatest { rawSettings ->
-                val prev = settingsState.value
-                // 录音发送模式下严禁原声透传：无论冷启还是切换，一律自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
-                val settings = SettingsTransitions.enforceRecordSendVoiceMode(rawSettings)
-                if (settings !== rawSettings) {
-                    scope.launch {
-                        settingsStore.update { cur -> SettingsTransitions.enforceRecordSendVoiceMode(cur) }
-                    }
+                if (pendingOptimisticWrites > 0) {
+                    // 高频连点期间抑制中间态写盘回流，避免将内存最新乐观态回弹为旧态并误触 Mix 2 重建
+                    deferredCollectedSettings = rawSettings
+                    return@collectLatest
                 }
-                settingsState.value = settings
-                modeState.value = settings.voiceMode
-                PhantomRuntimeHub.update { it.withSettings(settings) }
-                val wantRemoteCapture = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
-                val prevWantRemoteCapture = lastCollectedWantRemoteCapture
-                lastCollectedWantRemoteCapture = wantRemoteCapture
-                dispatchRemoteCaptureEnabled(wantRemoteCapture)
-                if (!wantRemoteCapture && prevWantRemoteCapture) {
-                    // M01：关闭听对方或切离实时翻译时同步失效下行在途回合与播报缓冲
-                    remotePipeline?.onListenConfigChanged(false)
-                }
-                val latestSnap = PhantomRuntimeHub.snapshot.value
-                overlayController?.render(latestSnap)
-                subtitleOverlayController?.update(latestSnap)
-                updateNotification()
-
-                if (bridgeHost != null && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
-                    syncFloatingOverlayVisibility()
-                }
-                // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，350ms 防抖合并后平滑重启音频桥
-                val wantTracks = settings.effectiveRemoteCaptureTracks()
-                val wantMuteOriginal = HeadsetAudioGuard.shouldMuteOriginalRemote(settings, lastHeadsetConnected)
-                // M03：纯字幕建轨失败后（remoteCaptureReady==false），重新打开「听对方」时强制重建 Mix 2 自愈
-                val needRebuildUnreadyMix2 = wantRemoteCapture && !prevWantRemoteCapture &&
-                    !latestSnap.telemetry.remoteCaptureReady
-                if (bridgeHost != null && !yieldedForCall &&
-                    (settings.targetPackages != activeTargetSignature ||
-                        settings.bridgeBackendMode != activeBackendMode)
-                ) {
-                    delay(350)
-                    val latestAfterDelay = settingsState.value
-                    if (bridgeHost != null && !yieldedForCall &&
-                        (latestAfterDelay.targetPackages != activeTargetSignature ||
-                            latestAfterDelay.bridgeBackendMode != activeBackendMode)
-                    ) {
-                        launchBridgeAndPipeline(latestAfterDelay)
-                    }
-                } else if (bridgeHost != null && !yieldedForCall &&
-                    ((wantRemoteCapture && wantTracks != activeRemoteCaptureTracks) ||
-                        wantMuteOriginal != activeMuteOriginalRemote ||
-                        needRebuildUnreadyMix2)
-                ) {
-                    // 2) 仅下行拾音轨或「翻译对方声音」/切场景静音原声状态变化：原地热更新独立 Mix 2，零触碰 Mix 1 上行虚拟麦（通话中零打断！）
-                    scheduleRemotePolicyReconfig(
-                        delayMs = if (wantMuteOriginal != activeMuteOriginalRemote || needRebuildUnreadyMix2) 0L else 250L,
-                        force = needRebuildUnreadyMix2,
-                    )
-                }
+                deferredCollectedSettings = null
+                applyCollectedSettings(rawSettings)
             }
         }
 
@@ -261,6 +213,65 @@ class VoiceChangerService : Service() {
                     syncFloatingOverlayVisibility()
                 }
             }
+        }
+    }
+
+    private suspend fun applyCollectedSettings(rawSettings: PhantomSettings) {
+        val prev = settingsState.value
+        // 录音发送模式下严禁原声透传：无论冷启还是切换，一律自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
+        val settings = SettingsTransitions.enforceRecordSendVoiceMode(rawSettings)
+        if (settings !== rawSettings) {
+            scope.launch {
+                settingsStore.update { cur -> SettingsTransitions.enforceRecordSendVoiceMode(cur) }
+            }
+        }
+        settingsState.value = settings
+        modeState.value = settings.voiceMode
+        PhantomRuntimeHub.update { it.withSettings(settings) }
+        val wantRemoteCapture = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
+        val prevWantRemoteCapture = lastCollectedWantRemoteCapture
+        lastCollectedWantRemoteCapture = wantRemoteCapture
+        dispatchRemoteCaptureEnabled(wantRemoteCapture)
+        if (!wantRemoteCapture && prevWantRemoteCapture) {
+            // M01：关闭听对方或切离实时翻译时同步失效下行在途回合与播报缓冲
+            remotePipeline?.onListenConfigChanged(false)
+        }
+        val latestSnap = PhantomRuntimeHub.snapshot.value
+        overlayController?.render(latestSnap)
+        subtitleOverlayController?.update(latestSnap)
+        updateNotification()
+
+        if (bridgeHost != null && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
+            syncFloatingOverlayVisibility()
+        }
+        // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，350ms 防抖合并后平滑重启音频桥
+        val wantTracks = settings.effectiveRemoteCaptureTracks()
+        val wantMuteOriginal = HeadsetAudioGuard.shouldMuteOriginalRemote(settings, lastHeadsetConnected)
+        // M03：纯字幕建轨失败后（remoteCaptureReady==false），重新打开「听对方」时强制重建 Mix 2 自愈
+        val needRebuildUnreadyMix2 = wantRemoteCapture && !prevWantRemoteCapture &&
+            !latestSnap.telemetry.remoteCaptureReady
+        if (bridgeHost != null && !yieldedForCall &&
+            (settings.targetPackages != activeTargetSignature ||
+                settings.bridgeBackendMode != activeBackendMode)
+        ) {
+            delay(350)
+            val latestAfterDelay = settingsState.value
+            if (bridgeHost != null && !yieldedForCall &&
+                (latestAfterDelay.targetPackages != activeTargetSignature ||
+                    latestAfterDelay.bridgeBackendMode != activeBackendMode)
+            ) {
+                launchBridgeAndPipeline(latestAfterDelay)
+            }
+        } else if (bridgeHost != null && !yieldedForCall &&
+            ((wantRemoteCapture && wantTracks != activeRemoteCaptureTracks) ||
+                wantMuteOriginal != activeMuteOriginalRemote ||
+                needRebuildUnreadyMix2)
+        ) {
+            // 2) 仅下行拾音轨或「翻译对方声音」/切场景静音原声状态变化：原地热更新独立 Mix 2，零触碰 Mix 1 上行虚拟麦（通话中零打断！）
+            scheduleRemotePolicyReconfig(
+                delayMs = if (wantMuteOriginal != activeMuteOriginalRemote || needRebuildUnreadyMix2) 0L else 250L,
+                force = needRebuildUnreadyMix2,
+            )
         }
     }
 
@@ -450,8 +461,27 @@ class VoiceChangerService : Service() {
         val optimistic = transform(settingsState.value)
         settingsState.value = optimistic
         modeState.value = optimistic.voiceMode
+        pendingOptimisticWrites++
         scope.launch {
-            settingsStore.update(transform)
+            var saved = false
+            try {
+                saved = settingsStore.update(transform)
+            } finally {
+                pendingOptimisticWrites = (pendingOptimisticWrites - 1).coerceAtLeast(0)
+                if (pendingOptimisticWrites == 0) {
+                    val deferred = deferredCollectedSettings
+                    deferredCollectedSettings = null
+                    if (!saved) {
+                        // 磁盘损坏拒写时回滚内存乐观态，避免与 Mix 2 产生状态分裂
+                        val persisted = runCatching { settingsStore.current() }.getOrNull()
+                        if (persisted != null) {
+                            applyCollectedSettings(persisted)
+                        }
+                    } else if (deferred != null) {
+                        applyCollectedSettings(deferred)
+                    }
+                }
+            }
         }
         PhantomRuntimeHub.update { it.withSettings(optimistic) }
         if (syncRemoteCapture) {
@@ -506,19 +536,18 @@ class VoiceChangerService : Service() {
     }
 
     private fun toggleSubtitleTouchLocked() {
-        val cur = settingsState.value
-        if (!cur.remoteListenEnabled || !cur.remoteSubtitleOverlayEnabled) {
-            // 未开启听对方或未开启悬浮字幕时长按「字幕」：自动开启并直接进入拖动解锁态，绝不静默篡改隐藏态锁状态
-            applyOptimisticSetting(refreshSubtitle = true, syncRemoteCapture = true) { latest ->
+        applyOptimisticSetting(refreshSubtitle = true, syncRemoteCapture = true) { latest ->
+            if (!latest.remoteListenEnabled || !latest.remoteSubtitleOverlayEnabled) {
+                // 未开启听对方或未开启悬浮字幕时长按「字幕」：原子开启并直接进入拖动解锁态，绝不篡改隐藏态锁状态
                 latest.copy(
                     remoteListenEnabled = true,
                     remoteSubtitleOverlayEnabled = true,
                     subtitleOverlayTouchLocked = false,
                 )
+            } else {
+                latest.copy(subtitleOverlayTouchLocked = !latest.subtitleOverlayTouchLocked)
             }
-            return
         }
-        setSubtitleTouchLocked(!cur.subtitleOverlayTouchLocked)
     }
 
     private fun setSubtitleTouchLocked(locked: Boolean) {
@@ -1481,7 +1510,11 @@ class VoiceChangerService : Service() {
             yieldedForCall = false
             PhantomRuntimeHub.update { snap ->
                 snap.copy(
+                    remoteListeningActive = false,
+                    remoteSourceSubtitle = "",
+                    remoteTranslatedSubtitle = "",
                     telemetry = BridgeTelemetry(),
+                    metrics = PipelineMetrics(),
                 )
             }
         }
@@ -1542,28 +1575,9 @@ class VoiceChangerService : Service() {
                     RuntimeSnapshot(
                         runState = EngineRunState.STOPPED,
                         teardownPending = tearingDown,
-                        sceneMode = settingsState.value.sceneMode,
-                        mode = settingsState.value.voiceMode,
-                        speakerId = settingsState.value.speakerId,
-                        customVoices = settingsState.value.customVoices,
-                        translationEngine = settingsState.value.translationEngine,
-                        liveInterpret2PreserveTimbre = !settingsState.value.liveInterpret2.denoise,
-                        translationSourceLang = settingsState.value.translationSourceLang,
-                        translationTargetLang = settingsState.value.translationTargetLang,
-                        recordTranslateEnabled = settingsState.value.recordTranslateEnabled,
-                        recordTargetLang = settingsState.value.recordTargetLang,
-                        remoteSourceLang = settingsState.value.remoteSourceLang,
-                        remoteTargetLang = settingsState.value.remoteTargetLang,
-                        remoteListenEnabled = settingsState.value.remoteListenEnabled,
-                        remoteVoiceDubbingEnabled = settingsState.value.remoteVoiceDubbingEnabled,
-                        remoteSubtitleOverlayEnabled = settingsState.value.remoteSubtitleOverlayEnabled,
-                        subtitleOverlayTouchLocked = settingsState.value.subtitleOverlayTouchLocked,
-                        overlayEdgeGravityEnabled = settingsState.value.overlayEdgeGravityEnabled,
-                        overlayTapSoundEnabled = settingsState.value.overlayTapSoundEnabled,
                         headsetConnected = currentHeadset,
-                        bridgeBackendMode = settingsState.value.bridgeBackendMode,
                         statusMessage = if (tearingDown) "正在注销通道并停止…" else "已停止（AudioPolicy 已注销）",
-                    )
+                    ).withSettings(settingsState.value, includeBridgeBackend = true)
                 }
             }
         }

@@ -48,9 +48,13 @@ class LocalMcpHttpServer(
 
     fun start() {
         val loopback = InetAddress.getByName("127.0.0.1")
-        val ss = ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(loopback, port), 16)
+        val ss = ServerSocket()
+        try {
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress(loopback, port), 16)
+        } catch (t: Throwable) {
+            runCatching { ss.close() }
+            throw t
         }
         serverSocket = ss
         acceptJob = scope.launch {
@@ -146,6 +150,8 @@ class LocalMcpHttpServer(
 
             val response = try {
                 router.handle(req)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 McpHttpResponse(
                     statusCode = 500,
@@ -169,7 +175,8 @@ class LocalMcpHttpServer(
         val headers = LinkedHashMap<String, String>()
         var headerCount = 0
         while (true) {
-            val line = readAsciiLine(input) ?: break
+            // 未收到头尾空行即遇连接 EOF 说明客户端半途断开，直接中止而不按完整请求路由执行
+            val line = readAsciiLine(input) ?: return null
             if (line.isEmpty()) break
             headerCount++
             if (headerCount > MAX_HEADERS) throw PayloadTooLargeException("Too many headers")

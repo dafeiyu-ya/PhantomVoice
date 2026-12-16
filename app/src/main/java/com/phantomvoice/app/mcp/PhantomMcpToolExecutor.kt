@@ -489,6 +489,12 @@ class PhantomMcpToolExecutor(
             if (text.isEmpty()) {
                 return McpToolCallResult(text = "请提供要试听的 text 文本内容。", isError = true)
             }
+            if (text.length > MAX_VOICE_TEXT_LENGTH) {
+                return McpToolCallResult(
+                    text = "试听文本超出上限（当前 ${text.length} 字，最多 $MAX_VOICE_TEXT_LENGTH 字），请精简后重试。",
+                    isError = true,
+                )
+            }
             val settings = settingsStore.current()
             val targetSpeakerId = if (requestedVoice.isNotEmpty()) {
                 resolveVoice(requestedVoice, settings.customVoices)?.id
@@ -638,6 +644,12 @@ class PhantomMcpToolExecutor(
         if (text.isEmpty()) {
             return McpToolCallResult(text = "请提供要合成的 text 文本内容。", isError = true)
         }
+        if (text.length > MAX_VOICE_TEXT_LENGTH) {
+            return McpToolCallResult(
+                text = "合成文本超出上限（当前 ${text.length} 字，最多 $MAX_VOICE_TEXT_LENGTH 字），请分段或精简后重试。",
+                isError = true,
+            )
+        }
         if (!running && !previewLocally) {
             return McpToolCallResult(
                 text = "变声引擎当前未启动，无法缓存待灌入语音条。请先调用 start_voice_changer（可设 scene_mode=record_send）后再合成，或传 preview_locally=true 仅在本机播报。",
@@ -692,7 +704,9 @@ class PhantomMcpToolExecutor(
         // 若引擎正在运行：切到「录音发送」并等待目标音色/场景同步到位后再合成，防止竞态复用旧音色或误判旧缓存
         if (running) {
             if (settings.sceneMode != SceneMode.RECORD_SEND) {
-                val sceneSaved = settingsStore.update { it.copy(sceneMode = SceneMode.RECORD_SEND) }
+                val sceneSaved = settingsStore.update { cur ->
+                    SettingsTransitions.applySceneMode(cur, SceneMode.RECORD_SEND)
+                }
                 if (!sceneSaved) {
                     return McpToolCallResult(
                         text = "切入「录音发送」配置保存失败：本地配置文件异常，请先在设置页恢复后重试。",
@@ -1329,7 +1343,14 @@ class PhantomMcpToolExecutor(
                 remoteDubbing = if (hasRemoteDubbingArg) nextRemoteDubbing else null,
                 remoteSubtitleOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else null,
             )
-            HeadsetAudioGuard.sanitizeSettings(withRemoteListen, headsetConnected = headsetConnected)
+            // 运行中修改音色/语种等无关参数时不按瞬时耳机态强行清洗，避免击穿 VoiceChangerService 的 800ms 蓝牙切轨防抖
+            val runStateNow = PhantomRuntimeHub.snapshot.value.runState
+            val engineIdle = runStateNow == EngineRunState.STOPPED || runStateNow == EngineRunState.ERROR
+            if (engineIdle || hasEarMonitorArg || hasRemoteDubbingArg) {
+                HeadsetAudioGuard.sanitizeSettings(withRemoteListen, headsetConnected = headsetConnected)
+            } else {
+                withRemoteListen
+            }
         }
 
         val summary = buildString {
@@ -1349,6 +1370,8 @@ class PhantomMcpToolExecutor(
     companion object {
         private const val START_WAIT_TIMEOUT_MS = 8_500L
         private const val SYNTHESIZE_WAIT_TIMEOUT_MS = 22_000L
+        /** 与悬浮文字合成浮卡保持一致的单次文本长度上限，防 AI Agent 误传超长文本触发高额计费。 */
+        private const val MAX_VOICE_TEXT_LENGTH = 1500
 
         /** 按精确 ID → 精确名称 → 模糊匹配解析豆包 3.0 音色（含自定义 3.0 音色）。 */
         fun resolveVoice(

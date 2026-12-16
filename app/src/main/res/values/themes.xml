@@ -23,4 +23,15 @@
         <item name="android:colorControlActivated">#C85A32</item>
         <item name="android:textColorHighlight">#4DC85A32</item>
     </style>
+
+    <!-- 后台 MCP 启动透明跳板专用主题：完全无背景压暗与动画，避免用户当前应用闪暗 -->
+    <style name="Theme.PhantomVoice.TransparentTrampoline" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

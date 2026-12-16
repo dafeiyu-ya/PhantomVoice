@@ -229,7 +229,7 @@ class LocalMonitorPlayer(
                 if (runCatching { track.playState != AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(true)) break
                 val wantComm = runCatching { isCommunicationMode() }.getOrDefault(false)
                 if (trackForCommunication != wantComm) {
-                    return -1
+                    return WRITE_MODE_SWITCH
                 }
                 val nowMs = System.currentTimeMillis()
                 if (zeroWriteStartMs == 0L) {
@@ -485,16 +485,23 @@ class LocalMonitorPlayer(
                             writeInterruptible(track, leadSilence, leadWritten, item.generation)
                         }
                         var audioWriteFailed = false
+                        var audioModeSwitched = false
                         var totalAudioWritten = firstWritten
                         if (firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
                             val remRes = writeInterruptible(track, stereo48k, firstWritten, item.generation)
                             if (remRes > 0) {
                                 totalAudioWritten += remRes
+                            } else if (remRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
+                                audioModeSwitched = true
                             } else if (remRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
                                 audioWriteFailed = true
                             }
                         }
-                        if (audioWriteFailed) {
+                        if (audioModeSwitched) {
+                            releaseTrack(expectedGen = myGen)
+                            playing = false
+                            isPlaying.set(false)
+                        } else if (audioWriteFailed) {
                             releaseTrack(expectedGen = myGen)
                             playing = false
                             isPlaying.set(false)
@@ -506,6 +513,10 @@ class LocalMonitorPlayer(
                         val writeRes = writeInterruptible(track, stereo48k, 0, item.generation)
                         if (writeRes > 0) {
                             runCatching { onPlaybackSuccess() }
+                        } else if (writeRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
+                            releaseTrack(expectedGen = myGen)
+                            playing = false
+                            isPlaying.set(false)
                         } else if (writeRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
                             releaseTrack(expectedGen = myGen)
                             playing = false
@@ -705,6 +716,8 @@ class LocalMonitorPlayer(
     companion object {
         // 24kHz 单声道 16-bit PCM = 48,000 bytes/s
         private const val WRITE_STALL_TIMEOUT_MS = 600L
+        /** 通话态切换（MODE_IN_COMMUNICATION 变化）主动退出写循环并静默重建音轨的专用哨兵码，绝不当作致命写入故障上报。 */
+        private const val WRITE_MODE_SWITCH = Int.MIN_VALUE + 1
         private const val ROUTE_CONFIRM_DELAY_MS = 100L
         private const val ERROR_CALLBACK_COOLDOWN_MS = 1_000L
         private const val PCM_24K_BYTES_PER_SEC = 24_000 * 2

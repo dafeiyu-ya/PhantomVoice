@@ -243,6 +243,8 @@ class McpProtocolRouter(
 
         val callResult = try {
             executor.execute(toolName, args)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             McpToolCallResult(
                 text = "工具执行异常：${t.message ?: t.javaClass.simpleName}",

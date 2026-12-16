@@ -103,8 +103,18 @@ object PhantomRuntimeHub {
     internal fun registerSynthesizeWaiter(token: String): CompletableDeferred<Boolean> {
         val d = CompletableDeferred<Boolean>()
         if (token.isNotBlank()) {
+            // 若服务端回执已抢先到达，直接复用并移出该一次性已完成条目，避免被新建未完成 Deferred 覆盖
+            val early = synthesizeWaiters.remove(token)
+            if (early != null && early.isCompleted) {
+                return early
+            }
             if (synthesizeWaiters.size >= 32) {
                 synthesizeWaiters.entries.removeIf { it.value.isCompleted }
+            }
+            val raced = synthesizeWaiters.putIfAbsent(token, d)
+            if (raced != null && raced.isCompleted) {
+                synthesizeWaiters.remove(token, raced)
+                return raced
             }
             synthesizeWaiters[token] = d
         }

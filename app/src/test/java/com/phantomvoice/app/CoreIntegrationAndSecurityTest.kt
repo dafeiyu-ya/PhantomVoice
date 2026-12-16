@@ -2485,4 +2485,39 @@ class CoreIntegrationAndSecurityTest {
             runCatching { server.close() }
         }
     }
+
+    @Test
+    fun localMcpHttpServerAbortsIncompleteHeaderEofWithoutRoutingRequest() {
+        val executed = AtomicBoolean(false)
+        val router = McpProtocolRouter(
+            serverVersion = "2.4.5-test",
+            bearerTokenProvider = { "secret-token-123456" },
+            executor = object : McpToolExecutor {
+                override suspend fun execute(name: String, arguments: JSONObject): McpToolCallResult {
+                    executed.set(true)
+                    return McpToolCallResult(text = "ok")
+                }
+            },
+        )
+        val server = LocalMcpHttpServer(port = 0, router = router)
+        server.start()
+        val client = Socket("127.0.0.1", server.boundPort)
+        try {
+            client.soTimeout = 2_000
+            // 故意不发 Header 结束空行 \r\n 即半关闭输出流（EOF）
+            client.getOutputStream().write(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\n"
+                    .toByteArray(Charsets.ISO_8859_1),
+            )
+            client.getOutputStream().flush()
+            client.shutdownOutput()
+
+            val respByte = client.getInputStream().read()
+            assertEquals("未完整发送 Header 空行即断开时，服务端必须直接中止连接不返回 200", -1, respByte)
+            assertFalse(executed.get())
+        } finally {
+            runCatching { client.close() }
+            runCatching { server.close() }
+        }
+    }
 }

@@ -703,15 +703,21 @@ object DoubaoStreamingClients {
                 val postFinalTimedOut = AtomicBoolean(false)
                 val postFinalWatchdog = CompletableDeferred<Unit>()
 
-                // 零滞后实时发包：每帧立即送出，通道关闭时发送空尾包标明 isFinal=true，消除额外 20ms 滞后
+                // 零滞后实时发包：每帧立即送出；若服务端已主动关闭则平滑停止发包，让主接收循环消费真实业务错误码
                 val sender = launch {
+                    var connectionAlive = true
                     for (chunk in audioFrames) {
                         if (chunk.isNotEmpty()) {
-                            socket.sendBinary(DoubaoAsrCodec.audio(chunk, isFinal = false))
+                            if (!socket.trySendBinary(DoubaoAsrCodec.audio(chunk, isFinal = false))) {
+                                connectionAlive = false
+                                break
+                            }
                         }
                     }
-                    runCatching {
-                        socket.sendBinary(DoubaoAsrCodec.audio(ByteArray(0), isFinal = true))
+                    if (connectionAlive) {
+                        runCatching {
+                            socket.trySendBinary(DoubaoAsrCodec.audio(ByteArray(0), isFinal = true))
+                        }
                     }
                     postFinalWatchdog.complete(Unit)
                 }

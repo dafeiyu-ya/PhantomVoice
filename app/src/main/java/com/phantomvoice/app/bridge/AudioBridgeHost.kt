@@ -105,7 +105,7 @@ class AudioBridgeHost private constructor(
         policyRev: Long = 0L,
     ): Boolean {
         if (closed.get()) return false
-        val sanitized = remoteCaptureUsages.distinct().ifEmpty { DownlinkAudioTrack.DEFAULT_USAGES }
+        val sanitized = DownlinkAudioTrack.sanitizeUsages(remoteCaptureUsages)
         return outboundWriter.enqueueRemotePolicy(sanitized, muteOriginalRemote, policyRev)
     }
 

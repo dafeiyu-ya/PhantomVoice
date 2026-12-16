@@ -205,8 +205,11 @@ class RemoteTranslationPipeline(
         }
     }
 
+    private val startGeneration = AtomicLong(0L)
+
     fun start(remoteFrames: ReceiveChannel<ByteArray>) {
         stop()
+        val myStartGen = startGeneration.incrementAndGet()
         remoteTtsPool.reopen()
         remotePlayer.reopen()
         val ttsCh = Channel<RemoteTtsTask>(capacity = 4)
@@ -489,7 +492,9 @@ class RemoteTranslationPipeline(
                     }
                 }
             } finally {
-                abortActiveTurn()
+                if (startGeneration.get() == myStartGen) {
+                    abortActiveTurn()
+                }
             }
         }
     }
@@ -923,6 +928,7 @@ class RemoteTranslationPipeline(
     }
 
     fun stop() {
+        startGeneration.incrementAndGet()
         lastRemoteSpeechAtMs = 0L
         prewarmJob?.cancel()
         prewarmJob = null

@@ -59,6 +59,22 @@ object AudioBridgeChildMain {
     private const val MIC_CHUNK_BYTES = 640 // 20ms @ 16kHz MONO PCM16
     // 环形缓冲上限 8 秒（配合宿主节流推送，足以支持任意时长语音条且无溢出）
     private const val RING_CAPACITY_SHORTS = INJECT_RATE_HZ * INJECT_CHANNELS * 8
+    private val ALLOWED_REMOTE_USAGES = setOf(
+        AudioAttributes.USAGE_VOICE_COMMUNICATION,
+        AudioAttributes.USAGE_MEDIA,
+        AudioAttributes.USAGE_GAME,
+        AudioAttributes.USAGE_UNKNOWN,
+    )
+    private val DEFAULT_REMOTE_USAGES = listOf(
+        AudioAttributes.USAGE_VOICE_COMMUNICATION,
+        AudioAttributes.USAGE_MEDIA,
+        AudioAttributes.USAGE_UNKNOWN,
+    )
+
+    private fun sanitizeRemoteUsages(rawUsages: Collection<Int>): List<Int> {
+        val valid = rawUsages.filter { it in ALLOWED_REMOTE_USAGES }.distinct()
+        return valid.ifEmpty { DEFAULT_REMOTE_USAGES }
+    }
 
     @Suppress("DEPRECATION")
     @JvmStatic
@@ -119,31 +135,17 @@ object AudioBridgeChildMain {
                 throw IllegalArgumentException("No valid whitelisted target UIDs")
             }
 
-            val allowedUsages = setOf(
-                AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                AudioAttributes.USAGE_MEDIA,
-                AudioAttributes.USAGE_GAME,
-                AudioAttributes.USAGE_UNKNOWN,
-            )
             val parsedUsages = LinkedHashSet<Int>()
             val usagesArr = cfg.optJSONArray("remoteCaptureUsages")
             if (usagesArr != null) {
                 for (i in 0 until usagesArr.length()) {
                     val u = usagesArr.optInt(i, -1)
-                    if (u in allowedUsages) {
+                    if (u in ALLOWED_REMOTE_USAGES) {
                         parsedUsages.add(u)
                     }
                 }
             }
-            val remoteCaptureUsages = if (parsedUsages.isNotEmpty()) {
-                parsedUsages.toList()
-            } else {
-                listOf(
-                    AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                    AudioAttributes.USAGE_MEDIA,
-                    AudioAttributes.USAGE_UNKNOWN,
-                )
-            }
+            val remoteCaptureUsages = sanitizeRemoteUsages(parsedUsages)
 
             val muteOriginalRemote = cfg.optBoolean("muteOriginalRemote", false)
 
@@ -402,13 +404,7 @@ object AudioBridgeChildMain {
             if (expectedGeneration != null && remoteRecGeneration.get() != expectedGeneration) {
                 return
             }
-            val sanitizedUsages = usages.distinct().ifEmpty {
-                listOf(
-                    AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                    AudioAttributes.USAGE_MEDIA,
-                    AudioAttributes.USAGE_UNKNOWN,
-                )
-            }
+            val sanitizedUsages = sanitizeRemoteUsages(usages)
             if (expectedGeneration == null) {
                 // 宿主主动重配：先在锁外递增代次并唤醒可能阻塞在 READ_BLOCKING 的旧 AudioRecord，杜绝与 remoteCaptureThread 死锁
                 val oldRecToStop = remoteRecordRef.get()
@@ -1089,7 +1085,7 @@ object AudioBridgeChildMain {
                                 if (usagesArr != null) {
                                     for (i in 0 until usagesArr.length()) {
                                         val u = usagesArr.optInt(i, -1)
-                                        if (u >= 0) add(u)
+                                        if (u in ALLOWED_REMOTE_USAGES) add(u)
                                     }
                                 }
                             }

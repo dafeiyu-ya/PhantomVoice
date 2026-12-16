@@ -134,6 +134,8 @@ class FloatingOverlayController(
     // Z=3：永恒固定尺寸的 5 瓣呼吸波浪圆球主窗
     private var orbRoot: FrameLayout? = null
     private var fadingOutOrbRoot: FrameLayout? = null
+    private var fadingOutOrbFallback: Runnable? = null
+    private var fadingOutOrbOnHidden: (() -> Unit)? = null
     private var orbParams: WindowManager.LayoutParams? = null
     private var orbView: WavyOrbView? = null
     private var dockPeekView: EdgeDockPeekView? = null
@@ -394,7 +396,7 @@ class FloatingOverlayController(
 
     @Suppress("ClickableViewAccessibility")
     fun show() {
-        cleanupFadingOutOrb()
+        cleanupFadingOutOrb(invokePendingCallback = false)
         if (orbRoot != null) return
         if (!Settings.canDrawOverlays(context)) return
 
@@ -437,7 +439,7 @@ class FloatingOverlayController(
         }
         val badge = TextView(context).apply {
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.2f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1393,7 +1395,7 @@ class FloatingOverlayController(
         val primaryBtn = TextView(context).apply {
             text = "开始预录"
             setTextColor(PAPER_WHITE.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
             maxLines = 1
@@ -1413,7 +1415,7 @@ class FloatingOverlayController(
         val secondaryBtn = TextView(context).apply {
             text = "重录"
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             gravity = Gravity.CENTER
             background = roundedBg(PAPER_LINEN.toColorInt(), dp(12f))
             setPadding(dp(9f).toInt(), dp(5f).toInt(), dp(9f).toInt(), dp(5f).toInt())
@@ -1433,7 +1435,7 @@ class FloatingOverlayController(
         val textBtn = TextView(context).apply {
             text = "文字"
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             background = roundedBg(PAPER_LINEN.toColorInt(), dp(12f))
@@ -1497,7 +1499,7 @@ class FloatingOverlayController(
             hapticTick(12L)
             toggleDrawer(OrbDrawerMode.LANGUAGE)
         }.apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.6f)
             setPadding(dp(1.5f).toInt(), dp(2f).toInt(), dp(1.5f).toInt(), dp(2f).toInt())
             visibility = View.GONE
         }
@@ -1506,7 +1508,7 @@ class FloatingOverlayController(
             hapticTick(12L)
             onToggleRemoteListen()
         }.apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.6f)
             setPadding(dp(1.5f).toInt(), dp(2f).toInt(), dp(1.5f).toInt(), dp(2f).toInt())
             visibility = View.GONE
             setOnLongClickListener {
@@ -1558,7 +1560,7 @@ class FloatingOverlayController(
         voiceLink = TextView(context).apply {
             text = "音色"
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.2f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             isSingleLine = true
@@ -1572,7 +1574,7 @@ class FloatingOverlayController(
         voiceArrowLink = TextView(context).apply {
             text = " ▾"
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             isSingleLine = true
             setPadding(0, dp(2f).toInt(), dp(2f).toInt(), dp(2f).toInt())
         }
@@ -1663,7 +1665,7 @@ class FloatingOverlayController(
         orbCategories.forEach { (cat, shortLabel) ->
             val btn = TextView(context).apply {
                 text = shortLabel
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
                 gravity = Gravity.CENTER
                 setPadding(dp(2f).toInt(), dp(3.5f).toInt(), dp(2f).toInt(), dp(3.5f).toInt())
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1724,7 +1726,7 @@ class FloatingOverlayController(
         langTabRowView = langTabRow
         val outTab = TextView(context).apply {
             text = "我说"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             gravity = Gravity.CENTER
             setPadding(dp(2f).toInt(), dp(3.5f).toInt(), dp(2f).toInt(), dp(3.5f).toInt())
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1738,7 +1740,7 @@ class FloatingOverlayController(
         }
         val remoteTab = TextView(context).apply {
             text = "听对方"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             gravity = Gravity.CENTER
             setPadding(dp(2f).toInt(), dp(3.5f).toInt(), dp(2f).toInt(), dp(3.5f).toInt())
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1767,7 +1769,7 @@ class FloatingOverlayController(
         val pairTv = TextView(context).apply {
             text = "中文 → 英语"
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1779,7 +1781,7 @@ class FloatingOverlayController(
         val actionPill = TextView(context).apply {
             text = "⇄ 互换"
             setTextColor(TERRACOTTA.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.8f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             background = roundedBg(TERRACOTTA_SOFT.toColorInt(), dp(8f))
             setPadding(dp(7f).toInt(), dp(3f).toInt(), dp(7f).toInt(), dp(3f).toInt())
@@ -1864,7 +1866,7 @@ class FloatingOverlayController(
         val tv = TextView(context).apply {
             text = label
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.6f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.6f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -1993,7 +1995,7 @@ class FloatingOverlayController(
             val emptyTv = TextView(context).apply {
                 text = "暂无自定义音色，去主页添加"
                 setTextColor(INK_FAINT.toColorInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
                 gravity = Gravity.CENTER
                 setPadding(dp(8f).toInt(), dp(22f).toInt(), dp(8f).toInt(), dp(22f).toInt())
             }
@@ -2437,10 +2439,12 @@ class FloatingOverlayController(
         morphYTarget = 0f
 
         if (oRoot == null) {
+            cleanupFadingOutOrb(invokePendingCallback = true)
             onHidden?.invoke()
             return
         }
         if (!animated) {
+            cleanupFadingOutOrb(invokePendingCallback = true)
             runCatching { wm.removeViewImmediate(oRoot) }
             onHidden?.invoke()
             return
@@ -2449,19 +2453,27 @@ class FloatingOverlayController(
             oParams.flags = oParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             runCatching { wm.updateViewLayout(oRoot, oParams) }
         }
-        cleanupFadingOutOrb()
+        cleanupFadingOutOrb(invokePendingCallback = true)
         fadingOutOrbRoot = oRoot
+        fadingOutOrbOnHidden = onHidden
         var finished = false
         val finish = {
             if (!finished) {
                 finished = true
-                if (fadingOutOrbRoot === oRoot) {
+                val pendingCb = if (fadingOutOrbRoot === oRoot) {
                     fadingOutOrbRoot = null
+                    fadingOutOrbFallback?.let { mainHandler.removeCallbacks(it) }
+                    fadingOutOrbFallback = null
+                    fadingOutOrbOnHidden.also { fadingOutOrbOnHidden = null }
+                } else {
+                    null
                 }
                 runCatching { wm.removeViewImmediate(oRoot) }
-                onHidden?.invoke()
+                pendingCb?.invoke()
             }
         }
+        val fallbackRunnable = Runnable { finish() }
+        fadingOutOrbFallback = fallbackRunnable
         oRoot.animate()
             .alpha(0f)
             .scaleX(0.86f)
@@ -2469,14 +2481,23 @@ class FloatingOverlayController(
             .setDuration(140L)
             .withEndAction { finish() }
             .start()
-        mainHandler.postDelayed({ finish() }, 180L)
+        mainHandler.postDelayed(fallbackRunnable, 180L)
     }
 
-    private fun cleanupFadingOutOrb() {
-        val old = fadingOutOrbRoot ?: return
+    private fun cleanupFadingOutOrb(invokePendingCallback: Boolean = false) {
+        fadingOutOrbFallback?.let { mainHandler.removeCallbacks(it) }
+        fadingOutOrbFallback = null
+        val pendingCb = fadingOutOrbOnHidden
+        fadingOutOrbOnHidden = null
+        val old = fadingOutOrbRoot
         fadingOutOrbRoot = null
-        old.animate().cancel()
-        runCatching { wm.removeViewImmediate(old) }
+        if (old != null) {
+            old.animate().cancel()
+            runCatching { wm.removeViewImmediate(old) }
+        }
+        if (invokePendingCallback) {
+            pendingCb?.invoke()
+        }
     }
 
     private fun buildVoiceRow(id: String, name: String, tag: String): VoiceRowHolder {
@@ -2508,7 +2529,7 @@ class FloatingOverlayController(
         val nameTv = TextView(context).apply {
             text = name
             setTextColor(INK_MAIN.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -2517,7 +2538,7 @@ class FloatingOverlayController(
         val tagTv = TextView(context).apply {
             text = tag
             setTextColor(INK_FAINT.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             maxLines = 1
         }
 
@@ -2626,7 +2647,7 @@ class FloatingOverlayController(
     private fun makeSegItem(label: String, onClick: () -> Unit): TextView =
         TextView(context).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
             gravity = Gravity.CENTER
             setPadding(dp(4f).toInt(), dp(5f).toInt(), dp(4f).toInt(), dp(5f).toInt())
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -2645,7 +2666,7 @@ class FloatingOverlayController(
         TextView(context).apply {
             text = label
             setTextColor(colorHex.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -2667,7 +2688,7 @@ class FloatingOverlayController(
         TextView(context).apply {
             text = "·"
             setTextColor(HAIRLINE.toColorInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
             setPadding(dp(1f).toInt(), 0, dp(1f).toInt(), 0)
         }
 
@@ -2699,19 +2720,22 @@ class FloatingOverlayController(
             pendingPlayTapSound = false
             lastTapStreamId = 0
             pool.setOnLoadCompleteListener { sp, sampleId, status ->
-                if (sp !== tapSoundPool || sampleId != tapSoundId) return@setOnLoadCompleteListener
-                if (status == 0) {
-                    tapSoundLoaded = true
-                    if (pendingPlayTapSound) {
-                        pendingPlayTapSound = false
-                        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                        val ringerNormal = am == null || am.ringerMode == AudioManager.RINGER_MODE_NORMAL
-                        if (tapSoundEnabled && expanded && ringerNormal) {
-                            playLoadedTapSound(sp, sampleId)
+                // SoundPool 回调运行在音频工作线程：全部切回主线程访问状态字段与 release/play，杜绝跨线程竞态
+                mainHandler.post {
+                    if (sp !== tapSoundPool || sampleId != tapSoundId) return@post
+                    if (status == 0) {
+                        tapSoundLoaded = true
+                        if (pendingPlayTapSound) {
+                            pendingPlayTapSound = false
+                            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                            val ringerNormal = am == null || am.ringerMode == AudioManager.RINGER_MODE_NORMAL
+                            if (tapSoundEnabled && expanded && ringerNormal) {
+                                playLoadedTapSound(sp, sampleId)
+                            }
                         }
+                    } else {
+                        releaseTapSoundPool()
                     }
-                } else {
-                    releaseTapSoundPool()
                 }
             }
             tapSoundId = pool.load(context, R.raw.orb_tap_sfx, 1)

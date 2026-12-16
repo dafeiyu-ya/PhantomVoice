@@ -132,10 +132,33 @@ class DoubaoWebSocket(request: Request) : Closeable {
     suspend fun awaitReady(timeoutMs: Long = 15_000L) = withTimeout(timeoutMs) { ready.await() }
 
     fun sendBinary(bytes: ByteArray) {
-        val ok = ws.send(bytes.toByteString())
-        if (!ok || ws.queueSize() > 512 * 1024) {
+        if (ws.queueSize() > 512 * 1024) {
             throw DoubaoApiException("SEND_BACKPRESSURE", "网络上传拥塞，请检查网络连接")
         }
+        val ok = ws.send(bytes.toByteString())
+        if (!ok) {
+            throw DoubaoApiException("SEND_CLOSED", "豆包语音连接已关闭")
+        }
+        if (ws.queueSize() > 512 * 1024) {
+            throw DoubaoApiException("SEND_BACKPRESSURE", "网络上传拥塞，请检查网络连接")
+        }
+    }
+
+    /**
+     * 流式音频发包：仅当真实写队列积压超过 512KB 时抛 [SEND_BACKPRESSURE]；
+     * 若底层连接已被服务端主动关闭（`ws.send == false`），返回 `false` 供发送协程优雅退出，
+     * 避免抢先取消接收循环并掩盖服务端下发的真实业务错误码帧。
+     */
+    fun trySendBinary(bytes: ByteArray): Boolean {
+        if (ws.queueSize() > 512 * 1024) {
+            throw DoubaoApiException("SEND_BACKPRESSURE", "网络上传拥塞，请检查网络连接")
+        }
+        val ok = ws.send(bytes.toByteString())
+        if (!ok) return false
+        if (ws.queueSize() > 512 * 1024) {
+            throw DoubaoApiException("SEND_BACKPRESSURE", "网络上传拥塞，请检查网络连接")
+        }
+        return true
     }
 
     fun sendText(text: String) {

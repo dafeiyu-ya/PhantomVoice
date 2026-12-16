@@ -60,7 +60,7 @@
             android:exported="false"
             android:noHistory="true"
             android:taskAffinity="com.phantomvoice.app.mcp_launch"
-            android:theme="@style/Theme.PhantomVoice.FloatingSheet" />
+            android:theme="@style/Theme.PhantomVoice.TransparentTrampoline" />
 
         <service
             android:name=".service.VoiceChangerService"

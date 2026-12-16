@@ -120,6 +120,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     private var previewJob: Job? = null
     private var translationTestJob: Job? = null
     private var liveInterpret2TestJob: Job? = null
+    private var mcpToggleJob: Job? = null
     @Volatile
     private var activePreviewPlayer: SmoothPreviewPlayer? = null
 
@@ -156,7 +157,11 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     cur
                 }
-                HeadsetAudioGuard.sanitizeSettings(base, hasHeadset)
+                if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+                    HeadsetAudioGuard.sanitizeSettings(base, hasHeadset)
+                } else {
+                    base
+                }
             }
             val latest = store.current()
             if (latest.mcpServerEnabled && !McpRuntimeHub.snapshot.value.running) {
@@ -363,7 +368,13 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     updated
                 }
-                HeadsetAudioGuard.sanitizeSettings(normalized, hasHeadset)
+                // 运行中仅在待命/错误态按瞬时耳机状态清洗；运行期交由 VoiceChangerService 的 800ms 蓝牙切轨防抖统一兜底，
+                // 避免蓝牙 A2DP↔SCO 瞬断期间修改无关设置（音色/语种/断句）击穿防抖误关耳返或译文播报。
+                if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+                    HeadsetAudioGuard.sanitizeSettings(normalized, hasHeadset)
+                } else {
+                    normalized
+                }
             }
         }
     }
@@ -733,9 +744,10 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
         VoiceChangerService.stop(getApplication())
     }
 
-    /** 开关本机回环 MCP 服务（首次开启自动生成随机 Bearer Token；配置损坏拒写时不启动服务）。 */
+    /** 开关本机回环 MCP 服务（首次开启自动生成随机 Bearer Token；串行取消旧切换任务防快关快开乱序）。 */
     fun setMcpServerEnabled(enabled: Boolean) {
-        viewModelScope.launch {
+        mcpToggleJob?.cancel()
+        mcpToggleJob = viewModelScope.launch {
             val saved = store.update { cur ->
                 val token = if (enabled && cur.mcpBearerToken.isBlank()) {
                     McpRuntimeHub.generateBearerToken()

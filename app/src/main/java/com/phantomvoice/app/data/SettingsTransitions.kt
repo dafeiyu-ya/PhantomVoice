@@ -128,7 +128,8 @@ object SettingsTransitions {
         remoteDubbing: Boolean? = null,
         remoteSubtitleOverlay: Boolean? = null,
     ): PhantomSettings {
-        val rawListen = remoteListen ?: cur.remoteListenEnabled
+        // 开启译文播报且未显式关闭听对方时，与 toggleRemoteVoiceDubbing 保持同一联动语义：自动开启听对方
+        val rawListen = remoteListen ?: if (remoteDubbing == true) true else cur.remoteListenEnabled
         val rawDubbing = remoteDubbing ?: cur.remoteVoiceDubbingEnabled
         val rawSubOverlay = remoteSubtitleOverlay ?: cur.remoteSubtitleOverlayEnabled
         val explicitEnableListenOnly = (remoteListen == true) && (remoteSubtitleOverlay != false)

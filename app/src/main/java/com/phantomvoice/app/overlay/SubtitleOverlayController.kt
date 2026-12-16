@@ -34,6 +34,7 @@ class SubtitleOverlayController(
 ) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val hideEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private var rootView: LinearLayout? = null
@@ -55,16 +56,28 @@ class SubtitleOverlayController(
     }
 
     fun update(snapshot: RuntimeSnapshot) {
-        mainHandler.post { updateOnMain(snapshot) }
+        val epoch = hideEpoch.get()
+        mainHandler.post {
+            if (hideEpoch.get() != epoch) return@post
+            updateOnMain(snapshot)
+        }
     }
 
     fun hide() {
-        mainHandler.post { hideOnMain() }
+        hideEpoch.incrementAndGet()
+        mainHandler.removeCallbacksAndMessages(null)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            hideOnMain()
+        } else {
+            mainHandler.post { hideOnMain() }
+        }
     }
 
     /** 响应横竖屏切换 / 折叠屏尺寸变化：自动更新字幕最大宽度并钳位纵坐标防止掉出屏幕。 */
     fun onConfigurationChanged() {
+        val epoch = hideEpoch.get()
         mainHandler.post {
+            if (hideEpoch.get() != epoch) return@post
             val root = rootView ?: return@post
             val params = rootParams ?: return@post
             if (!shown) return@post

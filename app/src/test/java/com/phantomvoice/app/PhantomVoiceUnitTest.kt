@@ -2567,4 +2567,40 @@ class PhantomVoiceUnitTest {
         val projectedWithBackend = base.withSettings(settings, includeBridgeBackend = true)
         assertEquals(BridgeBackendMode.SHIZUKU, projectedWithBackend.bridgeBackendMode)
     }
+
+    @Test
+    fun settingsTransitionsApplyRemoteListenPatchAutoEnablesListenWhenDubbingRequested() {
+        val listenOff = PhantomSettings(
+            remoteListenEnabled = false,
+            remoteVoiceDubbingEnabled = false,
+            remoteSubtitleOverlayEnabled = false,
+        )
+        val autoLinked = com.phantomvoice.app.data.SettingsTransitions.applyRemoteListenPatch(
+            cur = listenOff,
+            remoteListen = null,
+            remoteDubbing = true,
+        )
+        assertTrue("开启译文播报且未显式关闭听对方时，必须自动联动开启听对方", autoLinked.remoteListenEnabled)
+        assertTrue(autoLinked.remoteVoiceDubbingEnabled)
+        assertFalse(autoLinked.remoteSubtitleOverlayEnabled)
+
+        val explicitOffWins = com.phantomvoice.app.data.SettingsTransitions.applyRemoteListenPatch(
+            cur = listenOff.copy(remoteListenEnabled = true),
+            remoteListen = false,
+            remoteDubbing = true,
+        )
+        assertFalse("显式关闭听对方时优先级更高，应同步归零译文播报", explicitOffWins.remoteListenEnabled)
+        assertFalse(explicitOffWins.remoteVoiceDubbingEnabled)
+    }
+
+    @Test
+    fun phantomRuntimeHubRegisterSynthesizeWaiterReusesEarlyReceipt() {
+        val token = "early-receipt-token-${System.nanoTime()}"
+        com.phantomvoice.app.service.PhantomRuntimeHub.reportSynthesizeTokenResult(token, accepted = true)
+        val deferred = com.phantomvoice.app.service.PhantomRuntimeHub.registerSynthesizeWaiter(token)
+        assertTrue("早到的回执必须被 registerSynthesizeWaiter 直接复用而非覆写", deferred.isCompleted)
+        val result = kotlinx.coroutines.runBlocking { deferred.await() }
+        assertTrue(result)
+        com.phantomvoice.app.service.PhantomRuntimeHub.clearSynthesizeWaiter(token)
+    }
 }

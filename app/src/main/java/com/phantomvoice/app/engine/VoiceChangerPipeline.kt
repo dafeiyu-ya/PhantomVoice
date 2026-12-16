@@ -187,6 +187,8 @@ class VoiceChangerPipeline(
     private var ast2SentenceActive: Boolean = false
     @Volatile
     private var ast2SentenceAnchorMs: Long = 0L
+    private val latestAst2TurnSeq = AtomicLong(0L)
+    private val startGeneration = AtomicLong(0L)
     private val configEpoch = AtomicLong(0L)
     private val turnSeqCounter = AtomicLong(0L)
     private val highestCommittedTurnSeq = AtomicLong(0L)
@@ -384,6 +386,7 @@ class VoiceChangerPipeline(
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun start(micFrames: ReceiveChannel<ByteArray>) {
         stop()
+        val myStartGen = startGeneration.incrementAndGet()
         ttsPool.reopen()
         monitorPlayer.reopen()
         val clauseQueue = Channel<QueuedClause>(capacity = 16)
@@ -954,10 +957,12 @@ class VoiceChangerPipeline(
                             if (isAst2Session && !ast2SentenceActive) {
                                 ast2SentenceActive = true
                                 ast2SentenceAnchorMs = System.currentTimeMillis()
-                                _metrics.value = _metrics.value.copy(
-                                    asrActive = true,
-                                    translatingActive = true,
-                                )
+                                _metrics.update {
+                                    it.copy(
+                                        asrActive = true,
+                                        translatingActive = true,
+                                    )
+                                }
                             }
                             consecutiveSilenceFrames = 0
                             updateVad(true)
@@ -967,10 +972,12 @@ class VoiceChangerPipeline(
                             if (isAst2Session && !ast2SentenceActive &&
                                 (_metrics.value.asrActive || _metrics.value.translatingActive)
                             ) {
-                                _metrics.value = _metrics.value.copy(
-                                    asrActive = false,
-                                    translatingActive = false,
-                                )
+                                _metrics.update {
+                                    it.copy(
+                                        asrActive = false,
+                                        translatingActive = false,
+                                    )
+                                }
                             }
                         }
 
@@ -995,11 +1002,13 @@ class VoiceChangerPipeline(
                     }
                 }
             } finally {
-                abortAllAsrTurns()
-                cancelStagedTransientWork()
                 clauseQueue.close()
                 speechQueue.close()
-                monitorPlayer.release()
+                if (startGeneration.get() == myStartGen) {
+                    abortAllAsrTurns()
+                    cancelStagedTransientWork()
+                    monitorPlayer.release()
+                }
             }
         }
     }
@@ -1487,6 +1496,25 @@ class VoiceChangerPipeline(
                 try {
                     val startNs = System.nanoTime()
                     var offset = 0
+                    fun abortInjectIfOwned(errorMessage: String? = null) {
+                        val owned = synchronized(stagedLock) {
+                            if (activeStagedOwnerSeq != injectOwnerSeq) {
+                                false
+                            } else {
+                                activeInjectTargetUid = 0
+                                onClearQueue()
+                                restoreStableStagedState()
+                                if (errorMessage != null) {
+                                    _metrics.update { it.copy(lastError = errorMessage) }
+                                }
+                                true
+                            }
+                        }
+                        if (owned) {
+                            monitorPlayer.flush()
+                        }
+                    }
+
                     var chunkIndex = 0
                     while (offset < pcm.size) {
                         // H02：已被新 ownerSeq 取代时立刻静默退出，绝不调全局 onClearQueue/flush 误清新稿首帧！
@@ -1496,11 +1524,7 @@ class VoiceChangerPipeline(
                         if (modeFlow.value != VoiceMode.AI_CHANGE ||
                             settingsFlow.value.sceneMode != SceneMode.RECORD_SEND
                         ) {
-                            onClearQueue()
-                            monitorPlayer.flush()
-                            if (activeStagedOwnerSeq == injectOwnerSeq) {
-                                restoreStableStagedState()
-                            }
+                            abortInjectIfOwned()
                             return@launch
                         }
                         val end = minOf(offset + STAGED_CHUNK_BYTES_40MS, pcm.size)
@@ -1512,12 +1536,8 @@ class VoiceChangerPipeline(
                             true
                         }
                         if (!accepted) {
-                            // 租约失效（已被清队/切换）或写队列溢出：不报自然完成
-                            if (activeStagedOwnerSeq == injectOwnerSeq) {
-                                onClearQueue()
-                                monitorPlayer.flush()
-                                restoreStableStagedState()
-                            }
+                            // 租约失效（已被清队/切换）或写队列溢出：原子核验 ownerSeq 后再清队恢复
+                            abortInjectIfOwned()
                             return@launch
                         }
                         if (settingsFlow.value.localMonitorEnabled) {
@@ -1529,7 +1549,11 @@ class VoiceChangerPipeline(
                         val sentMs = (offset.toLong() * 1000L / PCM_24K_BYTES_PER_SEC).toInt()
                         val remaining = (totalMs - sentMs).coerceAtLeast(0)
                         if (chunkIndex % 3 == 0 || offset >= pcm.size) {
-                            _metrics.update { it.copy(stagedRemainingMs = remaining) }
+                            synchronized(stagedLock) {
+                                if (activeStagedOwnerSeq == injectOwnerSeq) {
+                                    _metrics.update { it.copy(stagedRemainingMs = remaining) }
+                                }
+                            }
                         }
 
                         // 保持约 160ms 领先缓冲：既 0ms 秒出声又绝不撑爆 8s 环形缓冲（支持任意长语音条）
@@ -1550,14 +1574,7 @@ class VoiceChangerPipeline(
                         modeFlow.value != VoiceMode.AI_CHANGE ||
                         settingsFlow.value.sceneMode != SceneMode.RECORD_SEND
                     ) {
-                        if (activeStagedOwnerSeq == injectOwnerSeq) {
-                            onClearQueue()
-                            monitorPlayer.flush()
-                            restoreStableStagedState()
-                            _metrics.update {
-                                it.copy(lastError = "音频通道写入阻塞或中断，未完成本次灌入（草稿已保留）")
-                            }
-                        }
+                        abortInjectIfOwned("音频通道写入阻塞或中断，未完成本次灌入（草稿已保留）")
                         return@launch
                     }
 
@@ -2047,6 +2064,7 @@ class VoiceChangerPipeline(
                 return asrAudioCh
             }
             val startedAt = System.currentTimeMillis()
+            latestAst2TurnSeq.set(turnSeq)
             ast2SentenceActive = true
             ast2SentenceAnchorMs = startedAt
             var jobRef: Job? = null
@@ -2153,12 +2171,15 @@ class VoiceChangerPipeline(
                             currentAstBytes = 0
                             firstTranslatedAt = 0L
                             if (turnEpoch != configEpoch.get()) return@runSession
-                            ast2SentenceActive = false
-                            _metrics.update {
-                                it.copy(
-                                    asrActive = it.vadSpeaking,
-                                    translatingActive = false,
-                                )
+                            // 仅最新 AST2 回合可复位全局句活跃标记与翻译指示灯，防止旧回合尾包误抬高新回合 VAD 门限
+                            if (turnSeq == latestAst2TurnSeq.get()) {
+                                ast2SentenceActive = false
+                                _metrics.update {
+                                    it.copy(
+                                        asrActive = it.vadSpeaking,
+                                        translatingActive = false,
+                                    )
+                                }
                             }
                         },
                     )
@@ -2398,6 +2419,7 @@ class VoiceChangerPipeline(
     }
 
     fun stop() {
+        startGeneration.incrementAndGet()
         configEpoch.incrementAndGet()
         controlObserverJob?.cancel()
         controlObserverJob = null
