@@ -586,7 +586,7 @@ internal fun SettingsTab(
                     title = "悬浮球",
                     subtitle = when {
                         !settings.floatingOverlayEnabled -> "已关闭，可随时重新开启"
-                        hasOverlayPermission -> "单击展开 · 长按贴边 · 点空白收起"
+                        hasOverlayPermission -> "单击展开 · 拖动贴边 · 长按缩成微标"
                         else -> "未授予悬浮窗权限"
                     },
                     checked = settings.floatingOverlayEnabled,
@@ -824,7 +824,7 @@ internal fun SettingsTab(
                                 },
                             )
                             Text(
-                                text = "语速快选极速，慢语速选从容（同传 2.0 自动断句）",
+                                text = "语速快选极速，慢语速选从容（同传 2.0 停顿收尾同步生效）",
                                 color = InkFaint,
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp,
@@ -1391,7 +1391,7 @@ internal fun SettingsTab(
                             }
 
                             Text(
-                                text = "与豆包语音 3.0 同项目开通时，留空即可自动复用 03 密钥。",
+                                text = "字幕实时显示，短句整句平滑播报、长句满 2.4s 自动无缝流式接续。与豆包语音 3.0 同项目开通时，留空即可复用 03 密钥。",
                                 color = InkFaint,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,

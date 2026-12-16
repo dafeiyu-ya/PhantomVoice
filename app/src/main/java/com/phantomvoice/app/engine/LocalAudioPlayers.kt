@@ -119,6 +119,7 @@ class LocalMonitorPlayer(
     private val prebufferMs: Int = DEFAULT_PREBUFFER_MS,
     private val prebufferMaxWaitMs: Long = DEFAULT_PREBUFFER_MAX_WAIT_MS,
     private val idlePauseTimeoutMs: Long = DEFAULT_IDLE_PAUSE_TIMEOUT_MS,
+    private val maxQueueBytes: Int = MAX_QUEUE_24K_BYTES,
     private val isCommunicationMode: () -> Boolean = { false },
     private val requireHeadsetRoute: () -> Boolean = { false },
     private val onUnsafeRouteDetected: () -> Unit = {},
@@ -126,7 +127,7 @@ class LocalMonitorPlayer(
     private val onPlaybackError: (String) -> Unit = {},
     internal val trackFactory: ((usage: Int, sampleRate: Int, bufferBytes: Int) -> AudioTrack?)? = null,
 ) {
-    private val queue = ByteBoundedAudioQueue(maxBytes = MAX_QUEUE_24K_BYTES)
+    private val queue = ByteBoundedAudioQueue(maxBytes = maxQueueBytes.coerceAtLeast(PCM_24K_BYTES_PER_SEC * 5))
     private val running = AtomicBoolean(false)
     private val isPlaying = AtomicBoolean(false)
     private val lifecycleLock = Any()
@@ -272,26 +273,29 @@ class LocalMonitorPlayer(
             var playing = false
             var idleSilenceElapsedMs = 0L
             var seenFlushGen = queue.currentGeneration()
+            var trackedTrack: AudioTrack? = null
+            var totalFramesWritten = 0L
+            fun resetPlaybackTracking() {
+                playing = false
+                idleSilenceElapsedMs = 0L
+                totalFramesWritten = 0L
+                upsampler.reset()
+                isPlaying.set(false)
+            }
             try {
                 while (running.get() && workerGen.get() == myGen) {
                     val flushNow = queue.currentGeneration()
                     if (flushNow != seenFlushGen) {
                         seenFlushGen = flushNow
-                        playing = false
-                        idleSilenceElapsedMs = 0L
-                        upsampler.reset()
-                        isPlaying.set(false)
+                        resetPlaybackTracking()
                     }
-                    // 播放中按 40ms 步进轮询并补静音保活，满 idlePauseTimeoutMs 再优雅 stop()（零欠载、零二次拉起咔嗒）
+                    // 播放中按 40ms 步进轮询并按硬件余量动态补静音保活，满 idlePauseTimeoutMs 再优雅 stop()（零欠载且不积压 320ms 静音延迟）
                     val item = queue.poll(if (playing) IDLE_KEEPALIVE_STEP_MS else 250L)
                     val curGen = queue.currentGeneration()
                     if (item == null) {
                         if (curGen != seenFlushGen) {
                             seenFlushGen = curGen
-                            playing = false
-                            idleSilenceElapsedMs = 0L
-                            upsampler.reset()
-                            isPlaying.set(false)
+                            resetPlaybackTracking()
                             continue
                         }
                         if (playing) {
@@ -304,10 +308,7 @@ class LocalMonitorPlayer(
                                     playState = t?.playState ?: AudioTrack.PLAYSTATE_STOPPED,
                                 )
                             ) {
-                                playing = false
-                                idleSilenceElapsedMs = 0L
-                                upsampler.reset()
-                                isPlaying.set(false)
+                                resetPlaybackTracking()
                                 continue
                             }
                             idleSilenceElapsedMs += IDLE_KEEPALIVE_STEP_MS
@@ -315,20 +316,25 @@ class LocalMonitorPlayer(
                                 t?.let { trackToStop ->
                                     runCatching { trackToStop.stop() }
                                 }
-                                upsampler.reset()
-                                playing = false
-                                idleSilenceElapsedMs = 0L
-                                isPlaying.set(false)
+                                resetPlaybackTracking()
                             } else {
-                                // 非阻塞写入保活静音，彻底杜绝外部 flush() 并发 pause() 导致的 WRITE_BLOCKING 死锁
+                                // 仅当硬件缓冲余量低于 80ms 时才补 40ms 保活静音，杜绝把 320ms 硬件缓冲顶满静音而凭空给下句叠加 ~280ms 延迟
                                 t?.let { trackToKeep ->
-                                    runCatching {
-                                        trackToKeep.write(
-                                            idleSilenceStep,
-                                            0,
-                                            idleSilenceStep.size,
-                                            AudioTrack.WRITE_NON_BLOCKING,
-                                        )
+                                    val headFrames = runCatching {
+                                        trackToKeep.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                    }.getOrDefault(-1L)
+                                    if (shouldWriteKeepaliveSilence(totalFramesWritten, headFrames)) {
+                                        val kw = runCatching {
+                                            trackToKeep.write(
+                                                idleSilenceStep,
+                                                0,
+                                                idleSilenceStep.size,
+                                                AudioTrack.WRITE_NON_BLOCKING,
+                                            )
+                                        }.getOrDefault(0)
+                                        if (kw > 0) {
+                                            totalFramesWritten += kw / 2L
+                                        }
                                     }
                                 }
                             }
@@ -340,22 +346,20 @@ class LocalMonitorPlayer(
                     // 2) item.generation == curGen 但 != seenFlushGen 说明这是 flush 之后的新首块，重置旧态并正常播放，绝不吞掉新首块！
                     if (item.generation != curGen) {
                         seenFlushGen = curGen
-                        playing = false
-                        idleSilenceElapsedMs = 0L
-                        upsampler.reset()
-                        isPlaying.set(false)
+                        resetPlaybackTracking()
                         continue
                     }
                     if (item.generation != seenFlushGen) {
                         seenFlushGen = item.generation
-                        playing = false
-                        idleSilenceElapsedMs = 0L
-                        upsampler.reset()
-                        isPlaying.set(false)
+                        resetPlaybackTracking()
                     }
                     val chunk = item.data
                     idleSilenceElapsedMs = 0L
                     val track = ensureTrack(expectedGen = myGen)
+                    if (track !== trackedTrack) {
+                        trackedTrack = track
+                        totalFramesWritten = 0L
+                    }
                     if (track == null) {
                         // A04：真实 Android 环境下 AudioTrack 初始化失败（含 Builder 抛异常）不再逃逸崩线程，
                         // 退避防空转并去重回调通知上层（仅未注入测试工厂的纯 JVM 默认桩返回成功）
@@ -485,11 +489,14 @@ class LocalMonitorPlayer(
                         }
                         playing = true
                         isPlaying.set(true)
+                        var totalShortsWrittenThisStep = leadWritten + firstWritten
                         var audioWriteFailed = false
                         var audioModeSwitched = false
                         if (leadWritten < leadSilence.size && item.generation == queue.currentGeneration()) {
                             val leadRes = writeInterruptible(track, leadSilence, leadWritten, item.generation)
-                            if (leadRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
+                            if (leadRes > 0) {
+                                totalShortsWrittenThisStep += leadRes
+                            } else if (leadRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
                                 audioModeSwitched = true
                             } else if (leadRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
                                 audioWriteFailed = true
@@ -500,21 +507,24 @@ class LocalMonitorPlayer(
                             val remRes = writeInterruptible(track, stereo48k, firstWritten, item.generation)
                             if (remRes > 0) {
                                 totalAudioWritten += remRes
+                                totalShortsWrittenThisStep += remRes
                             } else if (remRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
                                 audioModeSwitched = true
                             } else if (remRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
                                 audioWriteFailed = true
                             }
                         }
+                        if (totalShortsWrittenThisStep > 0) {
+                            totalFramesWritten += totalShortsWrittenThisStep / 2L
+                        }
                         if (audioModeSwitched) {
                             releaseTrack(expectedGen = myGen)
-                            upsampler.reset()
-                            playing = false
-                            isPlaying.set(false)
+                            trackedTrack = null
+                            resetPlaybackTracking()
                         } else if (audioWriteFailed) {
                             releaseTrack(expectedGen = myGen)
-                            playing = false
-                            isPlaying.set(false)
+                            trackedTrack = null
+                            resetPlaybackTracking()
                             reportPlaybackErrorDeduped(item.generation, "本地音频轨写入异常")
                         } else if (totalAudioWritten > 0) {
                             runCatching { onPlaybackSuccess() }
@@ -522,16 +532,16 @@ class LocalMonitorPlayer(
                     } else if (stereo48k.isNotEmpty() && item.generation == queue.currentGeneration()) {
                         val writeRes = writeInterruptible(track, stereo48k, 0, item.generation)
                         if (writeRes > 0) {
+                            totalFramesWritten += writeRes / 2L
                             runCatching { onPlaybackSuccess() }
                         } else if (writeRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
                             releaseTrack(expectedGen = myGen)
-                            upsampler.reset()
-                            playing = false
-                            isPlaying.set(false)
+                            trackedTrack = null
+                            resetPlaybackTracking()
                         } else if (writeRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
                             releaseTrack(expectedGen = myGen)
-                            playing = false
-                            isPlaying.set(false)
+                            trackedTrack = null
+                            resetPlaybackTracking()
                             reportPlaybackErrorDeduped(item.generation, "本地音频轨写入异常")
                         }
                     }
@@ -738,7 +748,23 @@ class LocalMonitorPlayer(
         private const val DEFAULT_PREBUFFER_MAX_WAIT_MS = 60L
         private const val DEFAULT_IDLE_PAUSE_TIMEOUT_MS = 850L
         private const val IDLE_KEEPALIVE_STEP_MS = 40L
+        /** 保活静音硬件余量门限（80ms @ 48kHz）：低于此值才补 40ms 静音，兼顾 0 欠载与压缩下句起播延迟。 */
+        internal const val IDLE_KEEPALIVE_MIN_HW_FRAMES = 48_000L * 80 / 1000
         private const val MONITOR_HW_BUFFER_BYTES = 48_000 * 2 * 2 * 320 / 1000 // 320ms @ 48k stereo
+
+        /**
+         * 判断当前硬件缓冲余量是否需要补充 40ms 保活静音：
+         * 当硬件轨仍有 >= 80ms 待播音频时不额外灌静音，避免把 320ms 缓冲顶满静音拖慢下一句首字。
+         */
+        internal fun shouldWriteKeepaliveSilence(
+            totalFramesWritten: Long,
+            playbackHeadFrames: Long,
+            minBufferedFrames: Long = IDLE_KEEPALIVE_MIN_HW_FRAMES,
+        ): Boolean {
+            if (playbackHeadFrames < 0L || totalFramesWritten < playbackHeadFrames) return true
+            val remainingHwFrames = totalFramesWritten - playbackHeadFrames
+            return remainingHwFrames < minBufferedFrames
+        }
 
         /**
          * 校验是否允许向 AudioTrack 喂入 40ms 静音保活帧：

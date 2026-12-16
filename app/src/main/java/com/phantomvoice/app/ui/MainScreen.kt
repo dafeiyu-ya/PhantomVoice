@@ -247,7 +247,10 @@ fun PhantomMainScreen(
                 msg.contains("后可调整") ||
                 msg.contains("引擎运行中") ||
                 msg.contains("未授予") ||
-                msg.contains("无法打开")
+                msg.contains("无法打开") ||
+                msg.contains("冲突") ||
+                msg.contains("失败") ||
+                msg.contains("请填写")
             toastTipVisible = true
             toastTipNonce++
         }
@@ -529,13 +532,14 @@ fun PhantomMainScreen(
 
         // 底部暖纸语种选择抽屉（U01：缓存最后一个非空 kind，退场 200ms 动画全程不闪回「我说出的语种」且禁用误触）
         val activeKind = languagePickerKind ?: lastLanguagePickerKind
+        val resolvedMyPair = TranslationLanguages.resolveOutgoingPair(
+            settings.translationSourceLang,
+            settings.translationTargetLang,
+            settings.translationEngine,
+        )
         val activeSelectedCode = when (activeKind) {
-            LanguagePickerKind.MY_SOURCE -> if (settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
-                TranslationLanguages.resolveAst2Source(settings.translationSourceLang, settings.translationTargetLang)
-            } else {
-                settings.translationSourceLang
-            }
-            LanguagePickerKind.MY_TARGET -> settings.translationTargetLang
+            LanguagePickerKind.MY_SOURCE -> resolvedMyPair.first
+            LanguagePickerKind.MY_TARGET -> resolvedMyPair.second
             LanguagePickerKind.REMOTE_SOURCE -> TranslationLanguages.resolveRemotePair(
                 settings.remoteSourceLang,
                 settings.remoteTargetLang,
@@ -1344,6 +1348,7 @@ private fun ConsoleTab(
         isRecord && m.stagedState == StagedClipState.SYNTHESIZING -> 2600
         isRecord && m.stagedState == StagedClipState.RECORDING -> 3800
         isRecord && m.stagedState == StagedClipState.INJECTING -> 4400
+        m.synthesizingActive -> 3000
         isTranslate && m.translatingActive -> 3200
         else -> 9000
     }
@@ -1371,11 +1376,13 @@ private fun ConsoleTab(
         }
         isTranslate -> when {
             m.ttsActive || runtime.telemetry.queueMs > 40 -> "译文播报中"
-            m.translatingActive -> "正在翻译…"
+            m.synthesizingActive -> "正在合成声线…"
+            m.translatingActive -> if (isAst2 && m.lastTranslatedText.isNotBlank()) "正在生成语音…" else "正在翻译…"
             m.asrActive -> "正在聆听…"
             else -> "实时翻译"
         }
         m.ttsActive || runtime.telemetry.queueMs > 40 -> "变声播报中"
+        m.synthesizingActive -> "正在合成声线…"
         m.asrActive -> "正在聆听…"
         else -> "实时对话"
     }

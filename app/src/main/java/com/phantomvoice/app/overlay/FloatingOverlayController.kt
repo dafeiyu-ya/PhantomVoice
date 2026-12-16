@@ -2235,13 +2235,27 @@ class FloatingOverlayController(
                 dimAlpha = 1f
                 badgeText = "播报中"
             }
+            m.synthesizingActive -> {
+                rimColor = TERRACOTTA.toColorInt()
+                spinDurationMs = 3_400L
+                breathPeriodMs = 1_200L
+                breathStrength = 1.35f
+                dimAlpha = 1f
+                badgeText = "合成中"
+            }
             isTranslate && m.translatingActive -> {
                 rimColor = SAGE.toColorInt()
                 spinDurationMs = 3_200L
                 breathPeriodMs = 1_150L
                 breathStrength = 1.4f
                 dimAlpha = 1f
-                badgeText = "翻译中"
+                badgeText = if (snapshot.translationEngine == TranslationEngineType.LIVE_INTERPRET_2 &&
+                    m.lastTranslatedText.isNotBlank()
+                ) {
+                    "生成中"
+                } else {
+                    "翻译中"
+                }
             }
             m.asrActive -> {
                 rimColor = SAGE.toColorInt()
@@ -2250,6 +2264,22 @@ class FloatingOverlayController(
                 breathStrength = 1.3f
                 dimAlpha = 1f
                 badgeText = "识别中"
+            }
+            isTranslate && snapshot.remoteListenEnabled && snapshot.remoteLastError.isNotBlank() -> {
+                rimColor = OCHRE.toColorInt()
+                spinDurationMs = 6_500L
+                breathPeriodMs = 1_900L
+                breathStrength = 1.25f
+                dimAlpha = 1f
+                badgeText = "下行异常"
+            }
+            isTranslate && snapshot.remoteListenEnabled && snapshot.remoteListeningActive -> {
+                rimColor = SAGE.toColorInt()
+                spinDurationMs = 4_800L
+                breathPeriodMs = 1_450L
+                breathStrength = 1.3f
+                dimAlpha = 1f
+                badgeText = "对方译中"
             }
             else -> {
                 rimColor = TERRACOTTA.toColorInt()

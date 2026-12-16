@@ -211,7 +211,7 @@ class VoiceChangerService : Service() {
         // App 在前台时自动收隐悬浮球（避免与主页大圆徽章同屏重复），切出到微信/游戏等后台应用时自动丝滑浮现
         scope.launch {
             PhantomRuntimeHub.appInForeground.collectLatest {
-                if (bridgeHost != null) {
+                if (bridgeHost != null || yieldedForCall) {
                     syncFloatingOverlayVisibility()
                 }
             }
@@ -243,7 +243,7 @@ class VoiceChangerService : Service() {
         subtitleOverlayController?.update(latestSnap)
         updateNotification()
 
-        if (bridgeHost != null && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
+        if ((bridgeHost != null || yieldedForCall) && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
             syncFloatingOverlayVisibility()
         }
         // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，由独立可取消防抖协程合并后平滑重启音频桥
@@ -316,7 +316,7 @@ class VoiceChangerService : Service() {
     }
 
     private fun syncFloatingOverlayVisibility() {
-        val shouldShow = bridgeHost != null &&
+        val shouldShow = (bridgeHost != null || yieldedForCall) &&
             settingsState.value.floatingOverlayEnabled &&
             !PhantomRuntimeHub.appInForeground.value
         if (shouldShow) {
@@ -453,6 +453,7 @@ class VoiceChangerService : Service() {
                     if (settings !== normalizedSpeaker) {
                         settingsStore.update { cur -> SettingsTransitions.enforceRecordSendVoiceMode(cur) }
                     }
+                    if (myStartGen != launchGeneration || !userWantsRunning || yieldedForCall) return@launch
                     settingsState.value = settings
                     modeState.value = settings.voiceMode
                     launchBridgeAndPipeline(settings)
@@ -519,10 +520,10 @@ class VoiceChangerService : Service() {
     }
 
     private fun setSceneMode(sceneMode: SceneMode) {
-        val hasHeadset = refreshHeadsetStateNow()
-        val dropMonitor = !hasHeadset &&
-            sceneMode != SceneMode.RECORD_SEND &&
-            settingsState.value.localMonitorEnabled
+        val prevScene = settingsState.value.sceneMode
+        val leavingRecordSend = prevScene == SceneMode.RECORD_SEND && sceneMode != SceneMode.RECORD_SEND
+        val hasHeadset = if (leavingRecordSend) refreshHeadsetStateNow() else lastHeadsetConnected
+        val dropMonitor = leavingRecordSend && !hasHeadset && settingsState.value.localMonitorEnabled
         if (dropMonitor) {
             pipeline?.flushMonitor()
         }
@@ -531,10 +532,12 @@ class VoiceChangerService : Service() {
             refreshNotification = true,
             syncRemoteCapture = true,
         ) { cur ->
-            HeadsetAudioGuard.sanitizeSettings(
-                SettingsTransitions.applySceneMode(cur, sceneMode),
-                hasHeadset,
-            )
+            val switched = SettingsTransitions.applySceneMode(cur, sceneMode)
+            if (cur.sceneMode == SceneMode.RECORD_SEND && sceneMode != SceneMode.RECORD_SEND) {
+                HeadsetAudioGuard.sanitizeSettings(switched, hasHeadset)
+            } else {
+                switched
+            }
         }
     }
 
@@ -985,16 +988,22 @@ class VoiceChangerService : Service() {
                     val cur = settingsState.value
                     if (!cur.remoteVoiceDubbingEnabled) return@post
                     remotePipeline?.flushPlayback()
-                    settingsState.value = SettingsTransitions.fallbackDisableRemoteDubbing(cur)
+                    val fallbackSettings = SettingsTransitions.fallbackDisableRemoteDubbing(cur)
+                    settingsState.value = fallbackSettings
                     scope.launch {
                         settingsStore.update { latest -> SettingsTransitions.fallbackDisableRemoteDubbing(latest) }
                     }
+                    // 立即解静音 Mix 2 并同步 Hub/悬浮球/字幕，杜绝 DataStore 保护态或延迟写引发原声与译文双哑黑洞
+                    scheduleRemotePolicyReconfig(delayMs = 0L, force = true)
                     PhantomRuntimeHub.update {
-                        it.copy(
+                        it.withSettings(fallbackSettings).copy(
                             statusMessage = statusNotice,
                             remoteLastError = remoteErrNotice ?: it.remoteLastError,
                         )
                     }
+                    val snap = PhantomRuntimeHub.snapshot.value
+                    overlayController?.render(snap)
+                    subtitleOverlayController?.update(snap)
                     updateNotification()
                 }
             }
@@ -1079,15 +1088,30 @@ class VoiceChangerService : Service() {
                                 mainHandler.post {
                                     if (myGen == launchGeneration && settingsState.value.remoteVoiceDubbingEnabled) {
                                         remotePipeline?.flushPlayback()
-                                        settingsState.value = SettingsTransitions.fallbackDisableRemoteDubbing(settingsState.value)
+                                        val fallbackSettings = SettingsTransitions.fallbackDisableRemoteDubbing(settingsState.value)
+                                        settingsState.value = fallbackSettings
                                         scope.launch {
                                             settingsStore.update { latest -> SettingsTransitions.fallbackDisableRemoteDubbing(latest) }
                                         }
+                                        scheduleRemotePolicyReconfig(delayMs = 0L, force = true)
+                                        PhantomRuntimeHub.update {
+                                            it.withSettings(fallbackSettings).copy(
+                                                remoteLastError = "听对方内录控制指令未送达音频桥，已自动恢复对方原声",
+                                            )
+                                        }
+                                        val snap = PhantomRuntimeHub.snapshot.value
+                                        overlayController?.render(snap)
+                                        subtitleOverlayController?.update(snap)
+                                        updateNotification()
                                     }
                                 }
-                            }
-                            PhantomRuntimeHub.update {
-                                it.copy(remoteLastError = "听对方内录控制指令未送达音频桥，已自动恢复对方原声")
+                            } else {
+                                PhantomRuntimeHub.update {
+                                    it.copy(remoteLastError = "听对方内录控制指令未送达音频桥，已自动恢复对方原声")
+                                }
+                                val snap = PhantomRuntimeHub.snapshot.value
+                                overlayController?.render(snap)
+                                subtitleOverlayController?.update(snap)
                             }
                         }
                     }
@@ -1291,6 +1315,8 @@ class VoiceChangerService : Service() {
             }
 
             remoteMetricsJob = scope.launch {
+                var lastOrbListening = false
+                var lastOrbRemoteErr = ""
                 remotePipe.metrics.collectLatest { rm ->
                     PhantomRuntimeHub.update { snap ->
                         val preservedErr = if (rm.lastError.isBlank() &&
@@ -1309,16 +1335,24 @@ class VoiceChangerService : Service() {
                             remoteSubtitleEventSeq = rm.subtitleEventSeq,
                         )
                     }
-                    subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
+                    val snap = PhantomRuntimeHub.snapshot.value
+                    subtitleOverlayController?.update(snap)
+                    if (snap.remoteListeningActive != lastOrbListening || snap.remoteLastError != lastOrbRemoteErr) {
+                        lastOrbListening = snap.remoteListeningActive
+                        lastOrbRemoteErr = snap.remoteLastError
+                        overlayController?.render(snap)
+                    }
                 }
             }
         }
     }
 
     private fun enterCallYieldState() {
-        if (yieldedForCall && bridgeHost == null && bridgeLaunchJob?.isActive != true) return
+        if (yieldedForCall && bridgeHost == null && bridgeLaunchJob?.isActive != true && startInitJob?.isActive != true) return
         yieldedForCall = true
         ++launchGeneration
+        startInitJob?.cancel()
+        startInitJob = null
         bridgeLaunchJob?.cancel()
         bridgeLaunchJob = null
         teardownBridgeAndPipeline(keepYieldState = true)
@@ -1879,7 +1913,7 @@ class VoiceChangerService : Service() {
             text: String,
             requestToken: String = "",
             speakerId: String? = null,
-        ) {
+        ): Boolean {
             val intent = Intent(context, VoiceChangerService::class.java)
                 .setAction(ACTION_SYNTHESIZE_TEXT)
                 .putExtra(EXTRA_TEXT, text)
@@ -1889,20 +1923,23 @@ class VoiceChangerService : Service() {
             if (!speakerId.isNullOrBlank()) {
                 intent.putExtra(EXTRA_SPEAKER_ID, speakerId.trim())
             }
-            runCatching { context.startService(intent) }
+            return runCatching { context.startService(intent) != null }.getOrDefault(false)
         }
 
-        fun previewStagedClip(context: Context) {
-            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_PREVIEW_STAGED)) }
-        }
+        fun previewStagedClip(context: Context): Boolean =
+            runCatching {
+                context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_PREVIEW_STAGED)) != null
+            }.getOrDefault(false)
 
-        fun rearmStagedClip(context: Context) {
-            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_REARM_STAGED)) }
-        }
+        fun rearmStagedClip(context: Context): Boolean =
+            runCatching {
+                context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_REARM_STAGED)) != null
+            }.getOrDefault(false)
 
-        fun clearStagedClip(context: Context) {
-            runCatching { context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_CLEAR_STAGED)) }
-        }
+        fun clearStagedClip(context: Context): Boolean =
+            runCatching {
+                context.startService(Intent(context, VoiceChangerService::class.java).setAction(ACTION_CLEAR_STAGED)) != null
+            }.getOrDefault(false)
 
         internal fun resolveOrbSubtitleToggle(cur: PhantomSettings): Triple<Boolean, Boolean, Boolean> {
             val next = SettingsTransitions.toggleRemoteSubtitleOverlay(cur)

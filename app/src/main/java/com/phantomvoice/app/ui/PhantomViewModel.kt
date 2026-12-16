@@ -496,19 +496,13 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectMode(mode: VoiceMode) {
-        updateSettings { it.copy(voiceMode = mode) }
-        val state = runtime.value.runState
-        if (state == EngineRunState.RUNNING || state == EngineRunState.STARTING) {
-            VoiceChangerService.switchMode(getApplication(), mode)
-        }
+        // VoiceChangerService 持续订阅 settingsFlow 并热同步模式，无需额外 startService 二次写盘或触发并发竞态
+        updateSettings { cur -> SettingsTransitions.enforceRecordSendVoiceMode(cur.copy(voiceMode = mode)) }
     }
 
     fun selectSceneMode(sceneMode: SceneMode) {
+        // VoiceChangerService 持续订阅 settingsFlow 并热同步场景，避免叠加 switchSceneMode 击穿 800ms 蓝牙切轨防抖
         updateSettings { cur -> SettingsTransitions.applySceneMode(cur, sceneMode) }
-        val state = runtime.value.runState
-        if (state == EngineRunState.RUNNING || state == EngineRunState.STARTING) {
-            VoiceChangerService.switchSceneMode(getApplication(), sceneMode)
-        }
     }
 
     fun setTranslationSourceLang(code: String) {

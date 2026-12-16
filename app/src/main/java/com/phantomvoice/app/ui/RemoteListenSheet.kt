@@ -134,9 +134,15 @@ internal fun RemoteListenSheetOverlay(
                         fontSize = 19.sp,
                         color = InkMain,
                     )
-                    if (remoteOn && runtime.remoteListeningActive) {
+                    val remoteStatusLabel = when {
+                        !remoteOn -> null
+                        runtime.remoteListeningActive -> "· 转译中"
+                        runtime.runState == EngineRunState.RUNNING && runtime.telemetry.remoteCaptureReady -> "· 已就绪"
+                        else -> null
+                    }
+                    if (remoteStatusLabel != null) {
                         Text(
-                            text = "· 监听中",
+                            text = remoteStatusLabel,
                             color = Sage,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,

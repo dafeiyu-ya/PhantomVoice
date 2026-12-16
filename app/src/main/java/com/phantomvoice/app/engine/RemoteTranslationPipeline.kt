@@ -74,6 +74,7 @@ class RemoteTranslationPipeline(
     private val dubbingFallbackEpoch = AtomicLong(-1L)
     private val remoteTtsPool = DoubaoTtsConnectionPool()
     private val remotePlayer = LocalMonitorPlayer(
+        maxQueueBytes = REMOTE_PLAYER_MAX_QUEUE_BYTES,
         isCommunicationMode = isCommunicationMode,
         requireHeadsetRoute = { true },
         onUnsafeRouteDetected = onUnsafePlaybackRoute,
@@ -99,6 +100,7 @@ class RemoteTranslationPipeline(
     private val configEpoch = AtomicLong(0L)
     private val turnSeqCounter = AtomicLong(0L)
     private val highestCommittedTurnSeq = AtomicLong(0L)
+    private val highestSubtitleTurnSeq = AtomicLong(0L)
     private val lastSubtitleSourceTurnSeq = AtomicLong(0L)
     private val subtitleEventSeq = AtomicLong(0L)
     private val turnOrderLock = Any()
@@ -114,6 +116,16 @@ class RemoteTranslationPipeline(
             if (turnSeq < cur) return false
             if (turnSeq == cur) return true
             if (highestCommittedTurnSeq.compareAndSet(cur, turnSeq)) return true
+        }
+    }
+
+    /** 字幕单调水位校验：与音频保序解耦，防止第 2 句刚开口出字幕就超时推进音频水位杀死第 1 句整句语音。 */
+    private fun claimOrCheckRemoteSubtitleOrder(turnSeq: Long): Boolean {
+        while (true) {
+            val cur = highestSubtitleTurnSeq.get()
+            if (turnSeq < cur) return false
+            if (turnSeq == cur) return true
+            if (highestSubtitleTurnSeq.compareAndSet(cur, turnSeq)) return true
         }
     }
 
@@ -423,12 +435,13 @@ class RemoteTranslationPipeline(
                     }
 
                     val isAst2 = settings.translationEngine == TranslationEngineType.LIVE_INTERPRET_2
-                    val silenceCloseMs = (settings.endpointSilenceMs + 180).coerceAtLeast(380).toLong()
+                    // 上下行同传 2.0 统一收紧为 endpointSilenceMs + 200ms（默认 600ms，下限 480ms），且断流停帧与连续静音共用同一窗口
                     val silenceCloseFrames = if (isAst2) {
-                        ((settings.endpointSilenceMs + 350) / FRAME_MS).coerceAtLeast(28)
+                        ((settings.endpointSilenceMs + 200) / FRAME_MS).coerceAtLeast(24)
                     } else {
-                        (silenceCloseMs / FRAME_MS).toInt().coerceAtLeast(19)
+                        ((settings.endpointSilenceMs + 180) / FRAME_MS).coerceAtLeast(19)
                     }
+                    val silenceCloseMs = (silenceCloseFrames * FRAME_MS).toLong()
 
                     if (frame == null) {
                         val ch = activeTurnCh
@@ -553,8 +566,8 @@ class RemoteTranslationPipeline(
                 var latestSrcForTurn = ""
                 var sentenceEndedInTurn = false
                 var receivedTranslatedText = false
-                var receivedAudioBytes = 0
-                fun ensureRemoteOrderReady(): Boolean {
+                var serverDeliveredAudioBytes = 0
+                fun ensureRemoteAudioOrderReady(): Boolean {
                     if (!orderAwaited) {
                         orderAwaited = true
                         if (prevTurnDone != null && prevTurnDone.count > 0L) {
@@ -572,12 +585,12 @@ class RemoteTranslationPipeline(
                         targetLang = remoteTgt,
                         audioFrames16k = audioCh,
                         mode = if (dubbingActive) "s2s" else "s2t",
-                        // 译文语音按整句收齐后平滑播报，彻底消除同传 2.0 边译边吐语序停顿导致的句内卡顿；字幕仍实时逐字推送
+                        // 译文语音采用有界整句 + 2.4s 高水位平滑播报，既消除句内卡顿又不憋长句；字幕仍实时逐字推送
                         streamAudioChunks = false,
                         onSourceSubtitle = { src ->
                             if (turnEpoch != configEpoch.get() || !isRemoteListenActiveNow() || src.isEmpty()) return@runSession
                             latestSrcForTurn = src
-                            if (!ensureRemoteOrderReady()) return@runSession
+                            if (!claimOrCheckRemoteSubtitleOrder(turnSeq)) return@runSession
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             val clearOldTranslation = isNewSubtitleTurn || sentenceEndedInTurn
                             if (sentenceEndedInTurn) {
@@ -593,7 +606,7 @@ class RemoteTranslationPipeline(
                         },
                         onTranslatedSubtitle = { tr ->
                             if (turnEpoch != configEpoch.get() || !isRemoteListenActiveNow() || tr.isEmpty()) return@runSession
-                            if (!ensureRemoteOrderReady()) return@runSession
+                            if (!claimOrCheckRemoteSubtitleOrder(turnSeq)) return@runSession
                             receivedTranslatedText = true
                             sentenceEndedInTurn = false
                             lastSubtitleSourceTurnSeq.set(turnSeq)
@@ -607,14 +620,16 @@ class RemoteTranslationPipeline(
                             }
                         },
                         onTranslatedAudio24k = { pcm24k ->
-                            // A05/M01：统一核验场景、总监听、配音开关、耳机及轮次保序，关听译或切场景立即拒绝写入
+                            if (pcm24k.isNotEmpty()) {
+                                serverDeliveredAudioBytes += pcm24k.size
+                            }
+                            // A05/M01：统一核验场景、总监听、配音开关、耳机及音频轮次保序，关听译或切场景立即拒绝写入
                             if (!dubbingActive || pcm24k.isEmpty() || !isRemoteDubbingAllowedNow(turnEpoch)) return@runSession
-                            if (!ensureRemoteOrderReady()) return@runSession
+                            if (!ensureRemoteAudioOrderReady()) return@runSession
                             synchronized(turnOrderLock) {
                                 if (!isRemoteDubbingAllowedNow(turnEpoch) || !claimOrCheckRemoteTurnOrder(turnSeq)) {
                                     return@runSession
                                 }
-                                receivedAudioBytes += pcm24k.size
                                 lastRemoteSpeechAtMs = System.currentTimeMillis()
                                 writeContinuousPcmToRemotePlayer(pcm24k)
                             }
@@ -623,8 +638,13 @@ class RemoteTranslationPipeline(
                             sentenceEndedInTurn = true
                         },
                     )
-                    // H04：s2s 模式产出有效译文字幕却 0 字节音频（如提前断连或服务端未发音频）时计入无声失败
-                    if (dubbingActive && receivedTranslatedText && receivedAudioBytes == 0 && isRemoteDubbingAllowedNow(turnEpoch)) {
+                    // H04：仅当服务端真实 0 字节下发且本回合未被后句抢占时计入无声失败，杜绝因本端保序跳过误关配音
+                    if (dubbingActive &&
+                        receivedTranslatedText &&
+                        serverDeliveredAudioBytes == 0 &&
+                        turnSeq >= highestCommittedTurnSeq.get() &&
+                        isRemoteDubbingAllowedNow(turnEpoch)
+                    ) {
                         recordDubbingFailure(turnEpoch, "对方同传未返回译文语音", fatal = false)
                     }
                 } catch (te: TimeoutCancellationException) {
@@ -716,6 +736,9 @@ class RemoteTranslationPipeline(
             activeTurnCh = null
             return audioCh
         }
+
+        // 对方开口即预热下行 TTS 3.0 长连接，消除沉默 >55s 后首句冷建连延迟
+        scheduleRemoteTtsPrewarm(settings)
 
         var jobRef: Job? = null
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
@@ -911,6 +934,7 @@ class RemoteTranslationPipeline(
         configEpoch.incrementAndGet()
         consecutiveDubbingFailures.set(0)
         highestCommittedTurnSeq.set(0L)
+        highestSubtitleTurnSeq.set(0L)
         lastSubtitleSourceTurnSeq.set(0L)
         synchronized(turnOrderLock) {
             lastTurnDone?.countDown()
@@ -965,10 +989,12 @@ class RemoteTranslationPipeline(
         private const val REMOTE_VAD_ONSET_RMS = 220
         private const val REMOTE_VAD_SUSTAIN_RMS = 130
         private const val REMOTE_ECHO_TAIL_GUARD_MS = 350L
-        /** 同代次下行相邻回合的有界等待上限：正常抖动严格 1->2 配对，超限跳过绝不出现 src2+tr1 错配。 */
-        internal const val REMOTE_ORDER_WAIT_MS = 1_800L
+        /** 同代次下行相邻音频回合的有界等待上限：字幕已与音频解耦，仅在后句收齐音频后额外等 2.8s，兼顾不丢句与异常快速自愈。 */
+        internal const val REMOTE_ORDER_WAIT_MS = 2_800L
         // 与上行一致的豆包 TTS 3.0 450ms 起播防抖水位（24kHz MONO PCM16 = 48,000 B/s）
         private const val REMOTE_TTS3_PREBUFFER_BYTES = 24_000 * 2 * 450 / 1000
+        // 下行播放器队列上限放大至 25s，配合 AST2 高水位转流式杜绝对方连说溢出吞队头
+        private const val REMOTE_PLAYER_MAX_QUEUE_BYTES = 24_000 * 2 * 25
         // 整句译文音频向本地播放器的连续投喂切片粒度（160ms = 7,680B）：保持零间隙播报、降低大块升采样 GC 并提升路由守卫响应
         internal const val REMOTE_PLAYER_FEED_CHUNK_BYTES = 24_000 * 2 * 160 / 1000
         private const val DUBBING_CONSECUTIVE_FAILURE_THRESHOLD = 3

@@ -446,6 +446,12 @@ class VolcLiveInterpret2Engine(
                                 if (frame.isEmpty()) continue
                                 batch.write(frame)
                                 if (batch.size() >= CHUNK_BYTES_80MS) {
+                                    if (ws.queueSize() > MAX_WS_QUEUE_BYTES) {
+                                        val err = IllegalStateException("同声传译 2.0 网络发送队列拥塞，请检查网络连接")
+                                        failure.complete(err)
+                                        inbound.close(err)
+                                        break
+                                    }
                                     val packet = Ast2ProtobufCodec.encodeTaskRequest(sessionId, batch.toByteArray())
                                     batch.reset()
                                     if (!ws.send(packet.toByteString())) break
@@ -485,6 +491,7 @@ class VolcLiveInterpret2Engine(
                     val sentenceRawBuf = ByteArrayOutputStream(192 * 1024)
                     var lockedEncoding: String? = null
                     var sentenceRawRemainder = ByteArray(0)
+                    var sentenceStreamingPromoted = false
 
                     var sentenceHasEmittedAudio = false
 
@@ -527,7 +534,7 @@ class VolcLiveInterpret2Engine(
                         if (hasPending) {
                             val raw = sentenceRawBuf.toByteArray()
                             sentenceRawBuf.reset()
-                            if (streamAudioChunks) {
+                            if (streamAudioChunks || sentenceStreamingPromoted) {
                                 emitDecodedChunk(raw, finalFlush = true)
                                 sentenceRawRemainder = ByteArray(0)
                             } else {
@@ -542,6 +549,9 @@ class VolcLiveInterpret2Engine(
                                 }
                             }
                         }
+                        sentenceStreamingPromoted = false
+                        lockedEncoding = null
+                        sentenceRawRemainder = ByteArray(0)
                         if (sentenceHasEmittedAudio) {
                             sentenceHasEmittedAudio = false
                             onTranslatedAudioSentenceEnd()
@@ -593,22 +603,36 @@ class VolcLiveInterpret2Engine(
                                     }
                                 }
                                 Ast2ProtobufCodec.EVENT_TTS_SENTENCE_START -> {
-                                    if (sentenceRawBuf.size() > 0 || sentenceRawRemainder.isNotEmpty()) {
+                                    if (sentenceRawBuf.size() > 0 || sentenceRawRemainder.isNotEmpty() || sentenceHasEmittedAudio) {
                                         flushSentenceAudio()
                                     } else {
                                         sentenceRawBuf.reset()
                                         sentenceRawRemainder = ByteArray(0)
+                                        sentenceStreamingPromoted = false
+                                        lockedEncoding = null
                                     }
                                 }
                                 Ast2ProtobufCodec.EVENT_TTS_RESPONSE -> {
-                                    if (resp.data.isNotEmpty() && sentenceRawBuf.size() + resp.data.size <= MAX_SENTENCE_RAW_BYTES) {
-                                        sentenceRawBuf.write(resp.data)
-                                        // 默认 streamAudioChunks=false 走整句收齐一次解码，消除边译边吐句内停顿卡顿；
-                                        // 仅当显式开启 streamAudioChunks=true 时，攒够 ~160ms（15,360B float32）即增量解码直出
-                                        if (streamAudioChunks && sentenceRawBuf.size() >= STREAM_CHUNK_MIN_RAW_BYTES) {
-                                            val chunk = sentenceRawBuf.toByteArray()
-                                            sentenceRawBuf.reset()
-                                            emitDecodedChunk(chunk, finalFlush = false)
+                                    if (resp.data.isNotEmpty()) {
+                                        if (streamAudioChunks || sentenceStreamingPromoted) {
+                                            sentenceRawBuf.write(resp.data)
+                                            if (sentenceRawBuf.size() >= STREAM_CHUNK_MIN_RAW_BYTES) {
+                                                val chunk = sentenceRawBuf.toByteArray()
+                                                sentenceRawBuf.reset()
+                                                emitDecodedChunk(chunk, finalFlush = false)
+                                            }
+                                        } else {
+                                            sentenceRawBuf.write(resp.data)
+                                            // 有界整句 + 高水位平滑转流式：
+                                            // - 常规短/中句（≤ 2.4s）在 SENTENCE_END 整句一次解码，100% 零句内卡顿；
+                                            // - 长句/连说攒满 2.4s 安全垫即自动切入流式接续，既吸收语序停顿不卡，又把长句等待锁在 ~2.4s 内且绝不截断后半句。
+                                            if (sentenceRawBuf.size() >= HIGH_WATERMARK_RAW_BYTES) {
+                                                sentenceStreamingPromoted = true
+                                                val initialBuffered = sentenceRawBuf.toByteArray()
+                                                sentenceRawBuf.reset()
+                                                Log.i(TAG, "AST2_HIGH_WATERMARK_PROMOTE rawBytes=${initialBuffered.size}")
+                                                emitDecodedChunk(initialBuffered, finalFlush = false)
+                                            }
                                         }
                                     }
                                 }
@@ -733,8 +757,10 @@ class VolcLiveInterpret2Engine(
         private const val POST_FINISH_TIMEOUT_MS = 6_000L
         // 80ms @ 16kHz 16-bit mono = 2,560 bytes（与官方 AST 2.0 推荐发包步长对齐）
         private const val CHUNK_BYTES_80MS = 16_000 * 2 * 80 / 1000
-        // 30s @ 24kHz 32-bit float mono = 2,880,000 bytes
-        private const val MAX_SENTENCE_RAW_BYTES = 24_000 * 4 * 30
+        // WebSocket 写队列背压上限（与 DoubaoCodecs 对齐，防弱网堆积无声卡死）
+        private const val MAX_WS_QUEUE_BYTES = 512 * 1024
+        // 有界整句高水位：2.4s @ 24kHz 32-bit float mono = 230,400 bytes（短/中句整句零卡，长句达水位即平滑切流式防久等与截断）
+        internal const val HIGH_WATERMARK_RAW_BYTES = 24_000 * 4 * 2_400 / 1000
         // 流式直出单块下限：160ms @ 24kHz 32-bit float = 15,360 bytes（保证编码自检样本充足且首字极速）
         private const val STREAM_CHUNK_MIN_RAW_BYTES = 24_000 * 4 * 160 / 1000
 

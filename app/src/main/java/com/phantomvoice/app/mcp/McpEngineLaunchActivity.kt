@@ -6,6 +6,8 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import com.phantomvoice.app.service.EngineRunState
+import com.phantomvoice.app.service.PhantomRuntimeHub
 import com.phantomvoice.app.service.VoiceChangerService
 
 /**
@@ -27,6 +29,14 @@ class McpEngineLaunchActivity : Activity() {
         super.onCreate(savedInstanceState)
         overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
         runCatching { VoiceChangerService.start(applicationContext) }
+            .onFailure { t ->
+                PhantomRuntimeHub.update {
+                    it.copy(
+                        runState = EngineRunState.ERROR,
+                        statusMessage = "后台启动前台服务被系统拒绝：${t.message ?: t.javaClass.simpleName}",
+                    )
+                }
+            }
         mainHandler.postDelayed(finishTask, HOLD_FOREGROUND_MS)
     }
 

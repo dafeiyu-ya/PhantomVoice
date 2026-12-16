@@ -12,6 +12,7 @@ import com.phantomvoice.app.data.SceneMode
 import com.phantomvoice.app.data.VoiceMode
 import com.phantomvoice.app.doubao.DoubaoApiException
 import com.phantomvoice.app.doubao.DoubaoTtsConnectionPool
+import com.phantomvoice.app.engine.LocalMonitorPlayer
 import com.phantomvoice.app.engine.RemoteTranslationPipeline
 import com.phantomvoice.app.engine.StagedClipState
 import com.phantomvoice.app.engine.VoiceChangerPipeline
@@ -2548,5 +2549,224 @@ class CoreIntegrationAndSecurityTest {
         val emptySlices = mutableListOf<ByteArray>()
         RemoteTranslationPipeline.slicePcm16IntoFeedChunks(ByteArray(1) { 9 }) { emptySlices.add(it) }
         assertTrue(emptySlices.isEmpty())
+    }
+
+    @Test
+    fun localMonitorPlayerKeepaliveAvoidsFillingHardwareBufferWithExtraLatency() {
+        val minFrames = LocalMonitorPlayer.IDLE_KEEPALIVE_MIN_HW_FRAMES
+        // 硬件轨已有 200ms 待播（远高于 80ms 门限）：绝不再灌保活静音，避免给下句凭空叠加 ~280ms 延迟
+        assertFalse(
+            LocalMonitorPlayer.shouldWriteKeepaliveSilence(
+                totalFramesWritten = 20_000L,
+                playbackHeadFrames = 10_400L, // 剩余 9,600 帧 = 200ms
+            ),
+        )
+        // 恰好等于 80ms 门限：不需要补静音
+        assertFalse(
+            LocalMonitorPlayer.shouldWriteKeepaliveSilence(
+                totalFramesWritten = 10_000L + minFrames,
+                playbackHeadFrames = 10_000L,
+            ),
+        )
+        // 硬件轨余量低于 80ms（剩 40ms）：立即补 1 帧 40ms 静音保活，杜绝欠载
+        assertTrue(
+            LocalMonitorPlayer.shouldWriteKeepaliveSilence(
+                totalFramesWritten = 10_000L + (minFrames / 2L),
+                playbackHeadFrames = 10_000L,
+            ),
+        )
+        // playbackHeadPosition 不可用或回绕时安全兜底允许补静音
+        assertTrue(LocalMonitorPlayer.shouldWriteKeepaliveSilence(totalFramesWritten = 10_000L, playbackHeadFrames = -1L))
+        assertTrue(LocalMonitorPlayer.shouldWriteKeepaliveSilence(totalFramesWritten = 1_000L, playbackHeadFrames = 5_000L))
+    }
+
+    @Test
+    fun remoteAst2SubtitleDecoupledFromAudioOrderPreventsDropAndFalseH04Shutdown() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                remoteListenEnabled = true,
+                remoteVoiceDubbingEnabled = true,
+                endpointSilenceMs = 300,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2"),
+            ),
+        )
+        val turnCounter = AtomicInteger(0)
+        val turn1Entered = CompletableDeferred<Unit>()
+        val turn2SubtitleDelivered = CompletableDeferred<Unit>()
+        val turn1Done = CompletableDeferred<Unit>()
+        val turn2Done = CompletableDeferred<Unit>()
+        val dubbingUnavailableHits = AtomicInteger(0)
+
+        val fakeAst2 = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                val n = turnCounter.incrementAndGet()
+                if (n == 1) {
+                    turn1Entered.complete(Unit)
+                    for (ignored in audioFrames16k) { /* consume */ }
+                    onSourceSubtitle("first sentence")
+                    onTranslatedSubtitle("第一句")
+                    // 等第 2 句提前吐完字幕后再吐出第 1 句整句音频：验证第 2 句字幕绝不提前抢占音频水位杀死第 1 句
+                    withTimeout(3000L) { turn2SubtitleDelivered.await() }
+                    onTranslatedAudio24k(ByteArray(9_600) { 1 })
+                    onTranslatedAudioSentenceEnd()
+                    turn1Done.complete(Unit)
+                } else {
+                    for (ignored in audioFrames16k) { /* consume */ }
+                    onSourceSubtitle("second sentence")
+                    onTranslatedSubtitle("第二句")
+                    turn2SubtitleDelivered.complete(Unit)
+                    onTranslatedAudio24k(ByteArray(9_600) { 2 })
+                    onTranslatedAudioSentenceEnd()
+                    turn2Done.complete(Unit)
+                }
+            }
+        }
+
+        val remotePipe = RemoteTranslationPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            isHeadsetConnected = { true },
+            onDubbingUnavailable = { dubbingUnavailableHits.incrementAndGet() },
+            liveInterpret2Engine = fakeAst2,
+        )
+        val remoteCh = Channel<ByteArray>(capacity = 256)
+        remotePipe.start(remoteCh)
+        try {
+            val speech = pcm16Frame(350)
+            val silence = pcm16Frame(0)
+            // 句 1 开口并收尾（endpointSilenceMs=300 + 200 -> 25 帧静音关闭）
+            repeat(5) { remoteCh.send(speech) }
+            withTimeout(2000L) { turn1Entered.await() }
+            repeat(30) { remoteCh.send(silence) }
+            delay(40L)
+            // 句 2 紧接开口并收尾
+            repeat(5) { remoteCh.send(speech) }
+            repeat(30) { remoteCh.send(silence) }
+
+            withTimeout(4000L) {
+                turn1Done.await()
+                turn2Done.await()
+            }
+            assertEquals("第 2 句字幕抢先到达不应触发 H04 误关翻译对方声音", 0, dubbingUnavailableHits.get())
+            assertEquals("第二句", remotePipe.metrics.value.translatedSubtitle)
+        } finally {
+            remoteCh.close()
+            remotePipe.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun liveUpdateDoneChipDistinguishesNaturalCompleteFromRetainedClipAndUplinkClearsOldTranslation() = runBlocking {
+        // 1. 实况通知 DONE 态胶囊文案区分「已灌入」vs「已保留」
+        val base = com.phantomvoice.app.service.RuntimeSnapshot(
+            runState = com.phantomvoice.app.service.EngineRunState.RUNNING,
+            sceneMode = SceneMode.RECORD_SEND,
+            mode = VoiceMode.AI_CHANGE,
+            speakerId = "zh_female_vv_uranus_bigtts",
+        )
+        val naturalDone = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            base.copy(
+                metrics = com.phantomvoice.app.engine.PipelineMetrics(
+                    stagedState = com.phantomvoice.app.engine.StagedClipState.DONE,
+                    stagedHasClip = true,
+                    stagedCompletedNaturally = true,
+                ),
+            ),
+        )
+        val retainedDone = com.phantomvoice.app.service.LiveUpdateNotificationHelper.resolveSpec(
+            base.copy(
+                metrics = com.phantomvoice.app.engine.PipelineMetrics(
+                    stagedState = com.phantomvoice.app.engine.StagedClipState.DONE,
+                    stagedHasClip = true,
+                    stagedCompletedNaturally = false,
+                ),
+            ),
+        )
+        assertEquals("已灌入", naturalDone.shortChipText)
+        assertEquals("已保留", retainedDone.shortChipText)
+
+        // 2. 上行同传 2.0 连续两句时，第 2 句原文到达必须清空第 1 句旧译文，杜绝「新原文 + 旧译文」错配
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                endpointSilenceMs = 300,
+                vadRmsThreshold = 300,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2"),
+            ),
+        )
+        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
+        val secondSrcDelivered = CompletableDeferred<Unit>()
+        val allowSecondTr = CompletableDeferred<Unit>()
+        val secondTrDelivered = CompletableDeferred<Unit>()
+
+        val fakeAst2 = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                audioFrames16k.receive()
+                // 第 1 句完结
+                onSourceSubtitle("你好")
+                onTranslatedSubtitle("Hello")
+                onTranslatedAudio24k(ByteArray(9_600) { 1 })
+                onTranslatedAudioSentenceEnd()
+                // 第 2 句先出原文，暂未出译文
+                onSourceSubtitle("再见")
+                secondSrcDelivered.complete(Unit)
+                allowSecondTr.await()
+                onTranslatedSubtitle("Goodbye")
+                secondTrDelivered.complete(Unit)
+                for (ignored in audioFrames16k) { /* consume */ }
+            }
+        }
+        val pipe = VoiceChangerPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            liveInterpret2Engine = fakeAst2,
+        )
+        val micCh = Channel<ByteArray>(capacity = 128)
+        pipe.start(micCh)
+        try {
+            repeat(5) { micCh.send(pcm16Frame(450)) }
+            withTimeout(2000L) { secondSrcDelivered.await() }
+            assertEquals("再见", pipe.metrics.value.liveSubtitle)
+            assertEquals("第 2 句原文到达后必须立即清空第 1 句旧译文", "", pipe.metrics.value.lastTranslatedText)
+            allowSecondTr.complete(Unit)
+            withTimeout(2000L) { secondTrDelivered.await() }
+            assertEquals("Goodbye", pipe.metrics.value.lastTranslatedText)
+        } finally {
+            micCh.close()
+            pipe.stop()
+            scope.cancel()
+        }
     }
 }

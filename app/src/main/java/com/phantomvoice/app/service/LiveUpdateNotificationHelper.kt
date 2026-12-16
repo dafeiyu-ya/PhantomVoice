@@ -284,7 +284,7 @@ internal object LiveUpdateNotificationHelper {
                         add(stopAction)
                     }
                     NotificationSpec(
-                        shortChipText = "已灌入",
+                        shortChipText = if (m.stagedCompletedNaturally) "已灌入" else "已保留",
                         title = title,
                         contentText = content,
                         actions = acts,

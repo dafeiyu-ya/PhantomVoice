@@ -6,7 +6,7 @@
 
 </div>
 
-> This document strictly reflects the **v2.4.8** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation & Record-and-Send voice translation pipelines, Android 16+ standard Live Updates, three-layer floating orb architecture, and local loopback MCP server.
+> This document strictly reflects the **v2.4.9** codebase for developers exploring the Zero-Hook dual-independent `AudioPolicy` bridge, bidirectional live translation & Record-and-Send voice translation pipelines, Android 16+ standard Live Updates, three-layer floating orb architecture, and local loopback MCP server.
 
 ---
 
@@ -86,7 +86,7 @@ PhantomVoice never injects into or modifies target processes. Instead, a short-l
 2. **Independent Downlink Whitelisted Playback Capture `AudioPolicy` (Mix 2: `MIX_ROLE_PLAYERS`, in-place `LOOP_BACK_AND_RENDER` / `LOOP_BACK` hot-swap)**:
    - Dynamically activated only in Live Translation mode when *Listen to Remote* is enabled.
    - Defaults to `LOOP_BACK_AND_RENDER` across user-selected downlink tracks (defaulting to Voice Communication + Media + Unknown while excluding `USAGE_GAME`), so original remote speech and game footsteps render losslessly alongside floating bilingual subtitles (LiveInterpret 2.0 `s2t` / Ark text-only).
-   - When the user enables *Translate Remote Voice* while wearing a headset (or adjusts the 4 selectable downlink tracks), the host sends `TYPE_RECONFIG_REMOTE_POLICY` with an incrementing `policyRev` to hot-rebuild Mix 2 in place without touching Mix 1: all selected tracks switch to `ROUTE_FLAG_LOOP_BACK` (unselected tracks such as `USAGE_GAME` continue rendering normally), LiveInterpret 2.0 switches to `s2s` (real-time streaming subtitles + whole-sentence contiguous audio playback fed in 160ms slices to eliminate intra-sentence stutter) and Ark uses its independent 3.0 TTS pool. The child echoes `policyRev`, `remoteCaptureReady`, and `muteOriginalActive`, automatically falling back to `LOOP_BACK_AND_RENDER` if capture fails or headset is unplugged.
+   - When the user enables *Translate Remote Voice* while wearing a headset (or adjusts the 4 selectable downlink tracks), the host sends `TYPE_RECONFIG_REMOTE_POLICY` with an incrementing `policyRev` to hot-rebuild Mix 2 in place without touching Mix 1: all selected tracks switch to `ROUTE_FLAG_LOOP_BACK` (unselected tracks such as `USAGE_GAME` continue rendering normally), LiveInterpret 2.0 switches to `s2s` (real-time streaming subtitles + bounded whole-sentence / 2.4s high-watermark adaptive streaming audio fed in 160ms slices for gapless low-latency playback) and Ark uses its independent 3.0 TTS pool (with onset prewarm). The child echoes `policyRev`, `remoteCaptureReady`, and `muteOriginalActive`, automatically falling back to `LOOP_BACK_AND_RENDER` if capture fails or headset is unplugged.
 3. **System Awareness, Real Readiness & Auto-Yield**:
    - The child only reports `state="running"` after the virtual injector track and required mic capture are initialized, while host launch uses cancellation-safe handoff to prevent orphan processes on rapid cancel.
    - `AudioRecordingCallback` detects target app recording start/stop and simultaneous active whitelisted UID counts (driving *Record & Send* auto-injection, immediate early-release abort, and multi-target conflict pausing).
@@ -144,7 +144,7 @@ flowchart TD
 
     VAD -->|"Translate · Engine B (AST 2.0)"| AST["VolcLiveInterpret2Engine\nProtobuf End-to-End Speech Translation\nauto→zh/en & Float32 → PCM16"]
 
-    TTS --> PACE["450ms Gap-Safe Prebuffer / AST2 Whole-Sentence + HW-Clock Direct Feed (≤2.5s cap)"]
+    TTS --> PACE["450ms Gap-Safe Prebuffer / AST2 2.4s High-Watermark + HW-Clock Direct Feed (≤2.5s cap)"]
     AST --> PACE
     PACE --> INJ
     PACE -. "Optional (Headset-Gated)" .-> MON["LocalMonitorPlayer\nLow-Latency Monitor"]

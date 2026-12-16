@@ -136,8 +136,11 @@ internal fun LanguagePickerSheetOverlay(
                         } else {
                             "「自动识别」适合中/英混排发言；若对方主要说日/韩/俄等语种，手动指定可自动切至多语识别接口"
                         }
-                        LanguagePickerKind.REMOTE_TARGET ->
+                        LanguagePickerKind.REMOTE_TARGET -> if (engineType == TranslationEngineType.LIVE_INTERPRET_2) {
+                            "对方发言将实时译为该语种（同传 2.0 要求至少一侧含中文或英语，否则自动切回对应源语种）"
+                        } else {
                             "对方发言将实时译为该语种，用于悬浮双语字幕与耳机译文语音播报"
+                        }
                         LanguagePickerKind.RECORD_TARGET -> if (recordTranslateEnabled) {
                             "预录或文字合成时，先经方舟译为所选语种，再以当前 3.0 声线发声"
                         } else {

@@ -70,6 +70,8 @@ data class PipelineMetrics(
     val vadSpeaking: Boolean = false,
     val asrActive: Boolean = false,
     val translatingActive: Boolean = false,
+    /** TTS 3.0 正在云端合成或积攒起播缓冲（尚未真正开播），用于消除翻译完成到出声间的状态真空。 */
+    val synthesizingActive: Boolean = false,
     val ttsActive: Boolean = false,
     val lastTranslatedText: String = "",
     val lastTranslationLatencyMs: Long = 0L,
@@ -110,6 +112,7 @@ private class StreamingSpeechTurn(
     val epoch: Long,
     val prebufferBytes: Int,
     val turnSeq: Long = 0L,
+    val onPlaybackStarted: () -> Unit = {},
     val chunks: Channel<ByteArray> = Channel(Channel.UNLIMITED),
 )
 
@@ -187,11 +190,16 @@ class VoiceChangerPipeline(
     private var ast2SentenceActive: Boolean = false
     @Volatile
     private var ast2SentenceAnchorMs: Long = 0L
+    @Volatile
+    private var ast2LastSpeechAtMs: Long = 0L
     private val latestAst2TurnSeq = AtomicLong(0L)
     private val startGeneration = AtomicLong(0L)
     private val configEpoch = AtomicLong(0L)
     private val turnSeqCounter = AtomicLong(0L)
     private val highestCommittedTurnSeq = AtomicLong(0L)
+    private val highestSubtitleTurnSeq = AtomicLong(0L)
+    private val lastSubtitleSourceTurnSeq = AtomicLong(0L)
+    private val activeTtsSynthCount = AtomicInteger(0)
     private val turnOrderLock = Any()
     private var lastTurnDone: CountDownLatch? = null
     private val activeAsrJobs = Collections.synchronizedSet(HashSet<Job>())
@@ -308,13 +316,23 @@ class VoiceChangerPipeline(
             "${settings.sceneMode}"
         }
 
-    /** 同代次回合单调水位校验：阻止慢到达的早回合倒序回写或补播（修复 B02）。 */
+    /** 同代次回合单调水位校验：阻止慢到达的早回合倒序补播（修复 B02）。 */
     private fun claimOrCheckTurnOrder(turnSeq: Long): Boolean {
         while (true) {
             val cur = highestCommittedTurnSeq.get()
             if (turnSeq < cur) return false
             if (turnSeq == cur) return true
             if (highestCommittedTurnSeq.compareAndSet(cur, turnSeq)) return true
+        }
+    }
+
+    /** 字幕单调水位校验：与音频回合提交解耦，避免第 2 句刚出字幕就提前抢占音频水位杀死第 1 句整句语音。 */
+    private fun claimOrCheckSubtitleOrder(turnSeq: Long): Boolean {
+        while (true) {
+            val cur = highestSubtitleTurnSeq.get()
+            if (turnSeq < cur) return false
+            if (turnSeq == cur) return true
+            if (highestSubtitleTurnSeq.compareAndSet(cur, turnSeq)) return true
         }
     }
 
@@ -325,6 +343,9 @@ class VoiceChangerPipeline(
     ) {
         configEpoch.incrementAndGet()
         highestCommittedTurnSeq.set(0L)
+        highestSubtitleTurnSeq.set(0L)
+        lastSubtitleSourceTurnSeq.set(0L)
+        activeTtsSynthCount.set(0)
         synchronized(turnOrderLock) {
             lastTurnDone?.countDown()
             lastTurnDone = null
@@ -361,6 +382,7 @@ class VoiceChangerPipeline(
         _metrics.update {
             it.copy(
                 ttsActive = false,
+                synthesizingActive = false,
                 asrActive = false,
                 translatingActive = false,
                 vadSpeaking = false,
@@ -523,11 +545,25 @@ class VoiceChangerPipeline(
                     continue
                 }
 
+                val synthFlagReleased = java.util.concurrent.atomic.AtomicBoolean(false)
+                fun releaseSynthActive() {
+                    if (synthFlagReleased.compareAndSet(false, true)) {
+                        val rem = activeTtsSynthCount.decrementAndGet().coerceAtLeast(0)
+                        if (rem == 0) {
+                            activeTtsSynthCount.set(0)
+                            _metrics.update { it.copy(synthesizingActive = false) }
+                        }
+                    }
+                }
+                activeTtsSynthCount.incrementAndGet()
+                _metrics.update { it.copy(synthesizingActive = true) }
+
                 val streamTurn = StreamingSpeechTurn(
                     text = speakText,
                     enqueuedAtMs = item.enqueuedAtMs,
                     epoch = item.epoch,
                     prebufferBytes = LIVE_TTS3_PREBUFFER_BYTES,
+                    onPlaybackStarted = ::releaseSynthActive,
                 )
                 val synthStartedAt = System.currentTimeMillis()
                 var lastChunkAt = synthStartedAt
@@ -588,6 +624,9 @@ class VoiceChangerPipeline(
                         }
                     } finally {
                         streamTurn.chunks.close()
+                        if (!turnEnqueued || item.epoch != configEpoch.get()) {
+                            releaseSynthActive()
+                        }
                     }
                 }
                 activeTtsTurnJob = turnJob
@@ -597,6 +636,7 @@ class VoiceChangerPipeline(
                 ) {
                     turnJob.cancel()
                     streamTurn.chunks.close()
+                    releaseSynthActive()
                     if (activeTtsTurnJob === turnJob) activeTtsTurnJob = null
                     continue
                 }
@@ -605,6 +645,7 @@ class VoiceChangerPipeline(
                     turnJob.join()
                 } catch (ce: CancellationException) {
                     turnJob.cancel()
+                    releaseSynthActive()
                     throw ce
                 } finally {
                     if (activeTtsTurnJob === turnJob) activeTtsTurnJob = null
@@ -613,7 +654,7 @@ class VoiceChangerPipeline(
         }
 
         // Stage 3（流式防断粮起播 + 下游硬件时钟直驱消费者）：
-        // - 豆包 TTS 3.0 攒满 450ms（跨过 375ms 首包，待第 2 包进入高速连吐期再开播）、同传 2.0 攒满 420ms（短句收尾则立刻开播）；
+        // - 豆包 TTS 3.0 攒满 450ms（跨过 375ms 首包，待第 2 包进入高速连吐期再开播）；同传 2.0 整句收齐或高水位 2.4s 解锁后按 160ms 零额外等待直驱；
         // - 开播后取消 120ms 软滴灌，直接将已到达音频按 <=160ms 平滑块送入子进程 8s ShortRingBuffer 与耳返 15s 队列，
         //   由下游 THREAD_PRIORITY_AUDIO 硬件时钟匀速播放；仅领先超 2.5s 时轻量让步防撑爆环形缓冲；
         // - 每次写入前强校验 configEpoch，闭麦/切模式/切语种后旧音频输出严格为 0！
@@ -703,10 +744,14 @@ class VoiceChangerPipeline(
                                 prebuf.write(chunk)
                             }
                         }
-                        if (prebuf.size() == 0 || turn.epoch != configEpoch.get()) return@launch
+                        if (prebuf.size() == 0 || turn.epoch != configEpoch.get()) {
+                            turn.onPlaybackStarted()
+                            return@launch
+                        }
 
                         val latency = (System.currentTimeMillis() - turn.enqueuedAtMs).coerceAtLeast(1L)
                         ttsActiveNow = true
+                        turn.onPlaybackStarted()
                         _metrics.update {
                             it.copy(
                                 ttsActive = true,
@@ -954,6 +999,9 @@ class VoiceChangerPipeline(
                             isSpeechSustain
                         }
                         if (activeSpeech) {
+                            if (isAst2Session) {
+                                ast2LastSpeechAtMs = System.currentTimeMillis()
+                            }
                             if (isAst2Session && !ast2SentenceActive) {
                                 ast2SentenceActive = true
                                 ast2SentenceAnchorMs = System.currentTimeMillis()
@@ -981,9 +1029,9 @@ class VoiceChangerPipeline(
                             }
                         }
 
-                        // 同声传译 2.0 停顿约 750ms 即干脆收尾发送 FinishSession，催促云端立即吐净尾句（不再用 3s 热尾窗拖慢尾句）
+                        // 同声传译 2.0 停顿约 600ms（endpointSilenceMs + 200ms，下限 480ms）干脆收尾发 FinishSession，兼顾不断句与低延迟
                         val silenceCloseFrames = if (isAst2Session) {
-                            ((settings.endpointSilenceMs + 350) / FRAME_MS).coerceAtLeast(28)
+                            ((settings.endpointSilenceMs + 200) / FRAME_MS).coerceAtLeast(24)
                         } else {
                             ((settings.endpointSilenceMs + 250) / FRAME_MS).coerceAtLeast(22)
                         }
@@ -2068,14 +2116,16 @@ class VoiceChangerPipeline(
             latestAst2TurnSeq.set(turnSeq)
             ast2SentenceActive = true
             ast2SentenceAnchorMs = startedAt
+            ast2LastSpeechAtMs = startedAt
             var jobRef: Job? = null
             val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 var latestTranslated = ""
                 var firstTranslatedAt = 0L
+                var sentenceEndedInTurn = false
                 var currentAstTurn: StreamingSpeechTurn? = null
                 var currentAstBytes = 0
                 var orderAwaited = false
-                fun ensureTurnOrderReady(): Boolean {
+                fun ensureAudioOrderReady(): Boolean {
                     if (!orderAwaited) {
                         orderAwaited = true
                         if (prevTurnDone != null && prevTurnDone.count > 0L) {
@@ -2108,15 +2158,21 @@ class VoiceChangerPipeline(
                         streamAudioChunks = false,
                         onSourceSubtitle = { src ->
                             if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
-                            if (turnSeq < highestCommittedTurnSeq.get()) return@runSession
-                            if (!ast2SentenceActive) {
+                            if (!claimOrCheckSubtitleOrder(turnSeq)) return@runSession
+                            if (turnSeq == latestAst2TurnSeq.get() && !ast2SentenceActive) {
                                 ast2SentenceActive = true
                                 ast2SentenceAnchorMs = System.currentTimeMillis()
                                 firstTranslatedAt = 0L
                             }
+                            val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
+                            val clearOldTranslation = isNewSubtitleTurn || sentenceEndedInTurn
+                            if (sentenceEndedInTurn) {
+                                sentenceEndedInTurn = false
+                            }
                             _metrics.update {
                                 it.copy(
                                     liveSubtitle = src,
+                                    lastTranslatedText = if (clearOldTranslation) "" else it.lastTranslatedText,
                                     asrActive = true,
                                     translatingActive = true,
                                 )
@@ -2124,27 +2180,30 @@ class VoiceChangerPipeline(
                         },
                         onTranslatedSubtitle = { tr ->
                             if (turnEpoch != configEpoch.get() || tr.isEmpty()) return@runSession
-                            if (!ensureTurnOrderReady()) return@runSession
-                            if (!ast2SentenceActive) {
+                            if (!claimOrCheckSubtitleOrder(turnSeq)) return@runSession
+                            if (turnSeq == latestAst2TurnSeq.get() && !ast2SentenceActive) {
                                 ast2SentenceActive = true
                                 ast2SentenceAnchorMs = System.currentTimeMillis()
                                 firstTranslatedAt = 0L
                             }
+                            sentenceEndedInTurn = false
+                            lastSubtitleSourceTurnSeq.set(turnSeq)
                             latestTranslated = tr
                             if (firstTranslatedAt == 0L) {
                                 firstTranslatedAt = System.currentTimeMillis()
                             }
+                            val anchor = if (turnSeq == latestAst2TurnSeq.get()) ast2SentenceAnchorMs else startedAt
                             _metrics.update {
                                 it.copy(
                                     lastTranslatedText = tr,
                                     translatingActive = true,
-                                    lastTranslationLatencyMs = (firstTranslatedAt - ast2SentenceAnchorMs).coerceAtLeast(1L),
+                                    lastTranslationLatencyMs = (firstTranslatedAt - anchor).coerceAtLeast(1L),
                                 )
                             }
                         },
                         onTranslatedAudio24k = { chunk24k ->
                             if (turnEpoch != configEpoch.get() || chunk24k.isEmpty()) return@runSession
-                            if (!ensureTurnOrderReady()) return@runSession
+                            if (!ensureAudioOrderReady()) return@runSession
                             if (modeFlow.value == VoiceMode.AI_CHANGE &&
                                 settingsFlow.value.sceneMode == SceneMode.TRANSLATE
                             ) {
@@ -2153,7 +2212,8 @@ class VoiceChangerPipeline(
                                     val slice = if (chunk24k.size <= remainingCap) chunk24k else chunk24k.copyOf(remainingCap)
                                     val turn = currentAstTurn ?: StreamingSpeechTurn(
                                         text = latestTranslated.ifBlank { _metrics.value.liveSubtitle },
-                                        enqueuedAtMs = ast2SentenceAnchorMs,
+                                        // 以说话停顿时刻为基准统计系统延迟，避免把用户自己说话的数秒算进首音延迟
+                                        enqueuedAtMs = ast2LastSpeechAtMs.coerceAtLeast(startedAt),
                                         epoch = turnEpoch,
                                         prebufferBytes = LIVE_FEED_CHUNK_BYTES,
                                         turnSeq = turnSeq,
@@ -2171,10 +2231,14 @@ class VoiceChangerPipeline(
                             currentAstTurn = null
                             currentAstBytes = 0
                             firstTranslatedAt = 0L
+                            sentenceEndedInTurn = true
                             if (turnEpoch != configEpoch.get()) return@runSession
-                            // 仅最新 AST2 回合可复位全局句活跃标记与翻译指示灯，防止旧回合尾包误抬高新回合 VAD 门限
+                            // 仅最新 AST2 回合且当前不在说话时复位句活跃标记，避免前一句滞后尾包抬高正在说下句的 VAD 门限
                             if (turnSeq == latestAst2TurnSeq.get()) {
-                                ast2SentenceActive = false
+                                val speakingNow = _metrics.value.vadSpeaking
+                                if (!speakingNow) {
+                                    ast2SentenceActive = false
+                                }
                                 _metrics.update {
                                     it.copy(
                                         asrActive = it.vadSpeaking,
@@ -2268,8 +2332,17 @@ class VoiceChangerPipeline(
                     splitMode = splitMode,
                     sourceLang = asrSourceLang,
                     onPreview = { text ->
-                        if (turnEpoch != configEpoch.get() || turnSeq < highestCommittedTurnSeq.get()) return@invokeAsrStream
-                        _metrics.update { it.copy(liveSubtitle = text) }
+                        if (turnEpoch != configEpoch.get() || !claimOrCheckSubtitleOrder(turnSeq)) return@invokeAsrStream
+                        val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
+                        val clearOldTranslation = isNewSubtitleTurn &&
+                            settingsFlow.value.sceneMode == SceneMode.TRANSLATE &&
+                            text.isNotBlank()
+                        _metrics.update {
+                            it.copy(
+                                liveSubtitle = text,
+                                lastTranslatedText = if (clearOldTranslation) "" else it.lastTranslatedText,
+                            )
+                        }
                     },
                     onDefiniteClause = { clause ->
                         if (turnEpoch != configEpoch.get()) return@invokeAsrStream
@@ -2512,8 +2585,8 @@ class VoiceChangerPipeline(
         private const val STAGED_DRAIN_WAIT_TIMEOUT_MS = 3_000L
         private const val MAX_STAGED_RECORD_MS = 55_000
         private const val MAX_STAGED_PCM_BYTES = PCM_24K_BYTES_PER_SEC * 60 // 最长 60 秒语音条
-        /** 同配置代次内相邻回合的有界等待上限：正常抖动严格 1->2 保序，超时自动跳过绝不倒播。 */
-        internal const val SAME_EPOCH_ORDER_WAIT_MS = 1_800L
+        /** 同配置代次内相邻音频回合的有界等待上限：字幕已与音频解耦，仅在后句收齐音频后才额外等 2.0s，兼顾零丢句与卡死快速止损。 */
+        internal const val SAME_EPOCH_ORDER_WAIT_MS = 2_000L
         /** R06/B01：后句已在排队时，对卡死不完整旧流每 250ms 轮询并最多等待 2.5s，避免旧流卡死阻塞新句播放。 */
         private const val LIVE_STALL_POLL_STEP_MS = 250L
         private const val LIVE_STALLED_TURN_TIMEOUT_MS = 2_500L

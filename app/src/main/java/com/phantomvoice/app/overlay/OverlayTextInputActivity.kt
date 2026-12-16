@@ -68,12 +68,15 @@ class OverlayTextInputActivity : ComponentActivity() {
     private lateinit var synthBtn: TextView
 
     private var engineRunning = true
+    private var currentSceneMode = SceneMode.RECORD_SEND
+    private var currentVoiceMode = VoiceMode.AI_CHANGE
     private var voiceNameLabel = "豆包 3.0"
     private var defaultTitle = "文字合成"
     private var translateTargetLabel = ""
     private var showingTransientError = false
     private var dismissing = false
     private var submitting = false
+    private var activeSubmitToken = ""
     private var submitJob: kotlinx.coroutines.Job? = null
     private var statusTopPx = 0
     private var navBottomPx = 0
@@ -498,6 +501,8 @@ class OverlayTextInputActivity : ComponentActivity() {
 
     private fun applyLiveSnapshot(snap: RuntimeSnapshot) {
         engineRunning = snap.runState == EngineRunState.RUNNING
+        currentSceneMode = snap.sceneMode
+        currentVoiceMode = snap.mode
         if (snap.runState != EngineRunState.STOPPED) {
             if (snap.speakerId.isNotBlank()) {
                 voiceNameLabel = DoubaoVoicePresets.displayName(snap.speakerId, snap.customVoices)
@@ -526,12 +531,18 @@ class OverlayTextInputActivity : ComponentActivity() {
     }
 
     private fun syncEngineStateUi() {
+        val canSubmitNow = engineRunning &&
+            currentSceneMode == SceneMode.RECORD_SEND &&
+            currentVoiceMode == VoiceMode.AI_CHANGE
         synthBtn.text = when {
             !engineRunning -> "请先启动引擎"
+            currentSceneMode != SceneMode.RECORD_SEND -> "需录音发送场景"
+            currentVoiceMode == VoiceMode.MUTE -> "已闭麦 · 先解除"
+            currentVoiceMode != VoiceMode.AI_CHANGE -> "需 AI 变声模式"
             translateTargetLabel.isNotBlank() -> "译并合成"
             else -> "合成变声"
         }
-        synthBtn.background = roundedBg((if (engineRunning) TERRACOTTA else INK_FAINT).toColorInt(), dp(18f))
+        synthBtn.background = roundedBg((if (canSubmitNow) TERRACOTTA else INK_FAINT).toColorInt(), dp(18f))
     }
 
     /**
@@ -653,6 +664,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         }
         // B04/M06：派单前按唯一 requestToken 登记独立等待槽，防止与其他请求并发覆盖，并区分“明确拒绝”与“尚未确认”
         val reqToken = "overlay-${System.nanoTime()}"
+        activeSubmitToken = reqToken
         savedDraft = rawText
         submitting = true
         synthBtn.isEnabled = false
@@ -675,20 +687,27 @@ class OverlayTextInputActivity : ComponentActivity() {
             showTitleError("提交失败 · 草稿已保留")
             return
         }
-        // 即使浮卡在回执到达前被用户提前关闭，仍在主线程等待最多 1.5s 确认受理后清掉匹配 savedDraft，避免下次打开重复回填
+        // 统一 1.5s 回执生命周期：即使浮卡被提前关闭也能清掉匹配草稿；若 800ms 后才迟到受理且浮卡未发起新提交，直接收起避免重复合成
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
             val accepted = try {
                 withTimeoutOrNull(1_500L) { waiter.await() }
             } finally {
                 PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             }
-            if (accepted == true && savedDraft == rawText) {
-                savedDraft = ""
+            if (accepted == true) {
+                if (savedDraft == rawText) {
+                    savedDraft = ""
+                }
+                if (!isFinishing && !isDestroyed && !dismissing && activeSubmitToken == reqToken) {
+                    submitting = false
+                    dismissSmoothly()
+                }
             }
         }
         submitJob?.cancel()
         submitJob = lifecycleScope.launch {
-            val accepted: Boolean? = withTimeoutOrNull(800L) { waiter.await() }
+            val accepted: Boolean? = withTimeoutOrNull(1_200L) { waiter.await() }
+            if (activeSubmitToken != reqToken) return@launch
             submitting = false
             if (!isFinishing && !isDestroyed) {
                 when (accepted) {
