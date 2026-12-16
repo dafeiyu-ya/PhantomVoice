@@ -2603,4 +2603,29 @@ class PhantomVoiceUnitTest {
         assertTrue(result)
         com.phantomvoice.app.service.PhantomRuntimeHub.clearSynthesizeWaiter(token)
     }
+
+    @Test
+    fun incrementalClauseEmitterIgnoresAsciiCaseAndItnNumeralRewritesWithoutReplaying() {
+        // 1. 英文预览小写 → 定稿首字母大写：后续预览不停摆，终包只吐未播尾句，绝不整句重播
+        val enEmitter = IncrementalClauseEmitter(strongPunctOnly = true)
+        assertEquals("hello world.", enEmitter.onPreview("hello world. how are"))
+        assertEquals("How are you?", enEmitter.onPreview("Hello world. How are you? We"))
+        assertEquals("We go now.", enEmitter.flushTail("Hello world. How are you? We go now."))
+
+        // 2. 中文数字 ITN 改写（三点 -> 3点）：精准锚定已播终点，仅吐剩余尾句
+        val itnEmitter = IncrementalClauseEmitter(strongPunctOnly = true)
+        assertEquals("明天三点见。", itnEmitter.onPreview("明天三点见。不见"))
+        assertEquals("不见不散", itnEmitter.flushTail("明天3点见。不见不散"))
+
+        // 3. 句首数字 ITN 改写（三点半 -> 3点半）同样零重播
+        val headItn = IncrementalClauseEmitter(strongPunctOnly = true)
+        assertEquals("三点半出发。", headItn.onPreview("三点半出发。记得"))
+        assertEquals("记得带伞", headItn.flushTail("3点半出发。记得带伞"))
+
+        // 4. 真实语义否定回改（非数字 ITN）依然保留修正后的否定词
+        val semRev = IncrementalClauseEmitter()
+        assertEquals("明天三点见，", semRev.onPreview("明天三点见，记得"))
+        val revised = semRev.flushTail("明天三点不见，改天吧")
+        assertTrue("非数字语义回改必须保留否定词修正: $revised", revised != null && revised.contains("不见"))
+    }
 }

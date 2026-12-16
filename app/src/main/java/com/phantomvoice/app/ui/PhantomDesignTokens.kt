@@ -80,10 +80,6 @@ internal val InkFaint = Color(0xFF9E9589)      // 极淡注脚灰
 internal val PageHorizontalPadding = 20.dp
 internal val EditorialEaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
-/**
- * 全局缓存 5 瓣波浪徽章头像（全生命周期仅解码缩放一次，杜绝切页回首页时的主线程解码掉帧）。
- */
-
 private val WarmEditorialColorScheme = lightColorScheme(
     primary = Terracotta,
     onPrimary = Color(0xFFFFFCF7),

@@ -21,8 +21,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -40,9 +40,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -52,11 +54,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 /**
  * 暖纸编辑风统一底部抽屉容器：
@@ -84,6 +85,9 @@ internal fun EditorialBottomSheetOverlay(
     var renderOverlay by remember { mutableStateOf(visible) }
     var sheetHeightPx by remember { mutableFloatStateOf(defaultSheetHeightPx) }
     var isDragging by remember { mutableStateOf(false) }
+    var isDismissing by remember { mutableStateOf(false) }
+    // 同步跟踪当前手势位移，避免高频触控或快甩时异步 snapTo 晚于 onPreFling 导致抽屉定格半空
+    var liveDragY by remember { mutableFloatStateOf(0f) }
 
     // progress: 0f = 完全收起（在屏外底部），1f = 完全展开
     val reveal = remember { Animatable(if (visible) 1f else 0f) }
@@ -92,6 +96,9 @@ internal fun EditorialBottomSheetOverlay(
     LaunchedEffect(visible) {
         if (visible) {
             renderOverlay = true
+            isDismissing = false
+            isDragging = false
+            liveDragY = 0f
             dragOffsetY.snapTo(0f)
             reveal.animateTo(
                 targetValue = 1f,
@@ -101,6 +108,8 @@ internal fun EditorialBottomSheetOverlay(
                 ),
             )
         } else if (renderOverlay) {
+            isDismissing = true
+            isDragging = false
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
             if (dragOffsetY.value < sheetHeightPx * 0.85f) {
@@ -111,27 +120,40 @@ internal fun EditorialBottomSheetOverlay(
             } else {
                 reveal.snapTo(0f)
             }
+            liveDragY = 0f
             dragOffsetY.snapTo(0f)
+            isDismissing = false
             renderOverlay = false
         }
     }
 
     if (!renderOverlay) return
 
-    BackHandler(enabled = visible) {
+    BackHandler(enabled = visible && !isDismissing) {
         if (currentOnBackOverride?.invoke() != true) {
+            isDismissing = true
             currentOnDismiss()
+        }
+    }
+
+    fun snapDragImmediate(next: Float) {
+        liveDragY = next
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            dragOffsetY.snapTo(next)
         }
     }
 
     fun settleDrag(velocityY: Float) {
         isDragging = false
-        val currentOffset = dragOffsetY.value
+        if (isDismissing) return
+        val currentOffset = maxOf(liveDragY, dragOffsetY.value)
         val shouldDismiss = currentOffset >= dismissDistancePx ||
             (velocityY >= dismissVelocityPx && currentOffset > dismissDistancePx * 0.22f)
         if (shouldDismiss) {
+            isDismissing = true
             scope.launch {
                 val targetY = maxOf(sheetHeightPx, defaultSheetHeightPx)
+                liveDragY = targetY
                 dragOffsetY.animateTo(
                     targetValue = targetY,
                     animationSpec = tween(durationMillis = 180, easing = EditorialEaseOut),
@@ -140,6 +162,7 @@ internal fun EditorialBottomSheetOverlay(
             }
         } else {
             scope.launch {
+                liveDragY = 0f
                 dragOffsetY.animateTo(
                     targetValue = 0f,
                     animationSpec = spring(
@@ -155,14 +178,14 @@ internal fun EditorialBottomSheetOverlay(
     val nestedScrollConnection = remember(dismissDistancePx, dismissVelocityPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                if (source != NestedScrollSource.UserInput || isDismissing) return Offset.Zero
                 val dy = available.y
                 // 当抽屉已被拉下偏移时，向上回拉优先把抽屉拉回原位，再滚列表
-                if (dy < 0f && dragOffsetY.value > 0f) {
+                if (dy < 0f && liveDragY > 0f) {
                     isDragging = true
-                    val next = (dragOffsetY.value + dy).coerceAtLeast(0f)
-                    val consumedY = next - dragOffsetY.value
-                    scope.launch { dragOffsetY.snapTo(next) }
+                    val next = (liveDragY + dy).coerceAtLeast(0f)
+                    val consumedY = next - liveDragY
+                    snapDragImmediate(next)
                     return Offset(0f, consumedY)
                 }
                 return Offset.Zero
@@ -173,32 +196,33 @@ internal fun EditorialBottomSheetOverlay(
                 available: Offset,
                 source: NestedScrollSource,
             ): Offset {
-                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                if (source != NestedScrollSource.UserInput || isDismissing) return Offset.Zero
                 val dy = available.y
                 // 列表已到顶部、仍有向下剩余滑动量 → 接管为下拉关闭抽屉
                 if (dy > 0f) {
                     isDragging = true
-                    val next = (dragOffsetY.value + dy).coerceAtLeast(0f)
-                    scope.launch { dragOffsetY.snapTo(next) }
+                    val next = (liveDragY + dy).coerceAtLeast(0f)
+                    snapDragImmediate(next)
                     return Offset(0f, dy)
                 }
                 return Offset.Zero
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                if (dragOffsetY.value > 0f) {
+                if (isDismissing) return Velocity.Zero
+                val hadDrag = isDragging || liveDragY > 0f
+                isDragging = false
+                if (liveDragY > 0f) {
                     settleDrag(available.y)
                     return available
+                }
+                if (hadDrag) {
+                    snapDragImmediate(0f)
                 }
                 return Velocity.Zero
             }
         }
     }
-
-    val safeHeight = maxOf(sheetHeightPx, 1f)
-    val dragDismissProgress = (dragOffsetY.value / safeHeight).coerceIn(0f, 1f)
-    val scrimAlpha = (reveal.value * (1f - dragDismissProgress)).coerceIn(0f, 1f) * 0.36f
-    val translateY = ((1f - reveal.value) * safeHeight + dragOffsetY.value).roundToInt()
 
     val handleWidth by animateDpAsState(
         targetValue = if (isDragging) 48.dp else 38.dp,
@@ -212,15 +236,28 @@ internal fun EditorialBottomSheetOverlay(
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // 联动暗遮罩（下拉时实时同步变淡）
+        // 联动暗遮罩（drawBehind 渲染层读取进度，零组合重组）
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF1F1C18).copy(alpha = scrimAlpha))
+                .drawBehind {
+                    val safeHeight = maxOf(sheetHeightPx, 1f)
+                    val dragDismissProgress = (dragOffsetY.value / safeHeight).coerceIn(0f, 1f)
+                    val scrimAlpha = (reveal.value * (1f - dragDismissProgress)).coerceIn(0f, 1f) * 0.36f
+                    if (scrimAlpha > 0.001f) {
+                        drawRect(Color(0xFF1F1C18).copy(alpha = scrimAlpha))
+                    }
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = { currentOnDismiss() },
+                    enabled = !isDismissing,
+                    onClick = {
+                        if (!isDismissing) {
+                            isDismissing = true
+                            currentOnDismiss()
+                        }
+                    },
                 ),
         )
 
@@ -229,10 +266,14 @@ internal fun EditorialBottomSheetOverlay(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .statusBarsPadding()
                 .onSizeChanged { sz ->
                     if (sz.height > 0) sheetHeightPx = sz.height.toFloat()
                 }
-                .offset { IntOffset(0, translateY) }
+                .graphicsLayer {
+                    val safeHeight = maxOf(sheetHeightPx, 1f)
+                    translationY = (1f - reveal.value) * safeHeight + dragOffsetY.value
+                }
                 .nestedScroll(nestedScrollConnection)
                 .shadow(
                     elevation = 18.dp,
@@ -256,6 +297,7 @@ internal fun EditorialBottomSheetOverlay(
                     var totalDragY = 0f
                     detectVerticalDragGestures(
                         onDragStart = {
+                            if (isDismissing) return@detectVerticalDragGestures
                             focusManager.clearFocus()
                             keyboardController?.hide()
                             totalDragY = 0f
@@ -263,24 +305,27 @@ internal fun EditorialBottomSheetOverlay(
                             isDragging = true
                         },
                         onDragEnd = {
+                            if (isDismissing) return@detectVerticalDragGestures
                             val vy = tracker.calculateVelocity().y
                             settleDrag(vy)
                         },
                         onDragCancel = {
+                            if (isDismissing) return@detectVerticalDragGestures
                             settleDrag(0f)
                         },
                         onVerticalDrag = { change, dragAmount ->
+                            if (isDismissing) return@detectVerticalDragGestures
                             change.consume()
                             totalDragY += dragAmount
                             tracker.addPosition(change.uptimeMillis, Offset(0f, totalDragY))
-                            val current = dragOffsetY.value
+                            val current = liveDragY
                             val next = if (current + dragAmount < 0f) {
                                 // 向上微拉柔和橡皮筋阻尼（最多上浮 10px）
                                 (current + dragAmount * 0.14f).coerceAtLeast(-10f)
                             } else {
                                 (current + dragAmount).coerceAtLeast(0f)
                             }
-                            scope.launch { dragOffsetY.snapTo(next) }
+                            snapDragImmediate(next)
                         },
                     )
                 }

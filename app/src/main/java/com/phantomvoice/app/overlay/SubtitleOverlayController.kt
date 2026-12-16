@@ -14,6 +14,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -159,15 +160,16 @@ class SubtitleOverlayController(
         }
 
         val hasContent = src.isNotEmpty() || tr.isNotEmpty() || err.isNotEmpty()
-        val fingerprint = "$src|$tr|$err|${snapshot.remoteListeningActive}|${snapshot.remoteSubtitleEventSeq}"
+        // 仅以真实文本、错误与字幕事件序号构成指纹，移出 remoteListeningActive 防止 BGM/杂音误唤醒已淡出的旧字幕
+        val fingerprint = "$src|$tr|$err|${snapshot.remoteSubtitleEventSeq}"
         val justLocked = locked && !wasLockedBefore
         if (!locked) {
             mainHandler.removeCallbacks(autoFadeRunnable)
             root.animate().cancel()
             root.alpha = 1f
-        } else if (hasContent || snapshot.remoteListeningActive) {
-            // 仅在真正有新字幕/错误/监听状态事件或刚重新锁定时才淡入并重置 10s 倒计时，
-            // 绝不因无关遥测（如每 500ms 刷新的麦克风 RMS）无限续期或唤醒已淡出字幕（修复 D01）！
+        } else if (hasContent) {
+            // 仅在真正有新字幕/错误/事件序号变化或刚重新锁定时才淡入并重置 10s 倒计时，
+            // 绝不因无关遥测或非语音杂音唤醒已淡出字幕（修复 D01）！
             if (fingerprint != lastSubtitleFingerprint || justLocked) {
                 lastSubtitleFingerprint = fingerprint
                 root.animate().cancel()
@@ -179,7 +181,8 @@ class SubtitleOverlayController(
             // 刚打开尚未收到语音：短暂轻提示 3.5 秒后自动淡隐，保持屏幕干净
             if (lastSubtitleFingerprint.isEmpty() || justLocked) {
                 lastSubtitleFingerprint = "__standby__"
-                root.alpha = 0.88f
+                root.animate().cancel()
+                root.animate().alpha(0.88f).setDuration(180L).start()
                 mainHandler.removeCallbacks(autoFadeRunnable)
                 mainHandler.postDelayed(autoFadeRunnable, 3_500L)
             }
@@ -204,6 +207,7 @@ class SubtitleOverlayController(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             background = bg
+            alpha = 0f
             setPadding(dpInt(11f), dpInt(6f), dpInt(11f), dpInt(7f))
             elevation = dp(2.5f)
         }
@@ -348,7 +352,12 @@ class SubtitleOverlayController(
     private fun screenBounds(): Rect = wm.currentWindowMetrics.bounds
 
     private fun clampSubtitleY(bounds: Rect, yPx: Int): Int {
-        val minY = dpInt(28f)
+        val topInset = runCatching {
+            wm.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())
+                .top
+        }.getOrDefault(dpInt(28f))
+        val minY = maxOf(dpInt(12f), topInset + dpInt(4f))
         val estH = maxOf(rootView?.height ?: 0, dpInt(108f))
         val byHeight = (bounds.height() - estH - dpInt(16f)).coerceAtLeast(minY)
         val maxY = minOf((bounds.height() * 0.82f).toInt(), byHeight).coerceAtLeast(minY)

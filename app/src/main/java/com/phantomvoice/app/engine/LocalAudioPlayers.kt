@@ -491,10 +491,12 @@ class LocalMonitorPlayer(
                             val leadRes = writeInterruptible(track, leadSilence, leadWritten, item.generation)
                             if (leadRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
                                 audioModeSwitched = true
+                            } else if (leadRes < 0 && running.get() && item.generation == queue.currentGeneration()) {
+                                audioWriteFailed = true
                             }
                         }
                         var totalAudioWritten = firstWritten
-                        if (!audioModeSwitched && firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
+                        if (!audioModeSwitched && !audioWriteFailed && firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
                             val remRes = writeInterruptible(track, stereo48k, firstWritten, item.generation)
                             if (remRes > 0) {
                                 totalAudioWritten += remRes
@@ -506,6 +508,7 @@ class LocalMonitorPlayer(
                         }
                         if (audioModeSwitched) {
                             releaseTrack(expectedGen = myGen)
+                            upsampler.reset()
                             playing = false
                             isPlaying.set(false)
                         } else if (audioWriteFailed) {
@@ -522,6 +525,7 @@ class LocalMonitorPlayer(
                             runCatching { onPlaybackSuccess() }
                         } else if (writeRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
                             releaseTrack(expectedGen = myGen)
+                            upsampler.reset()
                             playing = false
                             isPlaying.set(false)
                         } else if (writeRes < 0 && running.get() && item.generation == queue.currentGeneration()) {

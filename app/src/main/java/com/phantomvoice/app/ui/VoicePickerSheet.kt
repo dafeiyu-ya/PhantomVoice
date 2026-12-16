@@ -24,13 +24,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -96,6 +99,13 @@ internal fun VoicePickerSheetOverlay(
     val keyboardController = LocalSoftwareKeyboardController.current
     var editingVoice by remember { mutableStateOf<CustomVoicePreset?>(null) }
     var showCustomEditor by remember { mutableStateOf(false) }
+
+    LaunchedEffect(visible) {
+        if (!visible) {
+            showCustomEditor = false
+            editingVoice = null
+        }
+    }
 
     val queryState = rememberTextFieldState()
     val query = queryState.text.toString()
@@ -694,6 +704,7 @@ private fun CustomVoiceEditorOverlay(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .statusBarsPadding()
                 .clip(RoundedCornerShape(22.dp))
                 .background(PaperBg)
                 .border(0.85.dp, Hairline, RoundedCornerShape(22.dp))
@@ -704,6 +715,7 @@ private fun CustomVoiceEditorOverlay(
                     focusManager.clearFocus()
                     keyboardController?.hide()
                 }
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {

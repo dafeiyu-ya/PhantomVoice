@@ -274,11 +274,11 @@ class VoiceChangerService : Service() {
         }
     }
 
-    private fun scheduleBridgeRestartDebounced() {
+    private fun scheduleBridgeRestartDebounced(delayMs: Long = 350L) {
         bridgeRestartDebounceJob?.cancel()
         val myGen = launchGeneration
         bridgeRestartDebounceJob = scope.launch {
-            delay(350L)
+            delay(delayMs)
             if (myGen != launchGeneration || bridgeHost == null || yieldedForCall || !userWantsRunning) return@launch
             val latestAfterDelay = settingsState.value
             if (latestAfterDelay.targetPackages != activeTargetSignature ||
@@ -482,12 +482,16 @@ class VoiceChangerService : Service() {
             try {
                 saved = settingsStore.update(transform)
             } finally {
+                if (!saved) {
+                    // 重叠写中前序失败也必须并入脏标记，确保最后一次写完成后统一回滚对齐
+                    deferredSettingsDirty = true
+                }
                 pendingOptimisticWrites = (pendingOptimisticWrites - 1).coerceAtLeast(0)
-                if (pendingOptimisticWrites == 0 && (!saved || deferredSettingsDirty)) {
-                    deferredSettingsDirty = false
-                    // 仅在全部在途乐观写落盘后读取最新持久化值，并在挂起返回后二次核验序号防覆盖新操作
+                if (pendingOptimisticWrites == 0 && deferredSettingsDirty) {
+                    // 仅在全部在途乐观写落盘后读取最新持久化值，并在确认提交时才清零脏标记，防挂起窗内新无变更写丢同步
                     val persisted = runCatching { settingsStore.current() }.getOrNull()
                     if (persisted != null && pendingOptimisticWrites == 0 && optimisticWriteSeq == mySeq) {
+                        deferredSettingsDirty = false
                         applyCollectedSettings(persisted)
                     }
                 }
@@ -1256,12 +1260,7 @@ class VoiceChangerService : Service() {
                 if (latestNow.targetPackages != activeTargetSignature ||
                     latestNow.bridgeBackendMode != activeBackendMode
                 ) {
-                    scope.launch {
-                        delay(200L)
-                        if (myGen == launchGeneration && userWantsRunning && !yieldedForCall) {
-                            launchBridgeAndPipeline(settingsState.value)
-                        }
-                    }
+                    scheduleBridgeRestartDebounced(delayMs = 200L)
                 } else if (latestNowTracks != activeRemoteCaptureTracks || latestNowMute != activeMuteOriginalRemote) {
                     scheduleRemotePolicyReconfig(delayMs = 0L)
                 }

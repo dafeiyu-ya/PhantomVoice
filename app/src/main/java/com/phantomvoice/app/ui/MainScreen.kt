@@ -88,6 +88,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -150,9 +151,11 @@ import com.phantomvoice.app.service.StartBlockerAction
 import com.phantomvoice.app.service.StartBlockerSettingsSection
 import com.phantomvoice.app.translation.TranslationEngineType
 import com.phantomvoice.app.translation.TranslationLanguages
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -163,6 +166,8 @@ import kotlin.math.sin
 private object VoiceLogoCache {
     @Volatile
     private var cached: ImageBitmap? = null
+
+    fun peek(): ImageBitmap? = cached
 
     fun getOrLoad(context: Context): ImageBitmap? {
         cached?.let { return it }
@@ -198,7 +203,7 @@ fun PhantomMainScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val settings by viewModel.settings.collectAsState()
     val settingsCorrupted by viewModel.settingsCorrupted.collectAsState()
-    val runtime by viewModel.runtime.collectAsState()
+    val runtime by viewModel.runtimeUi.collectAsState()
     val headsetConnected by viewModel.headsetConnected.collectAsState()
     val shizukuStatus by viewModel.shizukuStatus.collectAsState()
     val startBlocker by viewModel.startBlocker.collectAsState()
@@ -424,6 +429,7 @@ fun PhantomMainScreen(
                             settingsCorrupted = settingsCorrupted,
                             isTabVisible = selectedTab == 2,
                             runtime = runtime,
+                            micRmsFlow = viewModel.micRmsFlow,
                             shizukuStatus = shizukuStatus,
                             mcpRuntime = mcpRuntime,
                             previewStatus = previewStatus,
@@ -1171,6 +1177,8 @@ private fun EditorialBottomBar(
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 letterSpacing = 0.3.sp,
                                 maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -1244,21 +1252,23 @@ private fun ConsoleTab(
             pagerState.animateScrollToPage(targetSettingPage)
         }
     }
-    // 在手势/翻页动画彻底落定后校验可见页与最新业务场景一致，消除首帧闭包捕获旧 sceneMode 导致滑回实时对话失效
+    // 在手势/翻页动画彻底落定后校验可见页与最新业务场景一致，消除拖动中途逐帧 scrollBy 误触发引擎场景热切
+    var isAnchoredDragging by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState) {
         var wasScrolling = false
-        androidx.compose.runtime.snapshotFlow { pagerState.isScrollInProgress to pagerState.settledPage }
-            .collect { (scrolling, settled) ->
-                if (scrolling) {
-                    wasScrolling = true
-                } else if (wasScrolling) {
-                    wasScrolling = false
-                    val pageMode = pageToScene(settled)
-                    if (latestSceneMode != pageMode) {
-                        latestOnSelectSceneMode(pageMode)
-                    }
+        androidx.compose.runtime.snapshotFlow {
+            Triple(pagerState.isScrollInProgress, isAnchoredDragging, pagerState.settledPage)
+        }.collect { (scrolling, anchoredDragging, settled) ->
+            if (scrolling || anchoredDragging) {
+                wasScrolling = true
+            } else if (wasScrolling) {
+                wasScrolling = false
+                val pageMode = pageToScene(settled)
+                if (latestSceneMode != pageMode) {
+                    latestOnSelectSceneMode(pageMode)
                 }
             }
+        }
     }
 
     val pagerProgress = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 2f)
@@ -1313,6 +1323,7 @@ private fun ConsoleTab(
     }
 
     val targetRimColor = when {
+        runtime.runState == EngineRunState.ERROR -> Rust.copy(alpha = 0.65f)
         !isActive -> Hairline
         runtime.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL || settings.voiceMode == VoiceMode.MUTE -> InkFaint
         !isRecord && settings.voiceMode == VoiceMode.PASSTHROUGH -> Ochre
@@ -1406,6 +1417,7 @@ private fun ConsoleTab(
         var startPage = 0
         detectHorizontalDragGestures(
             onDragStart = {
+                isAnchoredDragging = true
                 totalDrag = 0f
                 startPage = pagerState.currentPage
                 velocityTracker.resetTracking()
@@ -1423,11 +1435,23 @@ private fun ConsoleTab(
                     vx > flickVelocityThresholdPx || totalDrag > distanceThresholdPx -> (startPage - 1).coerceAtLeast(0)
                     else -> curFrac.roundToInt().coerceIn(0, 2)
                 }
-                pagerScope.launch { pagerState.animateScrollToPage(target) }
+                pagerScope.launch {
+                    try {
+                        pagerState.animateScrollToPage(target)
+                    } finally {
+                        isAnchoredDragging = false
+                    }
+                }
             },
             onDragCancel = {
                 val curFrac = (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 2f)
-                pagerScope.launch { pagerState.animateScrollToPage(curFrac.roundToInt().coerceIn(0, 2)) }
+                pagerScope.launch {
+                    try {
+                        pagerState.animateScrollToPage(curFrac.roundToInt().coerceIn(0, 2))
+                    } finally {
+                        isAnchoredDragging = false
+                    }
+                }
             },
         )
     }
@@ -1540,7 +1564,7 @@ private fun ConsoleTab(
                 }
 
                 AnimatedContent(
-                    targetState = heroSub,
+                    targetState = heroSub to (runtime.runState == EngineRunState.ERROR),
                     transitionSpec = {
                         (
                             fadeIn(tween(210, easing = EditorialEaseOut)) +
@@ -1551,10 +1575,10 @@ private fun ConsoleTab(
                             ) using SizeTransform(clip = false)
                     },
                     label = "hero_sub_fade",
-                ) { subText ->
+                ) { (subText, subIsError) ->
                     Text(
                         text = subText,
-                        color = if (runtime.runState == EngineRunState.ERROR) Rust else InkSub,
+                        color = if (subIsError) Rust else InkSub,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
                         textAlign = TextAlign.Center,
@@ -1634,7 +1658,11 @@ private fun ConsoleTab(
                                 Text("停止", color = InkSub, fontSize = 12.5.sp)
                             }
                         } else if (key.startsWith("record_")) {
-                            val (btnLabel, btnColor, btnAction) = when (m.stagedState) {
+                            // 严格按 AnimatedContent 入参 key 解析枚举，杜绝 140ms 交叉淡化期退场层读最新 stagedState 导致按钮重影
+                            val keyStagedState = runCatching {
+                                StagedClipState.valueOf(key.removePrefix("record_"))
+                            }.getOrDefault(StagedClipState.IDLE)
+                            val (btnLabel, btnColor, btnAction) = when (keyStagedState) {
                                 StagedClipState.IDLE, StagedClipState.DONE -> Triple("开始预录", Terracotta, onStartRecordClip)
                                 StagedClipState.RECORDING -> Triple("完成合成", Rust, onFinishRecordClip)
                                 StagedClipState.SYNTHESIZING -> Triple("取消", InkSub, onCancelRecordClip)
@@ -1649,7 +1677,7 @@ private fun ConsoleTab(
                             ) {
                                 Text(btnLabel, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                             }
-                            if (m.stagedState == StagedClipState.READY) {
+                            if (keyStagedState == StagedClipState.READY) {
                                 OutlinedButton(
                                     onClick = onStartRecordClip,
                                     shape = RoundedCornerShape(24.dp),
@@ -1804,6 +1832,7 @@ private fun ConsoleTab(
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 if (cardIsTranslate) {
                                     Text(
@@ -1893,6 +1922,8 @@ private fun ConsoleTab(
                                             color = Terracotta,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier.warmTapClickable(onClick = openTextSheet),
                                         )
                                     }
@@ -1906,6 +1937,8 @@ private fun ConsoleTab(
                                             text = "试听",
                                             color = if (canPreviewNow) InkSub else InkFaint,
                                             fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier.warmTapClickable(
                                                 enabled = canPreviewNow,
                                                 onClick = onPreviewStagedClip,
@@ -1918,6 +1951,8 @@ private fun ConsoleTab(
                                                 color = if (canRearmNow) Sage else InkFaint,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                softWrap = false,
                                                 modifier = Modifier.warmTapClickable(
                                                     enabled = canRearmNow,
                                                     onClick = onRearmStagedClip,
@@ -1928,6 +1963,8 @@ private fun ConsoleTab(
                                             text = "清空",
                                             color = InkSub,
                                             fontSize = 12.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier.warmTapClickable(
                                                 enabled = isRunning,
                                                 onClick = onClearStagedClip,
@@ -2194,8 +2231,8 @@ private fun ConsoleTab(
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Box(modifier = Modifier.fillMaxWidth()) {
-                                    // 错峰淡出/淡入（0..0.42 淡出，0.50..1.0 淡入），彻底消除左右滑动中段叠字重影
-                                    if (recordConfigBlend < 0.48f) {
+                                    // 错峰淡出/淡入（<=0.48 淡出，>0.48 淡入），消除 0.48 临界点高度塌陷与叠字重影
+                                    if (recordConfigBlend <= 0.48f) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -2445,7 +2482,11 @@ private fun WavyVoiceEmblem(
     onClick: () -> Unit,
 ) {
     val context = LocalContext.current
-    val logoImg: ImageBitmap? = remember { VoiceLogoCache.getOrLoad(context) }
+    val logoImg: ImageBitmap? by produceState(initialValue = VoiceLogoCache.peek(), key1 = context) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) { VoiceLogoCache.getOrLoad(context) }
+        }
+    }
     val wavePath = remember { Path() }
     val ripplePath = remember { Path() }
 
@@ -2550,10 +2591,10 @@ private fun WavyVoiceEmblem(
             }
             wavePath.close()
 
-            // 启动就绪涟漪：严格贴合主屏徽章的同相位 5 瓣有机波浪轮廓向外柔顺荡开渐隐
+            // 启动就绪涟漪：严格贴合主屏徽章的同相位 5 瓣有机波浪轮廓向外柔顺荡开渐隐（8dp 外扩防容器边缘裁切）
             val rp = rippleProgress.value
             if (rp < 0.995f) {
-                val expandPx = 11.dp.toPx() * rp
+                val expandPx = 8.dp.toPx() * rp
                 val rippleBaseR = baseR + expandPx
                 val rippleWaveAmp = waveAmp * (1f + 0.14f * rp)
                 ripplePath.reset()
@@ -2573,14 +2614,15 @@ private fun WavyVoiceEmblem(
             }
 
             drawPath(path = wavePath, color = PaperSheet)
-            if (logoImg != null) {
+            val resolvedLogo = logoImg
+            if (resolvedLogo != null) {
                 clipPath(wavePath) {
                     val breathScale = 1f + 0.016f * breath01
                     val side = (outerLimit * 2.02f * breathScale).roundToInt().coerceAtLeast(1)
                     val left = (cx - side / 2f).roundToInt()
                     val top = (cy - side / 2f).roundToInt()
                     drawImage(
-                        image = logoImg,
+                        image = resolvedLogo,
                         dstOffset = IntOffset(left, top),
                         dstSize = IntSize(side, side),
                         alpha = logoAlpha,

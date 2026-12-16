@@ -1,7 +1,10 @@
 package com.phantomvoice.app.overlay
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -20,6 +23,7 @@ import android.media.SoundPool
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.VibratorManager
 import android.provider.Settings
@@ -163,6 +167,9 @@ class FloatingOverlayController(
 
     private var lastPlacedOrbX: Int = -1
     private var lastPlacedOrbY: Int = -1
+    private var orbOnRightEdge: Boolean = false
+    private var screenInteractive: Boolean = true
+    private var screenStateReceiver: BroadcastReceiver? = null
     private var latestSnapshot = RuntimeSnapshot()
 
     private enum class OrbDrawerMode { NONE, VOICE, LANGUAGE }
@@ -386,6 +393,7 @@ class FloatingOverlayController(
                 lastAppliedOrbY = params.y
                 lastPlacedOrbX = params.x
                 lastPlacedOrbY = params.y
+                orbOnRightEdge = (params.x + orbSizePx / 2) >= bounds.width() / 2
                 runCatching { wm.updateViewLayout(root, params) }
                 orbView?.setEdgeGravityTarget(computeEdgeGravityTarget(params.x, bounds.width()))
                 snapRunning = false
@@ -407,10 +415,13 @@ class FloatingOverlayController(
         val initMargin = dockMarginPx
         val initMaxX = (initBounds.width() - orbSizePx - initMargin).coerceAtLeast(initMargin)
         val (initMinY, initMaxY) = orbVerticalBounds(initBounds.height())
-        val initOrbX = if (lastPlacedOrbX < 0 || lastPlacedOrbX + orbSizePx / 2 < initBounds.width() / 2) {
+        val initOrbX = if (lastPlacedOrbX < 0) {
+            orbOnRightEdge = false
             initMargin
-        } else {
+        } else if (orbOnRightEdge) {
             initMaxX
+        } else {
+            initMargin
         }
         val initOrbY = (if (lastPlacedOrbY >= 0) lastPlacedOrbY else dp(260f).toInt()).coerceIn(initMinY, initMaxY)
 
@@ -512,7 +523,7 @@ class FloatingOverlayController(
                     false
                 }
                 MotionEvent.ACTION_DOWN -> {
-                    if (expanded && activeDrawer == OrbDrawerMode.NONE && morphY < 0.05f) {
+                    if (expanded && activeDrawer == OrbDrawerMode.NONE && (morphY < 0.05f || morphYTarget == 0f)) {
                         val inReservedDrawerZone = if (expandUpward) {
                             ev.y < currentDrawerHeightPx
                         } else {
@@ -739,11 +750,14 @@ class FloatingOverlayController(
             }
         }
 
-        // 贴边隐藏微标手势：轻点唤出波浪球，上下拖动微调高度（dp 死区 + VSync 合并 + ACTION_CANCEL）
+        // 贴边隐藏微标手势：轻点或向内横向滑拉唤出波浪球，上下拖动微调高度（dp 死区 + VSync 合并 + ACTION_CANCEL）
         var peekStartY = 0
+        var peekTouchX = 0f
         var peekTouchY = 0f
         var peekDragging = false
+        var peekPulledOut = false
         val peekDragSlopPx = dp(6f)
+        val peekPullOutPx = dp(18f)
         peek.setOnTouchListener { v, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -751,12 +765,24 @@ class FloatingOverlayController(
                     peekStartY = oParams.y
                     lastAppliedOrbX = oParams.x
                     lastAppliedOrbY = oParams.y
+                    peekTouchX = ev.rawX
                     peekTouchY = ev.rawY
                     peekDragging = false
+                    peekPulledOut = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (peekPulledOut) return@setOnTouchListener true
+                    val dx = ev.rawX - peekTouchX
                     val dy = ev.rawY - peekTouchY
+                    val inwardDx = if (dockedOnRight) -dx else dx
+                    if (!peekDragging && inwardDx > peekPullOutPx && abs(dx) > abs(dy) * 1.2f) {
+                        peekPulledOut = true
+                        cancelPendingDragFlush(oRoot)
+                        hapticTick(16L)
+                        exitEdgeDockedMode()
+                        return@setOnTouchListener true
+                    }
                     if (!peekDragging && abs(dy) > peekDragSlopPx) {
                         peekDragging = true
                     }
@@ -773,6 +799,11 @@ class FloatingOverlayController(
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    if (peekPulledOut) {
+                        peekPulledOut = false
+                        peekDragging = false
+                        return@setOnTouchListener true
+                    }
                     if (peekDragging) {
                         flushPendingDragLayoutNow(oRoot, oParams)
                     } else {
@@ -787,6 +818,7 @@ class FloatingOverlayController(
                 MotionEvent.ACTION_CANCEL -> {
                     cancelPendingDragFlush(oRoot)
                     peekDragging = false
+                    peekPulledOut = false
                     true
                 }
                 else -> false
@@ -807,10 +839,15 @@ class FloatingOverlayController(
             lastAppliedOrbX = oParams.x
             lastAppliedOrbY = oParams.y
             oView.setEdgeGravityImmediate(computeEdgeGravityTarget(oParams.x, initBounds.width()))
-            oView.alpha = 0f
-            oView.scaleX = 0.84f
-            oView.scaleY = 0.84f
-            oView.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(190L).start()
+            // 入场缩放淡入统一作用于父容器 oRoot，与 oView.alpha(dimAlpha) 彻底解耦，杜绝首帧闪白与静音/退让态亮度被错拉成 1.0
+            oRoot.animate().cancel()
+            oRoot.alpha = 0f
+            oRoot.scaleX = 0.84f
+            oRoot.scaleY = 0.84f
+            oRoot.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(190L).start()
+            registerScreenStateReceiver()
+            oView.setPowerInteractive(screenInteractive)
+            pBody.setPowerInteractive(screenInteractive)
             oView.startAnimating()
             render(latestSnapshot)
         } catch (_: Throwable) {
@@ -864,7 +901,7 @@ class FloatingOverlayController(
             oParams.gravity = Gravity.TOP or Gravity.START
             oParams.width = orbSizePx
             oParams.height = orbSizePx
-            oParams.x = if (oParams.x + orbSizePx / 2 >= screenW / 2) rightEdge else margin
+            oParams.x = if (orbOnRightEdge) rightEdge else margin
             oParams.y = oParams.y.coerceIn(minY, maxY)
             lastPlacedOrbX = oParams.x
             lastPlacedOrbY = oParams.y
@@ -895,6 +932,7 @@ class FloatingOverlayController(
 
         val bounds = screenBounds()
         dockedOnRight = (oParams.x + orbSizePx / 2) >= bounds.width() / 2
+        orbOnRightEdge = dockedOnRight
         val oldY = oParams.y
 
         oView.stopAnimating()
@@ -931,11 +969,14 @@ class FloatingOverlayController(
 
         peek.visibility = View.GONE
         oView.visibility = View.VISIBLE
+        oView.setPowerInteractive(screenInteractive)
         oView.startAnimating()
-        oView.scaleX = 0.72f
-        oView.scaleY = 0.72f
-        oView.alpha = 0.4f
-        oView.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(200).start()
+        oRoot.animate().cancel()
+        oRoot.scaleX = 0.72f
+        oRoot.scaleY = 0.72f
+        oRoot.alpha = 0.4f
+        oRoot.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(200L).start()
+        orbOnRightEdge = dockedOnRight
 
         oParams.gravity = Gravity.TOP or Gravity.START
         oParams.width = orbSizePx
@@ -1086,11 +1127,21 @@ class FloatingOverlayController(
         val drawer = voiceDrawerContainer ?: return
         if (!expanded) return
 
+        val prevDrawer = activeDrawer
         val next = if (activeDrawer == target) OrbDrawerMode.NONE else target
         activeDrawer = next
         when (next) {
             OrbDrawerMode.VOICE -> {
-                voiceDrawerSection?.visibility = View.VISIBLE
+                voiceDrawerSection?.let { sec ->
+                    sec.visibility = View.VISIBLE
+                    if (prevDrawer == OrbDrawerMode.LANGUAGE) {
+                        sec.animate().cancel()
+                        sec.alpha = 0f
+                        sec.animate().alpha(1f).setDuration(110L).start()
+                    } else {
+                        sec.alpha = 1f
+                    }
+                }
                 languageDrawerSection?.visibility = View.GONE
                 if (!voiceDrawerPopulated) {
                     rebuildVoiceRows(scrollToSelected = true)
@@ -1103,7 +1154,16 @@ class FloatingOverlayController(
             }
             OrbDrawerMode.LANGUAGE -> {
                 voiceDrawerSection?.visibility = View.GONE
-                languageDrawerSection?.visibility = View.VISIBLE
+                languageDrawerSection?.let { sec ->
+                    sec.visibility = View.VISIBLE
+                    if (prevDrawer == OrbDrawerMode.VOICE) {
+                        sec.animate().cancel()
+                        sec.alpha = 0f
+                        sec.animate().alpha(1f).setDuration(110L).start()
+                    } else {
+                        sec.alpha = 1f
+                    }
+                }
                 refreshLanguageDrawer(latestSnapshot)
                 drawer.visibility = View.VISIBLE
                 morphYTarget = 1f
@@ -2371,6 +2431,7 @@ class FloatingOverlayController(
         orbRoot?.removeCallbacks(snapFrameTick)
         orbRoot?.let(::cancelPendingDragFlush)
         orbView?.stopAnimating()
+        unregisterScreenStateReceiver()
         releaseTapSoundPool()
 
         // 立刻移除底层微标窗与中层面板窗（先取消全部进行中动画，防 withEndAction 错触后续新实例）
@@ -2724,9 +2785,7 @@ class FloatingOverlayController(
                         tapSoundLoaded = true
                         if (pendingPlayTapSound) {
                             pendingPlayTapSound = false
-                            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                            val ringerNormal = am == null || am.ringerMode == AudioManager.RINGER_MODE_NORMAL
-                            if (tapSoundEnabled && expanded && ringerNormal) {
+                            if (tapSoundEnabled && expanded && isTapSoundAllowedNow()) {
                                 playLoadedTapSound(sp, sampleId)
                             }
                         }
@@ -2741,10 +2800,14 @@ class FloatingOverlayController(
         }
     }
 
+    private fun isTapSoundAllowedNow(): Boolean {
+        if (latestSnapshot.runState == EngineRunState.YIELDED_FOR_CELLULAR_CALL) return false
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+        return am.ringerMode == AudioManager.RINGER_MODE_NORMAL && am.mode == AudioManager.MODE_NORMAL
+    }
+
     private fun playExpandTapSound() {
-        if (!tapSoundEnabled) return
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        if (am != null && am.ringerMode != AudioManager.RINGER_MODE_NORMAL) return
+        if (!tapSoundEnabled || !isTapSoundAllowedNow()) return
         syncTapSoundPool(true)
         val pool = tapSoundPool ?: return
         if (tapSoundLoaded && tapSoundId != 0) {
@@ -2776,11 +2839,48 @@ class FloatingOverlayController(
         }
     }
 
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiver != null) return
+        screenInteractive = true
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenInteractive = false
+                        orbView?.setPowerInteractive(false)
+                        panelBody?.setPowerInteractive(false)
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        screenInteractive = true
+                        orbView?.setPowerInteractive(true)
+                        panelBody?.setPowerInteractive(true)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        runCatching {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            screenStateReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val receiver = screenStateReceiver ?: return
+        screenStateReceiver = null
+        runCatching { context.unregisterReceiver(receiver) }
+    }
+
     private fun hapticTick(durationMs: Long) {
         runCatching {
             val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            val attrs = VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH)
             vm?.defaultVibrator?.vibrate(
                 VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE),
+                attrs,
             )
         }
     }
@@ -2949,6 +3049,8 @@ private class WavyOrbView(
     private var lastFrameNs = 0L
     private var running = false
     private var loopScheduled = false
+    private var windowVisible = true
+    private var powerInteractive = true
 
     private var spinDurationMs = 8_200L
     private var breathPeriodMs = 2_500L
@@ -2990,17 +3092,28 @@ private class WavyOrbView(
             abs(edgeGravityVel) > 0.02f
 
     private fun scheduleLoopIfNeeded() {
-        if (running && !loopScheduled && needsFrameLoop()) {
+        if (running && windowVisible && powerInteractive && isAttachedToWindow && !loopScheduled && needsFrameLoop()) {
             loopScheduled = true
             lastFrameNs = System.nanoTime()
             postOnAnimation(frameTick)
         }
     }
 
+    fun setPowerInteractive(interactive: Boolean) {
+        if (powerInteractive == interactive) return
+        powerInteractive = interactive
+        if (!interactive) {
+            loopScheduled = false
+            removeCallbacks(frameTick)
+        } else {
+            scheduleLoopIfNeeded()
+        }
+    }
+
     private val frameTick = object : Runnable {
         override fun run() {
             loopScheduled = false
-            if (!running) return
+            if (!running || !windowVisible || !powerInteractive || !isAttachedToWindow) return
             val now = System.nanoTime()
             val dtMs = ((now - lastFrameNs) / 1_000_000.0).coerceIn(1.0, 64.0)
             lastFrameNs = now
@@ -3164,8 +3277,22 @@ private class WavyOrbView(
         if (changed) invalidate()
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        val vis = visibility == View.VISIBLE
+        if (windowVisible == vis) return
+        windowVisible = vis
+        if (!vis) {
+            loopScheduled = false
+            removeCallbacks(frameTick)
+        } else {
+            scheduleLoopIfNeeded()
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        windowVisible = windowVisibility == View.VISIBLE
         loopScheduled = false
         removeCallbacks(frameTick)
         scheduleLoopIfNeeded()
@@ -3322,6 +3449,8 @@ private class WavyPanelLayout(
     private var spinDurationMs = 8_200L
     private var running = false
     private var loopScheduled = false
+    private var windowVisible = true
+    private var powerInteractive = true
 
     private val shadowFarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -3342,10 +3471,29 @@ private class WavyPanelLayout(
     }
     private var baseRimColor = "#C85A32".toColorInt()
 
+    private fun schedulePanelLoopIfNeeded() {
+        if (running && windowVisible && powerInteractive && isAttachedToWindow && !loopScheduled && spinDurationMs > 0L) {
+            loopScheduled = true
+            lastFrameNs = System.nanoTime()
+            postOnAnimation(frameTick)
+        }
+    }
+
+    fun setPowerInteractive(interactive: Boolean) {
+        if (powerInteractive == interactive) return
+        powerInteractive = interactive
+        if (!interactive) {
+            loopScheduled = false
+            removeCallbacks(frameTick)
+        } else {
+            schedulePanelLoopIfNeeded()
+        }
+    }
+
     private val frameTick = object : Runnable {
         override fun run() {
             loopScheduled = false
-            if (!running || spinDurationMs <= 0L) return
+            if (!running || !windowVisible || !powerInteractive || !isAttachedToWindow || spinDurationMs <= 0L) return
             val now = System.nanoTime()
             val dtMs = ((now - lastFrameNs) / 1_000_000.0).coerceIn(1.0, 64.0)
             lastFrameNs = now
@@ -3365,11 +3513,7 @@ private class WavyPanelLayout(
 
     fun startAnimating() {
         running = true
-        if (!loopScheduled && spinDurationMs > 0L) {
-            loopScheduled = true
-            lastFrameNs = System.nanoTime()
-            postOnAnimation(frameTick)
-        }
+        schedulePanelLoopIfNeeded()
     }
 
     fun stopAnimating() {
@@ -3388,12 +3532,29 @@ private class WavyPanelLayout(
         val colorChanged = baseRimColor != nextColor
         baseRimColor = nextColor
         rimPaint.color = nextColor
-        if (running && !loopScheduled && spinDurationMs > 0L) {
-            loopScheduled = true
-            lastFrameNs = System.nanoTime()
-            postOnAnimation(frameTick)
-        }
+        schedulePanelLoopIfNeeded()
         if (colorChanged) invalidate()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        val vis = visibility == View.VISIBLE
+        if (windowVisible == vis) return
+        windowVisible = vis
+        if (!vis) {
+            loopScheduled = false
+            removeCallbacks(frameTick)
+        } else {
+            schedulePanelLoopIfNeeded()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        windowVisible = windowVisibility == View.VISIBLE
+        loopScheduled = false
+        removeCallbacks(frameTick)
+        schedulePanelLoopIfNeeded()
     }
 
     fun setMorphFractions(mx: Float, my: Float) {

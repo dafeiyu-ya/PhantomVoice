@@ -61,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -105,6 +106,8 @@ import com.phantomvoice.app.service.LiveUpdateNotificationHelper
 import com.phantomvoice.app.service.RuntimeSnapshot
 import com.phantomvoice.app.translation.TranslationEngineType
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 // =============================================================================
 // Tab 3：编辑式分章设置（统一 L1 棉纸卡片 + API 智能折叠 + 专属手册与诊断）
@@ -123,6 +126,7 @@ internal fun SettingsTab(
     settingsCorrupted: Boolean,
     isTabVisible: Boolean,
     runtime: RuntimeSnapshot,
+    micRmsFlow: Flow<Int> = emptyFlow(),
     shizukuStatus: ShizukuStatus,
     mcpRuntime: McpRuntimeSnapshot,
     previewStatus: String,
@@ -282,8 +286,13 @@ internal fun SettingsTab(
     var translationSectionY by remember { mutableIntStateOf(0) }
     var diagnosticsSectionY by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(focusRequestNonce, focusTarget) {
+    LaunchedEffect(focusRequestNonce, focusTarget, settingsCorrupted) {
         if (focusTarget == SettingsFocusTarget.NONE) return@LaunchedEffect
+        if (settingsCorrupted) {
+            // 配置损坏态优先保留/滚回顶部的红色恢复卡片，避免自动滚动至 03 节将其藏出视口
+            scrollState.animateScrollTo(0)
+            return@LaunchedEffect
+        }
         when (focusTarget) {
             SettingsFocusTarget.DOUBAO_API -> apiExpanded = true
             SettingsFocusTarget.TRANSLATION_ENGINE -> arkExpanded = true
@@ -688,8 +697,7 @@ internal fun SettingsTab(
             }
             val selectedTracks = settings.effectiveRemoteCaptureTracks()
             val engineRunning = runtime.runState == EngineRunState.RUNNING
-            val micTriggeredNow = engineRunning &&
-                (runtime.metrics.vadSpeaking || runtime.telemetry.micRms >= settings.vadRmsThreshold)
+            val micTriggeredNow = engineRunning && runtime.metrics.vadSpeaking
 
             SectionEyebrow("02 · 声学与收音")
             PaperCard(contentPadding = PaddingValues(0.dp)) {
@@ -759,7 +767,7 @@ internal fun SettingsTab(
                     ) {
                         HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
 
-                        // 1. 环境收音（三档人话预设 + 运行中微电平反馈条）
+                        // 1. 环境收音（三档人话预设 + 仅当前页展开时按需订阅 5Hz 电平条，杜绝离屏重组）
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -768,19 +776,12 @@ internal fun SettingsTab(
                             ) {
                                 Text("环境收音", color = InkMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                                 if (engineRunning) {
-                                    Text(
-                                        text = when {
-                                            runtime.telemetry.silenced -> "麦克风被系统静音"
-                                            micTriggeredNow -> "正在收音"
-                                            else -> "环境安静"
-                                        },
-                                        color = when {
-                                            runtime.telemetry.silenced -> Rust
-                                            micTriggeredNow -> Terracotta
-                                            else -> InkFaint
-                                        },
-                                        fontSize = 11.5.sp,
-                                        fontWeight = if (micTriggeredNow) FontWeight.Medium else FontWeight.Normal,
+                                    LiveMicStatusBadge(
+                                        active = isTabVisible && acousticsExpanded,
+                                        silenced = runtime.telemetry.silenced,
+                                        vadSpeaking = runtime.metrics.vadSpeaking,
+                                        vadThreshold = settings.vadRmsThreshold,
+                                        micRmsFlow = micRmsFlow,
                                     )
                                 }
                             }
@@ -794,40 +795,12 @@ internal fun SettingsTab(
                                 },
                             )
                             if (engineRunning) {
-                                val meterScale = 900f
-                                val rawFraction = (runtime.telemetry.micRms / meterScale).coerceIn(0f, 1f)
-                                val animatedLevel by animateFloatAsState(
-                                    targetValue = rawFraction,
-                                    animationSpec = tween(durationMillis = 120),
-                                    label = "micMeterLevel",
+                                LiveMicMeterCanvas(
+                                    active = isTabVisible && acousticsExpanded,
+                                    vadSpeaking = runtime.metrics.vadSpeaking,
+                                    vadThreshold = settings.vadRmsThreshold,
+                                    micRmsFlow = micRmsFlow,
                                 )
-                                val thresholdFraction = (settings.vadRmsThreshold / meterScale).coerceIn(0.08f, 0.92f)
-                                Canvas(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp),
-                                ) {
-                                    val radius = CornerRadius(size.height / 2f, size.height / 2f)
-                                    drawRoundRect(
-                                        color = PaperLinen,
-                                        cornerRadius = radius,
-                                    )
-                                    val fillW = (size.width * animatedLevel).coerceAtLeast(0f)
-                                    if (fillW > 0.5f) {
-                                        drawRoundRect(
-                                            color = if (micTriggeredNow) Terracotta else Sage.copy(alpha = 0.75f),
-                                            size = Size(fillW, size.height),
-                                            cornerRadius = radius,
-                                        )
-                                    }
-                                    val tickX = size.width * thresholdFraction
-                                    drawLine(
-                                        color = InkSub.copy(alpha = 0.55f),
-                                        start = Offset(tickX, 0f),
-                                        end = Offset(tickX, size.height),
-                                        strokeWidth = 2.dp.toPx(),
-                                    )
-                                }
                             }
                             Text(
                                 text = "安静选灵敏，有风扇或杂音选抗噪",
@@ -1138,7 +1111,7 @@ internal fun SettingsTab(
                                 color = when {
                                     previewStatus.startsWith("试听完成") || previewStatus.startsWith("试听播放中") -> Sage
                                     previewStatus.startsWith("正在") -> InkSub
-                                    else -> Terracotta
+                                    else -> Rust
                                 },
                                 fontSize = 12.sp,
                                 lineHeight = 17.sp,
@@ -1981,6 +1954,29 @@ internal fun SettingsTab(
                     ) {
                         HorizontalDivider(thickness = 0.6.dp, color = HairlineSoft)
                         Spacer(Modifier.height(2.dp))
+                        val diagErrorDetail = when {
+                            runtime.runState == EngineRunState.ERROR ->
+                                runtime.statusMessage.ifBlank { runtime.metrics.lastError.ifBlank { "引擎启动异常，请检查权限与密钥" } }
+                            runtime.metrics.lastError.isNotBlank() -> runtime.metrics.lastError
+                            else -> ""
+                        }
+                        if (diagErrorDetail.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Rust.copy(alpha = 0.08f))
+                                    .border(0.6.dp, Rust.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = "异常原因：$diagErrorDetail",
+                                    color = Rust,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                        }
                         val engineRunning = runtime.runState == EngineRunState.RUNNING
                         val backendDiag = when {
                             engineRunning && runtime.bridgeBackendMode == BridgeBackendMode.SHIZUKU ->
@@ -2279,5 +2275,80 @@ internal fun formatTargetTakeoverDiagLabel(
     targetRecording && targetRecDevice.isNotBlank() && targetRecDevice != "-" -> "已检测到开麦（$targetRecDevice）"
     selectedTargetCount <= 0 -> "未勾选白名单应用"
     else -> "等待白名单应用开麦（已选 ${selectedTargetCount} 个）"
+}
+
+@Composable
+private fun LiveMicStatusBadge(
+    active: Boolean,
+    silenced: Boolean,
+    vadSpeaking: Boolean,
+    vadThreshold: Int,
+    micRmsFlow: Flow<Int>,
+) {
+    val micRms by remember(active, micRmsFlow) {
+        if (active) micRmsFlow else emptyFlow()
+    }.collectAsState(initial = 0)
+    val triggered = vadSpeaking || micRms >= vadThreshold
+    Text(
+        text = when {
+            silenced -> "麦克风被系统静音"
+            triggered -> "正在收音"
+            else -> "环境安静"
+        },
+        color = when {
+            silenced -> Rust
+            triggered -> Terracotta
+            else -> InkFaint
+        },
+        fontSize = 11.5.sp,
+        fontWeight = if (triggered) FontWeight.Medium else FontWeight.Normal,
+    )
+}
+
+@Composable
+private fun LiveMicMeterCanvas(
+    active: Boolean,
+    vadSpeaking: Boolean,
+    vadThreshold: Int,
+    micRmsFlow: Flow<Int>,
+) {
+    val micRms by remember(active, micRmsFlow) {
+        if (active) micRmsFlow else emptyFlow()
+    }.collectAsState(initial = 0)
+    val triggered = vadSpeaking || micRms >= vadThreshold
+    val meterScale = 900f
+    val rawFraction = if (active) (micRms / meterScale).coerceIn(0f, 1f) else 0f
+    val animatedLevel by animateFloatAsState(
+        targetValue = rawFraction,
+        animationSpec = tween(durationMillis = 120),
+        label = "micMeterLevel",
+    )
+    val thresholdFraction = (vadThreshold / meterScale).coerceIn(0.08f, 0.92f)
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp),
+    ) {
+        val radius = CornerRadius(size.height / 2f, size.height / 2f)
+        drawRoundRect(
+            color = PaperLinen,
+            cornerRadius = radius,
+        )
+        val fillW = (size.width * animatedLevel).coerceAtLeast(0f)
+        if (fillW > 0.5f) {
+            drawRoundRect(
+                color = if (triggered) Terracotta else Sage.copy(alpha = 0.75f),
+                size = Size(fillW, size.height),
+                cornerRadius = radius,
+            )
+        }
+        val tickX = size.width * thresholdFraction
+        drawLine(
+            color = InkSub.copy(alpha = 0.55f),
+            start = Offset(tickX, 0f),
+            end = Offset(tickX, size.height),
+            strokeWidth = 2.dp.toPx(),
+        )
+    }
 }
 

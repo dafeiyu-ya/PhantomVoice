@@ -57,9 +57,9 @@ internal class IncrementalClauseEmitter(
     fun onPreview(fullText: String): String? {
         val full = fullText.trim()
         if (full.isEmpty()) return null
-        val cleanFull = stripPunc(full)
+        val cleanFull = normalizeForMatch(full)
         val emitted = emittedCleanText.toString()
-        // 若 ASR 对已发出的前缀发生了回改（如补入否定词“不”），预览阶段暂停激进切分，交由定稿/收尾按最长公共前缀纠偏
+        // 若 ASR 对已发出的前缀发生了回改（如补入否定词“不”），预览阶段暂停激进切分，交由定稿/收尾按最长公共前缀或 ITN 锚定纠偏
         if (emitted.isNotEmpty() && !cleanFull.startsWith(emitted)) {
             lastCandidatePrefix = ""
             candidateStableTicks = 0
@@ -89,7 +89,7 @@ internal class IncrementalClauseEmitter(
         }
         if (splitIdx >= 0) {
             val clause = remainder.substring(0, splitIdx + 1).trim()
-            val cleanClause = stripPunc(clause)
+            val cleanClause = normalizeForMatch(clause)
             if (cleanClause.length >= MIN_PUNCT_CLAUSE_CHARS) {
                 emittedCleanText.append(cleanClause)
                 lastCandidatePrefix = ""
@@ -106,7 +106,7 @@ internal class IncrementalClauseEmitter(
         val remCleanLen = countCleanChars(remainder)
         if (remCleanLen >= LONG_CLAUSE_TRIGGER_CHARS) {
             val stableSlice = takeCleanCharsRespectingWords(remainder, LONG_CLAUSE_EMIT_CHARS).trim()
-            val stableClean = stripPunc(stableSlice)
+            val stableClean = normalizeForMatch(stableSlice)
             if (stableClean.length >= MIN_WORD_SAFE_EMIT_CHARS) {
                 if (stableClean == lastCandidatePrefix) {
                     candidateStableTicks++
@@ -129,7 +129,7 @@ internal class IncrementalClauseEmitter(
     fun onDefiniteFullOrUtterance(fullOrAccumulatedText: String, isFinalFlush: Boolean = false): String? {
         val text = fullOrAccumulatedText.trim()
         if (text.isEmpty()) return null
-        val cleanText = stripPunc(text)
+        val cleanText = normalizeForMatch(text)
         if (cleanText.isEmpty()) return null
         val emitted = emittedCleanText.toString()
         // 非终包收尾阶段若服务端中间回改短于已预览发射长度，不回缩 emittedCleanText 防止重复播报，留待 flushTail 统一纠偏
@@ -141,7 +141,9 @@ internal class IncrementalClauseEmitter(
         } else if (cleanText.startsWith(emitted)) {
             emitted.length
         } else {
-            commonPrefixLength(emitted, cleanText)
+            // 优先识别中文数字 ↔ 阿拉伯数字 ITN 改写（如「明天三点见」→「明天3点见」），避免重复播报已发前缀；
+            // 若是语义回改（如插入否定词「不」），仍退回 commonPrefixLength 完整保留修正。
+            findItnRewrittenBoundary(emitted, cleanText) ?: commonPrefixLength(emitted, cleanText)
         }
         if (skipClean >= cleanText.length) {
             if (cleanText.length > emitted.length) {
@@ -173,9 +175,39 @@ internal class IncrementalClauseEmitter(
         private const val MIN_WORD_SAFE_EMIT_CHARS = 6
 
         private val STRIP_PUNC_REGEX = Regex("[\\s，。！？、；：,.!?;:\"'“”‘’（）()]+")
+        private const val CN_NUMERAL_CHARS = "零〇一二两三四五六七八九十百千万亿"
 
         internal fun stripPunc(s: String): String =
             s.replace(STRIP_PUNC_REGEX, "")
+
+        /** 忽略 ASCII 大小写（1-to-1 保持净字符数不变），避免英文首字母大写定稿导致预览停摆与整句重播。 */
+        internal fun normalizeForMatch(s: String): String =
+            stripPunc(s).lowercase(java.util.Locale.ROOT)
+
+        private fun stripNumeralChars(s: String): String = buildString(s.length) {
+            for (ch in s) {
+                if (ch !in '0'..'9' && ch !in CN_NUMERAL_CHARS) {
+                    append(ch)
+                }
+            }
+        }
+
+        private fun findItnRewrittenBoundary(emittedNorm: String, cleanTextNorm: String): Int? {
+            val maxAnchor = minOf(6, emittedNorm.length)
+            for (anchorLen in maxAnchor downTo 2) {
+                val suffix = emittedNorm.takeLast(anchorLen)
+                val searchStart = (emittedNorm.length - anchorLen - 6).coerceAtLeast(0)
+                val hit = cleanTextNorm.indexOf(suffix, startIndex = searchStart)
+                if (hit in searchStart..(emittedNorm.length + 4)) {
+                    val endIdx = hit + anchorLen
+                    val newPrefix = cleanTextNorm.substring(0, endIdx)
+                    if (stripNumeralChars(emittedNorm) == stripNumeralChars(newPrefix)) {
+                        return endIdx
+                    }
+                }
+            }
+            return null
+        }
 
         internal fun countCleanChars(s: String): Int = stripPunc(s).length
 

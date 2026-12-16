@@ -48,10 +48,13 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,6 +94,24 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     val settingsCorrupted: StateFlow<Boolean> = store.decodeCorrupted
 
     val runtime: StateFlow<RuntimeSnapshot> = PhantomRuntimeHub.snapshot
+
+    /** 屏蔽 5Hz 高频 micRms 抖动的 UI 专用运行快照，避免主屏与离屏设置页每秒 5 次全树重组。 */
+    val runtimeUi: StateFlow<RuntimeSnapshot> = PhantomRuntimeHub.snapshot
+        .map { snap -> snap.copy(telemetry = snap.telemetry.copy(micRms = 0)) }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = PhantomRuntimeHub.snapshot.value.let {
+                it.copy(telemetry = it.telemetry.copy(micRms = 0))
+            },
+        )
+
+    /** 供设置页「02 · 声学与收音」电平条按需独立订阅的实时麦克风 RMS 流。 */
+    val micRmsFlow: Flow<Int> = PhantomRuntimeHub.snapshot
+        .map { it.telemetry.micRms }
+        .distinctUntilChanged()
+
     val mcpRuntime: StateFlow<McpRuntimeSnapshot> = McpRuntimeHub.snapshot
 
     private val _installedApps = MutableStateFlow<List<InstalledAppEntry>>(emptyList())

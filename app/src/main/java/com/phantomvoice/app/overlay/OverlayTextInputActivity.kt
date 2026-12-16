@@ -675,13 +675,20 @@ class OverlayTextInputActivity : ComponentActivity() {
             showTitleError("提交失败 · 草稿已保留")
             return
         }
-        submitJob?.cancel()
-        submitJob = lifecycleScope.launch {
-            val accepted: Boolean? = try {
-                withTimeoutOrNull(800L) { waiter.await() }
+        // 即使浮卡在回执到达前被用户提前关闭，仍在主线程等待最多 1.5s 确认受理后清掉匹配 savedDraft，避免下次打开重复回填
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
+            val accepted = try {
+                withTimeoutOrNull(1_500L) { waiter.await() }
             } finally {
                 PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             }
+            if (accepted == true && savedDraft == rawText) {
+                savedDraft = ""
+            }
+        }
+        submitJob?.cancel()
+        submitJob = lifecycleScope.launch {
+            val accepted: Boolean? = withTimeoutOrNull(800L) { waiter.await() }
             submitting = false
             if (!isFinishing && !isDestroyed) {
                 when (accepted) {

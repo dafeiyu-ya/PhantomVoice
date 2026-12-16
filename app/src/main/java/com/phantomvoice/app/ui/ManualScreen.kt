@@ -365,7 +365,7 @@ private fun ChapterOverview() {
         badgeColor = ManualOchre,
         badgeBg = ManualPaperLinen,
         title = "微信 / QQ 变声与翻译语音条",
-        body = "先预录或输入文字合成（支持 [轻笑]、[叹气] 等情感标签），还可开启「变声翻译」自动译为 14 国外语并用当前 3.0 声线发声；切到目标应用按住录音即可自动灌入，播完轻震提示松手。",
+        body = "先预录或输入文字合成（支持 [轻笑]、[叹气] 等情感标签），还可开启「变声翻译」自动译为 14 国语种并用当前 3.0 声线发声；切到目标应用按住录音即可自动灌入，播完轻震提示松手。",
     )
 
     ManualInfoCard(
