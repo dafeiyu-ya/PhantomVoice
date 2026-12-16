@@ -603,7 +603,8 @@ class VolcLiveInterpret2Engine(
                                 Ast2ProtobufCodec.EVENT_TTS_RESPONSE -> {
                                     if (resp.data.isNotEmpty() && sentenceRawBuf.size() + resp.data.size <= MAX_SENTENCE_RAW_BYTES) {
                                         sentenceRawBuf.write(resp.data)
-                                        // 上行 s2s 流式直出：攒够 ~160ms（15,360B float32）即解码送播放管线，压低首字延迟
+                                        // 默认 streamAudioChunks=false 走整句收齐一次解码，消除边译边吐句内停顿卡顿；
+                                        // 仅当显式开启 streamAudioChunks=true 时，攒够 ~160ms（15,360B float32）即增量解码直出
                                         if (streamAudioChunks && sentenceRawBuf.size() >= STREAM_CHUNK_MIN_RAW_BYTES) {
                                             val chunk = sentenceRawBuf.toByteArray()
                                             sentenceRawBuf.reset()

@@ -2105,7 +2105,7 @@ class VoiceChangerPipeline(
                         targetLang = ast2Tgt,
                         audioFrames16k = asrAudioCh,
                         mode = "s2s",
-                        streamAudioChunks = true,
+                        streamAudioChunks = false,
                         onSourceSubtitle = { src ->
                             if (turnEpoch != configEpoch.get() || src.isEmpty()) return@runSession
                             if (turnSeq < highestCommittedTurnSeq.get()) return@runSession
@@ -2155,7 +2155,7 @@ class VoiceChangerPipeline(
                                         text = latestTranslated.ifBlank { _metrics.value.liveSubtitle },
                                         enqueuedAtMs = ast2SentenceAnchorMs,
                                         epoch = turnEpoch,
-                                        prebufferBytes = LIVE_AST2_PREBUFFER_BYTES,
+                                        prebufferBytes = LIVE_FEED_CHUNK_BYTES,
                                         turnSeq = turnSeq,
                                     ).also {
                                         currentAstTurn = it
@@ -2498,9 +2498,7 @@ class VoiceChangerPipeline(
         private const val PCM_24K_BYTES_PER_SEC = 24_000 * 2
         // 豆包 TTS 3.0 首包约 375ms (18,000B)，首包与第 2 包间常有 0.8~1.7s 生成空洞；450ms (21,600B) 刚好等第 2 包进入高速连吐再开播
         private const val LIVE_TTS3_PREBUFFER_BYTES = PCM_24K_BYTES_PER_SEC * 450 / 1000
-        // 同传 2.0 首包约 255ms，420ms (20,160B) 攒满 ~2 个连续音频块后再开播，平滑吸收边译边吐抖动
-        private const val LIVE_AST2_PREBUFFER_BYTES = PCM_24K_BYTES_PER_SEC * 420 / 1000
-        // 实时模式单次向音频桥/耳返喂送块上限（160ms = 7,680B，减少 Shizuku 管道与加锁频次）
+        // 实时模式单次向音频桥/耳返喂送块上限（160ms = 7,680B，减少 Shizuku 管道与加锁频次；同传 2.0 整句收齐后以此粒度零额外等待连续直驱）
         private const val LIVE_FEED_CHUNK_BYTES = PCM_24K_BYTES_PER_SEC * 160 / 1000
         // 仅当领先下游实际播放超 2.5s 时轻微让步至 1.8s，防长连说撑爆 8s 环形缓冲；常规短句 0 软节拍延迟直驱硬件时钟
         private const val LIVE_MAX_LEAD_BUFFER_MS = 2_500L

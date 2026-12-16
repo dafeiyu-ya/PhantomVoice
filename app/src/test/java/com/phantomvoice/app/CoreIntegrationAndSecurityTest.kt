@@ -50,6 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -348,14 +349,13 @@ class CoreIntegrationAndSecurityTest {
                 onTranslatedAudio24k: (ByteArray) -> Unit,
                 onTranslatedAudioSentenceEnd: () -> Unit,
             ) {
-                assertTrue("上行同传 2.0 必须开启流式音频直出", streamAudioChunks)
+                assertFalse("上行同传 2.0 应关闭分片直出，按整句平滑收齐播报防卡顿", streamAudioChunks)
                 sessionCount.incrementAndGet()
-                // 收到首包即模拟流式边译边出音频，无需等通道关闭
+                // 收到首包即推送实时字幕，待整句收齐后一次输出连续译文音频
                 audioFrames16k.receive()
                 onSourceSubtitle("你好世界")
                 onTranslatedSubtitle("Hello world")
-                onTranslatedAudio24k(ByteArray(10_000) { 1 })
-                onTranslatedAudio24k(ByteArray(12_000) { 2 }) // 总计 22KB > 400ms (19.2KB) 水位，立即开播
+                onTranslatedAudio24k(ByteArray(22_000) { idx -> if (idx < 10_000) 1 else 2 })
                 onTranslatedAudioSentenceEnd()
                 sentenceDoneSignal.complete(Unit)
                 // 消费完剩余帧直到热尾窗关闭或测试结束
@@ -1782,13 +1782,13 @@ class CoreIntegrationAndSecurityTest {
             withTimeout(3000L) { firstDone.await() }
             assertEquals("s2t" to false, capturedModes[0])
 
-            // 2. 开启「翻译对方声音」：自动切 s2s 流式直出
+            // 2. 开启「翻译对方声音」：自动切 s2s 且采用整句平滑播报（streamAudioChunks=false）
             settingsFlow.value = settingsFlow.value.copy(remoteVoiceDubbingEnabled = true)
             delay(80L)
             repeat(6) { remoteCh.send(speech) }
             repeat(38) { remoteCh.send(silence) }
             withTimeout(3000L) { secondDone.await() }
-            assertEquals("s2s" to true, capturedModes[1])
+            assertEquals("s2s" to false, capturedModes[1])
         } finally {
             remoteCh.close()
             remotePipe.stop()
@@ -2138,11 +2138,11 @@ class CoreIntegrationAndSecurityTest {
         val remoteCh = Channel<ByteArray>(capacity = 256)
         remotePipe.start(remoteCh)
         try {
-            // 1. 戴耳机 + 翻译对方声音开 -> 自动走 s2s + streamAudioChunks=true
+            // 1. 戴耳机 + 翻译对方声音开 -> 自动走 s2s 且按整句平滑收齐播报（streamAudioChunks=false）
             repeat(5) { remoteCh.send(pcm16Frame(350)) }
             repeat(35) { remoteCh.send(pcm16Frame(0)) }
             withTimeout(3000L) { turn1Done.await() }
-            assertEquals("s2s" to true, observedModes[0])
+            assertEquals("s2s" to false, observedModes[0])
 
             // 2. 拔掉耳机后下一回合立刻降级为 s2t + streamAudioChunks=false（绝不走语音播报外放）
             headsetConnected.set(false)
@@ -2519,5 +2519,34 @@ class CoreIntegrationAndSecurityTest {
             runCatching { client.close() }
             runCatching { server.close() }
         }
+    }
+
+    @Test
+    fun remoteAst2WholeSentenceSlicingPreservesContiguousBytesAndHandlesShortClips() {
+        // 1. 完整 1 秒多整句（50,001B 含末尾 1 字节奇数尾）：按 160ms(7,680B) 连续切片，严格偶数对齐且拼接无损
+        val wholeSentence = ByteArray(50_001) { idx -> (idx % 251).toByte() }
+        val slices = mutableListOf<ByteArray>()
+        RemoteTranslationPipeline.slicePcm16IntoFeedChunks(wholeSentence) { slices.add(it) }
+        assertTrue("整句应按 160ms 粒度拆分为多个连续分片", slices.size == 7)
+        assertTrue(slices.all { it.size % 2 == 0 && it.size <= RemoteTranslationPipeline.REMOTE_PLAYER_FEED_CHUNK_BYTES })
+        val merged = ByteArray(slices.sumOf { it.size })
+        var pos = 0
+        for (s in slices) {
+            System.arraycopy(s, 0, merged, pos, s.size)
+            pos += s.size
+        }
+        assertArrayEquals(wholeSentence.copyOf(50_000), merged)
+
+        // 2. 极短句（2,000B < 7,680B）：零拆分直出
+        val shortClip = ByteArray(2_000) { 7 }
+        val shortSlices = mutableListOf<ByteArray>()
+        RemoteTranslationPipeline.slicePcm16IntoFeedChunks(shortClip) { shortSlices.add(it) }
+        assertEquals(1, shortSlices.size)
+        assertArrayEquals(shortClip, shortSlices[0])
+
+        // 3. 空或单字节输入：安全忽略
+        val emptySlices = mutableListOf<ByteArray>()
+        RemoteTranslationPipeline.slicePcm16IntoFeedChunks(ByteArray(1) { 9 }) { emptySlices.add(it) }
+        assertTrue(emptySlices.isEmpty())
     }
 }

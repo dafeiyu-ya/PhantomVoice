@@ -572,7 +572,8 @@ class RemoteTranslationPipeline(
                         targetLang = remoteTgt,
                         audioFrames16k = audioCh,
                         mode = if (dubbingActive) "s2s" else "s2t",
-                        streamAudioChunks = dubbingActive,
+                        // 译文语音按整句收齐后平滑播报，彻底消除同传 2.0 边译边吐语序停顿导致的句内卡顿；字幕仍实时逐字推送
+                        streamAudioChunks = false,
                         onSourceSubtitle = { src ->
                             if (turnEpoch != configEpoch.get() || !isRemoteListenActiveNow() || src.isEmpty()) return@runSession
                             latestSrcForTurn = src
@@ -615,7 +616,7 @@ class RemoteTranslationPipeline(
                                 }
                                 receivedAudioBytes += pcm24k.size
                                 lastRemoteSpeechAtMs = System.currentTimeMillis()
-                                remotePlayer.write24kMono(pcm24k)
+                                writeContinuousPcmToRemotePlayer(pcm24k)
                             }
                         },
                         onTranslatedAudioSentenceEnd = {
@@ -900,6 +901,12 @@ class RemoteTranslationPipeline(
         return audioCh
     }
 
+    private fun writeContinuousPcmToRemotePlayer(pcm24k: ByteArray) {
+        slicePcm16IntoFeedChunks(pcm24k) { slice ->
+            remotePlayer.write24kMono(slice)
+        }
+    }
+
     private fun invalidateAllTurns() {
         configEpoch.incrementAndGet()
         consecutiveDubbingFailures.set(0)
@@ -962,7 +969,29 @@ class RemoteTranslationPipeline(
         internal const val REMOTE_ORDER_WAIT_MS = 1_800L
         // 与上行一致的豆包 TTS 3.0 450ms 起播防抖水位（24kHz MONO PCM16 = 48,000 B/s）
         private const val REMOTE_TTS3_PREBUFFER_BYTES = 24_000 * 2 * 450 / 1000
+        // 整句译文音频向本地播放器的连续投喂切片粒度（160ms = 7,680B）：保持零间隙播报、降低大块升采样 GC 并提升路由守卫响应
+        internal const val REMOTE_PLAYER_FEED_CHUNK_BYTES = 24_000 * 2 * 160 / 1000
         private const val DUBBING_CONSECUTIVE_FAILURE_THRESHOLD = 3
+
+        internal fun slicePcm16IntoFeedChunks(
+            pcm24k: ByteArray,
+            maxChunkBytes: Int = REMOTE_PLAYER_FEED_CHUNK_BYTES,
+            emit: (ByteArray) -> Unit,
+        ) {
+            val usableLen = pcm24k.size and 1.inv()
+            if (usableLen <= 0) return
+            val step = (maxChunkBytes and 1.inv()).coerceAtLeast(2)
+            if (usableLen <= step) {
+                emit(if (usableLen == pcm24k.size) pcm24k else pcm24k.copyOf(usableLen))
+                return
+            }
+            var offset = 0
+            while (offset < usableLen) {
+                val end = minOf(offset + step, usableLen)
+                emit(pcm24k.copyOfRange(offset, end))
+                offset = end
+            }
+        }
 
         internal fun isTrivialPunctuationVariant(a: String, b: String): Boolean {
             fun normalize(s: String): String = s.trim().trimEnd(
