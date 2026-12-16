@@ -134,16 +134,17 @@ internal fun RemoteListenSheetOverlay(
                         fontSize = 19.sp,
                         color = InkMain,
                     )
-                    val remoteStatusLabel = when {
+                    val remoteStatusLabel: Pair<String, androidx.compose.ui.graphics.Color>? = when {
                         !remoteOn -> null
-                        runtime.remoteListeningActive -> "· 转译中"
-                        runtime.runState == EngineRunState.RUNNING && runtime.telemetry.remoteCaptureReady -> "· 已就绪"
+                        runtime.remoteLastError.isNotBlank() -> "· 异常" to Rust
+                        runtime.remoteListeningActive -> "· 转译中" to Sage
+                        runtime.runState == EngineRunState.RUNNING && runtime.telemetry.remoteCaptureReady -> "· 已就绪" to Sage
                         else -> null
                     }
                     if (remoteStatusLabel != null) {
                         Text(
-                            text = remoteStatusLabel,
-                            color = Sage,
+                            text = remoteStatusLabel.first,
+                            color = remoteStatusLabel.second,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                         )

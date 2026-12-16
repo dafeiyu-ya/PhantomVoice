@@ -209,11 +209,10 @@ class VoiceChangerService : Service() {
         }
 
         // App 在前台时自动收隐悬浮球（避免与主页大圆徽章同屏重复），切出到微信/游戏等后台应用时自动丝滑浮现
+        // 直接交由幂等的 syncFloatingOverlayVisibility() 统一收敛，覆盖通话恢复期/音频桥重建期，杜绝悬浮球残留主屏
         scope.launch {
             PhantomRuntimeHub.appInForeground.collectLatest {
-                if (bridgeHost != null || yieldedForCall) {
-                    syncFloatingOverlayVisibility()
-                }
+                syncFloatingOverlayVisibility()
             }
         }
     }
@@ -229,10 +228,24 @@ class VoiceChangerService : Service() {
         }
         settingsState.value = settings
         modeState.value = settings.voiceMode
-        PhantomRuntimeHub.update { it.withSettings(settings) }
+        if (prev.localMonitorEnabled && !settings.localMonitorEnabled) {
+            pipeline?.flushMonitor()
+        }
         val wantRemoteCapture = settings.sceneMode == SceneMode.TRANSLATE && settings.remoteListenEnabled
         val prevWantRemoteCapture = lastCollectedWantRemoteCapture
         lastCollectedWantRemoteCapture = wantRemoteCapture
+        val clearStaleRemoteErr = !wantRemoteCapture ||
+            prev.translationEngine != settings.translationEngine ||
+            prev.remoteSourceLang != settings.remoteSourceLang ||
+            prev.remoteTargetLang != settings.remoteTargetLang
+        PhantomRuntimeHub.update { snap ->
+            val updatedSnap = snap.withSettings(settings)
+            if (clearStaleRemoteErr && updatedSnap.remoteLastError.isNotBlank()) {
+                updatedSnap.copy(remoteLastError = "")
+            } else {
+                updatedSnap
+            }
+        }
         dispatchRemoteCaptureEnabled(wantRemoteCapture)
         if (!wantRemoteCapture && prevWantRemoteCapture) {
             // M01：关闭听对方或切离实时翻译时同步失效下行在途回合与播报缓冲
@@ -243,7 +256,7 @@ class VoiceChangerService : Service() {
         subtitleOverlayController?.update(latestSnap)
         updateNotification()
 
-        if ((bridgeHost != null || yieldedForCall) && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
+        if (prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
             syncFloatingOverlayVisibility()
         }
         // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，由独立可取消防抖协程合并后平滑重启音频桥
@@ -411,6 +424,19 @@ class VoiceChangerService : Service() {
             else -> {
                 stopGeneration++
                 userWantsRunning = true
+                if (yieldedForCall && isCellularCallActive()) {
+                    // 蜂窝通话退让期间收到并发 ACTION_START，保持退让态不覆写为 STARTING 卡死，挂断后由 callMonitorJob 自动恢复
+                    PhantomRuntimeHub.update {
+                        it.copy(
+                            runState = EngineRunState.YIELDED_FOR_CELLULAR_CALL,
+                            statusMessage = "当前正处于蜂窝通话中，挂断后将自动恢复声控引擎",
+                        )
+                    }
+                    syncFloatingOverlayVisibility()
+                    overlayController?.render(PhantomRuntimeHub.snapshot.value)
+                    updateNotification()
+                    return START_NOT_STICKY
+                }
                 try {
                     startForegroundCompat("正在启动声控引擎…")
                     foregroundActive = true
@@ -489,9 +515,10 @@ class VoiceChangerService : Service() {
                 }
                 pendingOptimisticWrites = (pendingOptimisticWrites - 1).coerceAtLeast(0)
                 if (pendingOptimisticWrites == 0 && deferredSettingsDirty) {
-                    // 仅在全部在途乐观写落盘后读取最新持久化值，并在确认提交时才清零脏标记，防挂起窗内新无变更写丢同步
+                    // 记录读盘前的乐观写代次，避免多次并发乐观写乱序完成时 optimisticWriteSeq != mySeq 永久吞掉同步
+                    val seqBeforeRead = optimisticWriteSeq
                     val persisted = runCatching { settingsStore.current() }.getOrNull()
-                    if (persisted != null && pendingOptimisticWrites == 0 && optimisticWriteSeq == mySeq) {
+                    if (persisted != null && pendingOptimisticWrites == 0 && optimisticWriteSeq == seqBeforeRead) {
                         deferredSettingsDirty = false
                         applyCollectedSettings(persisted)
                     }
@@ -973,12 +1000,16 @@ class VoiceChangerService : Service() {
                     val cur = settingsState.value
                     val needDisableMonitor = cur.sceneMode != SceneMode.RECORD_SEND && cur.localMonitorEnabled
                     if (!needDisableMonitor) return@post
+                    pipeline?.flushMonitor()
+                    val next = cur.copy(localMonitorEnabled = false)
+                    settingsState.value = next
                     scope.launch {
                         settingsStore.update { latest -> latest.copy(localMonitorEnabled = false) }
                     }
                     PhantomRuntimeHub.update {
-                        it.copy(statusMessage = "检测到实际音频路由切至外放，已自动关闭实时耳返防啸叫")
+                        it.withSettings(next).copy(statusMessage = "检测到实际音频路由切至外放，已自动关闭实时耳返防啸叫")
                     }
+                    overlayController?.render(PhantomRuntimeHub.snapshot.value)
                     updateNotification()
                 }
             }
@@ -1024,12 +1055,16 @@ class VoiceChangerService : Service() {
                     if (myGen != launchGeneration) return@post
                     val cur = settingsState.value
                     if (cur.sceneMode != SceneMode.RECORD_SEND && cur.localMonitorEnabled) {
+                        pipeline?.flushMonitor()
+                        val next = cur.copy(localMonitorEnabled = false)
+                        settingsState.value = next
                         scope.launch {
                             settingsStore.update { latest -> latest.copy(localMonitorEnabled = false) }
                         }
                         PhantomRuntimeHub.update {
-                            it.copy(statusMessage = "实时耳返音轨异常（$errMsg），已自动关闭耳返")
+                            it.withSettings(next).copy(statusMessage = "实时耳返音轨异常（$errMsg），已自动关闭耳返")
                         }
+                        overlayController?.render(PhantomRuntimeHub.snapshot.value)
                         updateNotification()
                     }
                 }
@@ -1106,12 +1141,15 @@ class VoiceChangerService : Service() {
                                     }
                                 }
                             } else {
-                                PhantomRuntimeHub.update {
-                                    it.copy(remoteLastError = "听对方内录控制指令未送达音频桥，已自动恢复对方原声")
+                                mainHandler.post {
+                                    if (myGen != launchGeneration) return@post
+                                    PhantomRuntimeHub.update {
+                                        it.copy(remoteLastError = "听对方内录控制指令未送达音频桥，请重试或重启引擎")
+                                    }
+                                    val snap = PhantomRuntimeHub.snapshot.value
+                                    overlayController?.render(snap)
+                                    subtitleOverlayController?.update(snap)
                                 }
-                                val snap = PhantomRuntimeHub.snapshot.value
-                                overlayController?.render(snap)
-                                subtitleOverlayController?.update(snap)
                             }
                         }
                     }
@@ -1214,6 +1252,7 @@ class VoiceChangerService : Service() {
                     }
                     // A02/P0 防静音黑洞与防重音：仅核对已追平当前策略版本（t.policyRev >= pendingRemotePolicyRev）的遥测，
                     // 既防止在途旧遥测误关用户刚开的配音，又确保子进程真实降级回退时立刻同步关闭并恢复字幕
+                    var telemetryFallbackSettings: PhantomSettings? = null
                     if (t.state == "running" &&
                         t.policyRev >= pendingRemotePolicyRev &&
                         (!t.remoteCaptureReady || !t.muteOriginalActive) &&
@@ -1222,21 +1261,24 @@ class VoiceChangerService : Service() {
                     ) {
                         activeMuteOriginalRemote = t.muteOriginalActive
                         remotePipeline?.flushPlayback()
-                        settingsState.value = SettingsTransitions.fallbackDisableRemoteDubbing(settingsState.value)
+                        val fb = SettingsTransitions.fallbackDisableRemoteDubbing(settingsState.value)
+                        settingsState.value = fb
+                        telemetryFallbackSettings = fb
                         scope.launch {
                             settingsStore.update { latest -> SettingsTransitions.fallbackDisableRemoteDubbing(latest) }
                         }
                     }
                     PhantomRuntimeHub.update { snap ->
-                        val remoteActiveRequested = snap.sceneMode == SceneMode.TRANSLATE && snap.remoteListenEnabled
+                        val syncedSnap = telemetryFallbackSettings?.let { snap.withSettings(it) } ?: snap
+                        val remoteActiveRequested = syncedSnap.sceneMode == SceneMode.TRANSLATE && syncedSnap.remoteListenEnabled
                         val remoteUnavailableHint = when {
                             !remoteActiveRequested -> ""
-                            t.state == "running" && !t.remoteCaptureReady && snap.remoteLastError.isBlank() ->
+                            t.state == "running" && !t.remoteCaptureReady && syncedSnap.remoteLastError.isBlank() ->
                                 "目标应用音频回环捕获不可用（已保留对方原声，上行变声/翻译仍正常运行）"
-                            t.remoteCaptureReady && snap.remoteLastError.startsWith("目标应用音频回环捕获不可用") -> ""
-                            else -> snap.remoteLastError
+                            t.remoteCaptureReady && syncedSnap.remoteLastError.startsWith("目标应用音频回环捕获不可用") -> ""
+                            else -> syncedSnap.remoteLastError
                         }
-                        snap.copy(
+                        syncedSnap.copy(
                             runState = if (yieldedForCall) EngineRunState.YIELDED_FOR_CELLULAR_CALL else EngineRunState.RUNNING,
                             bridgeBackendMode = host.backendMode,
                             remoteLastError = remoteUnavailableHint,
@@ -1319,13 +1361,17 @@ class VoiceChangerService : Service() {
                 var lastOrbRemoteErr = ""
                 remotePipe.metrics.collectLatest { rm ->
                     PhantomRuntimeHub.update { snap ->
-                        val preservedErr = if (rm.lastError.isBlank() &&
+                        val hasFreshRemoteSubtitle = rm.sourceSubtitle.isNotBlank() || rm.translatedSubtitle.isNotBlank()
+                        val preservedErr = when {
+                            rm.lastError.isNotBlank() -> rm.lastError
                             snap.remoteLastError.startsWith("目标应用音频回环捕获不可用") &&
-                            !snap.telemetry.remoteCaptureReady
-                        ) {
-                            snap.remoteLastError
-                        } else {
-                            rm.lastError
+                                !snap.telemetry.remoteCaptureReady -> snap.remoteLastError
+                            // 保护刚由服务降级写入的配音恢复提示，避免被 180ms 内管线 configChanged 的空指标瞬间冲灭；
+                            // 一旦收到下一句正常字幕即自然恢复清空
+                            !hasFreshRemoteSubtitle &&
+                                (snap.remoteLastError.startsWith("译文播报失败（") ||
+                                    snap.remoteLastError.startsWith("听对方内录控制指令未送达音频桥")) -> snap.remoteLastError
+                            else -> ""
                         }
                         snap.copy(
                             remoteListeningActive = rm.listeningActive,
@@ -1377,6 +1423,7 @@ class VoiceChangerService : Service() {
                 )
             }
         }
+        syncFloatingOverlayVisibility()
         overlayController?.render(PhantomRuntimeHub.snapshot.value)
         subtitleOverlayController?.update(PhantomRuntimeHub.snapshot.value)
         updateNotification()
@@ -1508,15 +1555,24 @@ class VoiceChangerService : Service() {
                 if (!curMonitorReset && !curDubbingReset) return@launch
                 if (curMonitorReset) pipeline?.flushMonitor()
                 if (curDubbingReset) remotePipeline?.flushPlayback()
+                val sanitized = HeadsetAudioGuard.sanitizeSettings(curSettings, headsetConnected = false)
+                settingsState.value = sanitized
                 settingsStore.update { cur -> HeadsetAudioGuard.sanitizeSettings(cur, headsetConnected = false) }
+                if (curDubbingReset) {
+                    // 立即解静音 Mix 2，即使 DataStore 处于损坏只读态也不会遗留原声与译文双哑黑洞
+                    scheduleRemotePolicyReconfig(delayMs = 0L, force = true)
+                }
                 val tip = when {
                     curMonitorReset && curDubbingReset -> "检测到耳机已断开，已自动关闭耳返与翻译对方声音并恢复原声"
                     curDubbingReset -> "检测到耳机已断开，已自动关闭翻译对方声音并恢复原声"
                     else -> "检测到耳机已断开，已自动关闭耳返防啸叫"
                 }
                 PhantomRuntimeHub.update {
-                    it.copy(statusMessage = tip)
+                    it.withSettings(sanitized).copy(statusMessage = tip)
                 }
+                val snap = PhantomRuntimeHub.snapshot.value
+                overlayController?.render(snap)
+                subtitleOverlayController?.update(snap)
                 updateNotification()
             }
         }
@@ -1558,6 +1614,7 @@ class VoiceChangerService : Service() {
                     remoteListeningActive = false,
                     remoteSourceSubtitle = "",
                     remoteTranslatedSubtitle = "",
+                    remoteLastError = "",
                     telemetry = BridgeTelemetry(),
                     metrics = PipelineMetrics(),
                 )
@@ -1722,6 +1779,7 @@ class VoiceChangerService : Service() {
                         runState = EngineRunState.STOPPED,
                         teardownPending = tearingDown,
                         remoteListeningActive = false,
+                        remoteLastError = "",
                         metrics = com.phantomvoice.app.engine.PipelineMetrics(),
                         statusMessage = if (tearingDown) "正在注销通道并停止…" else "已停止（AudioPolicy 已注销）",
                     )

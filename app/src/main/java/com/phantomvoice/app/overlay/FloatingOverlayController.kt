@@ -99,7 +99,7 @@ class FloatingOverlayController(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // ---- 三层解耦窗口句柄 ----
-    // Z=1：点击穿透微标窗（76dp 宽，左右停靠 0.00px 绝对居中对齐圆球）
+    // Z=1：点击穿透微标窗（68dp 宽，左右停靠 0.00px 绝对居中对齐圆球）
     private var badgeRoot: FrameLayout? = null
     private var badgeParams: WindowManager.LayoutParams? = null
     private var statusBadgeContainer: LinearLayout? = null
@@ -426,7 +426,7 @@ class FloatingOverlayController(
         val initOrbY = (if (lastPlacedOrbY >= 0) lastPlacedOrbY else dp(260f).toInt()).coerceIn(initMinY, initMaxY)
 
         // =====================================================================
-        // 1. 底层（Z=1）：独立点击穿透微标窗（76dp 宽 0.00px 居中对齐 + 状态色小圆点）
+        // 1. 底层（Z=1）：独立点击穿透微标窗（68dp 宽 0.00px 居中对齐，纯文字微标）
         // =====================================================================
         val bRoot = FrameLayout(context).apply {
             clipChildren = false
@@ -2236,12 +2236,20 @@ class FloatingOverlayController(
                 badgeText = "播报中"
             }
             m.synthesizingActive -> {
-                rimColor = TERRACOTTA.toColorInt()
+                rimColor = if (isTranslate && snapshot.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
+                    SAGE.toColorInt()
+                } else {
+                    TERRACOTTA.toColorInt()
+                }
                 spinDurationMs = 3_400L
                 breathPeriodMs = 1_200L
                 breathStrength = 1.35f
                 dimAlpha = 1f
-                badgeText = "合成中"
+                badgeText = if (isTranslate && snapshot.translationEngine == TranslationEngineType.LIVE_INTERPRET_2) {
+                    "生成中"
+                } else {
+                    "合成中"
+                }
             }
             isTranslate && m.translatingActive -> {
                 rimColor = SAGE.toColorInt()
@@ -2249,13 +2257,7 @@ class FloatingOverlayController(
                 breathPeriodMs = 1_150L
                 breathStrength = 1.4f
                 dimAlpha = 1f
-                badgeText = if (snapshot.translationEngine == TranslationEngineType.LIVE_INTERPRET_2 &&
-                    m.lastTranslatedText.isNotBlank()
-                ) {
-                    "生成中"
-                } else {
-                    "翻译中"
-                }
+                badgeText = "翻译中"
             }
             m.asrActive -> {
                 rimColor = SAGE.toColorInt()

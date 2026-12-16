@@ -102,6 +102,11 @@ class PhantomMcpToolExecutor(
             ?.let { HeadsetAudioGuard.isHeadsetOutputConnected(it) }
             ?: runtime.headsetConnected
 
+        val (effOutSrc, effOutTgt) = TranslationLanguages.resolveOutgoingPair(
+            settings.translationSourceLang,
+            settings.translationTargetLang,
+            settings.translationEngine,
+        )
         val data = JSONObject()
             .put("engine_state", runtime.runState.name.lowercase())
             .put("status_message", runtime.statusMessage)
@@ -126,9 +131,9 @@ class PhantomMcpToolExecutor(
                 "translation",
                 JSONObject()
                     .put("engine", settings.translationEngine.name.lowercase())
-                    .put("source_lang", settings.translationSourceLang)
-                    .put("target_lang", settings.translationTargetLang)
-                    .put("pair_label", TranslationLanguages.shortPairLabel(settings.translationSourceLang, settings.translationTargetLang))
+                    .put("source_lang", effOutSrc)
+                    .put("target_lang", effOutTgt)
+                    .put("pair_label", TranslationLanguages.shortPairLabel(effOutSrc, effOutTgt))
                     .put("ark_configured", settings.arkTranslation.isConfigured())
                     .put("live_interpret_2_configured", settings.effectiveLiveInterpret2Config().isConfigured())
                     .put("record_translate_enabled", settings.recordTranslateEnabled)
@@ -186,7 +191,7 @@ class PhantomMcpToolExecutor(
         }
         val sceneLabel = when (settings.sceneMode) {
             SceneMode.REALTIME_CHAT -> "实时对话"
-            SceneMode.TRANSLATE -> "实时翻译（${TranslationLanguages.shortPairLabel(settings.translationSourceLang, settings.translationTargetLang)}）"
+            SceneMode.TRANSLATE -> "实时翻译（${TranslationLanguages.shortPairLabel(effOutSrc, effOutTgt)}）"
             SceneMode.RECORD_SEND -> if (settings.recordTranslateEnabled) {
                 "录音发送（变声翻译 → ${TranslationLanguages.displayName(TranslationLanguages.normalizeTarget(settings.recordTargetLang))}）"
             } else {
@@ -392,7 +397,13 @@ class PhantomMcpToolExecutor(
         } catch (t: Throwable) {
             t
         }
+        val resetEarMonitorIfPreEnabled: suspend () -> Unit = {
+            if (args.has("ear_monitor") && !args.isNull("ear_monitor") && updated.localMonitorEnabled) {
+                settingsStore.update { cur -> cur.copy(localMonitorEnabled = false) }
+            }
+        }
         if (launchErr != null) {
+            resetEarMonitorIfPreEnabled()
             return McpToolCallResult(
                 text = "后台启动变声引擎被系统拦截（${launchErr.message}）。请授予幻声AI「悬浮窗权限」或切回幻声AI 启动一次。",
                 isError = true,
@@ -413,6 +424,9 @@ class PhantomMcpToolExecutor(
         }
 
         val finalSnap = PhantomRuntimeHub.snapshot.value
+        if (finalSnap.runState == EngineRunState.STOPPED || finalSnap.runState == EngineRunState.ERROR) {
+            resetEarMonitorIfPreEnabled()
+        }
         val status = handleGetStatus()
         return when (finalSnap.runState) {
             EngineRunState.RUNNING -> McpToolCallResult(
@@ -774,17 +788,31 @@ class PhantomMcpToolExecutor(
             try {
                 delay(80)
                 while (System.currentTimeMillis() < deadline) {
+                    val liveSnap = PhantomRuntimeHub.snapshot.value
+                    if (liveSnap.runState != EngineRunState.RUNNING) {
+                        return McpToolCallResult(
+                            text = "语音条合成中止：变声引擎已退出运行（当前状态：${liveSnap.runState.name.lowercase()}）。",
+                            isError = true,
+                        )
+                    }
                     if (dispatchWaiter.isCompleted && runCatching { dispatchWaiter.await() }.getOrNull() == false) {
-                        val err = PhantomRuntimeHub.snapshot.value.metrics.lastError.trim()
+                        val err = liveSnap.metrics.lastError.trim()
                         return McpToolCallResult(
                             text = if (err.isNotBlank()) "合成指令被引擎拒绝：$err" else "合成指令被引擎拒绝（可能已停止或场景已切换），请先确认引擎处于录音发送模式。",
                             isError = true,
                         )
                     }
-                    val p = PhantomRuntimeHub.snapshot.value.metrics
+                    val p = liveSnap.metrics
                     // C01：仅按本次专属 requestToken 精准认领服务分配的序号，绝不误认用户并发发起的手动录音序号
-                    if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq && p.stagedRequestToken == reqToken) {
-                        assignedReqSeq = p.stagedRequestSeq
+                    if (assignedReqSeq == 0L && p.stagedRequestSeq > prevReqSeq) {
+                        if (p.stagedRequestToken == reqToken) {
+                            assignedReqSeq = p.stagedRequestSeq
+                        } else if (dispatchWaiter.isCompleted && runCatching { dispatchWaiter.await() }.getOrNull() == true) {
+                            return McpToolCallResult(
+                                text = "语音条合成失败：已被更新的语音条请求替代。",
+                                isError = true,
+                            )
+                        }
                     }
                     if (assignedReqSeq > 0L && p.stagedSettledSeq >= assignedReqSeq && p.stagedRequestSeq >= assignedReqSeq) {
                         val isFreshReady = p.stagedRequestSeq == assignedReqSeq &&
@@ -861,7 +889,7 @@ class PhantomMcpToolExecutor(
             var translatedText = ""
             if (previewSettings.recordTranslateEnabled) {
                 val targetLang = TranslationLanguages.normalizeTarget(previewSettings.recordTargetLang)
-                val trResult = runCatching {
+                val trResult = try {
                     VolcArkTranslationEngine(configProvider = { previewSettings.arkTranslation }).translate(
                         TranslationRequest(
                             text = text,
@@ -869,7 +897,9 @@ class PhantomMcpToolExecutor(
                             targetLang = targetLang,
                         ),
                     )
-                }.getOrElse { err ->
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
                     return McpToolCallResult(
                         text = "变声翻译失败：${err.message ?: err.javaClass.simpleName}",
                         isError = true,
@@ -1167,7 +1197,6 @@ class PhantomMcpToolExecutor(
         }
 
         var nextVoiceMode = current.voiceMode
-        var forceAiChangeForRecordSend = false
         if (args.has("voice_mode") && !args.isNull("voice_mode")) {
             val raw = args.optString("voice_mode", "").trim().lowercase()
             nextVoiceMode = when (raw) {
@@ -1188,7 +1217,6 @@ class PhantomMcpToolExecutor(
             changes.add("模式 → ${nextVoiceMode.name.lowercase()}")
         } else if (nextScene == SceneMode.RECORD_SEND && nextVoiceMode == VoiceMode.PASSTHROUGH) {
             nextVoiceMode = VoiceMode.AI_CHANGE
-            forceAiChangeForRecordSend = true
             changes.add("模式 → ai_change（录音发送自动归位）")
         }
 
@@ -1317,7 +1345,7 @@ class PhantomMcpToolExecutor(
         val removeSet = current.targetPackages - nextTargets
         val hasVoiceArg = voiceChanged
         val hasSceneArg = args.has("scene_mode") && !args.isNull("scene_mode")
-        val hasVoiceModeArg = (args.has("voice_mode") && !args.isNull("voice_mode")) || forceAiChangeForRecordSend
+        val hasVoiceModeArg = args.has("voice_mode") && !args.isNull("voice_mode")
         val hasEarMonitorArg = args.has("ear_monitor") && !args.isNull("ear_monitor")
         val hasOverlayArg = args.has("floating_overlay") && !args.isNull("floating_overlay")
         val hasSilenceArg = args.has("endpoint_silence_ms") && !args.isNull("endpoint_silence_ms")

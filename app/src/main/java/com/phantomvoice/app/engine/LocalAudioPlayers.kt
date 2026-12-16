@@ -313,7 +313,10 @@ class LocalMonitorPlayer(
                             }
                             idleSilenceElapsedMs += IDLE_KEEPALIVE_STEP_MS
                             if (idleSilenceElapsedMs >= idlePauseTimeoutMs) {
+                                // 已空闲 850ms（远超 320ms 硬件缓冲），缓冲内仅剩纯保活静音，pause+flush+stop 确保 playbackHeadPosition 立刻归零
                                 t?.let { trackToStop ->
+                                    runCatching { trackToStop.pause() }
+                                    runCatching { trackToStop.flush() }
                                     runCatching { trackToStop.stop() }
                                 }
                                 resetPlaybackTracking()
@@ -396,9 +399,7 @@ class LocalMonitorPlayer(
                                 unsafeRouteHits.set(0)
                                 flush()
                                 seenFlushGen = queue.currentGeneration()
-                                playing = false
-                                idleSilenceElapsedMs = 0L
-                                upsampler.reset()
+                                resetPlaybackTracking()
                                 runCatching { onUnsafeRouteDetected() }
                                 continue
                             } else {
@@ -410,12 +411,15 @@ class LocalMonitorPlayer(
                     }
                     if (item.generation != queue.currentGeneration()) {
                         seenFlushGen = queue.currentGeneration()
-                        playing = false
-                        upsampler.reset()
+                        resetPlaybackTracking()
                         continue
                     }
                     val stereo48k = upsampler.mono24kLeToStereo48k(chunk)
                     if (!playing || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        if (playing) {
+                            // 轨道意外非 PLAYING 重入起播时同步复位帧计数，防与新 playHead 失步
+                            totalFramesWritten = 0L
+                        }
                         // 从空闲起播前预攒抖动缓冲；若等待期间发生 flush，awaitPrebuffer 返回 false，立刻放弃旧块（修复 E4）
                         val stillValid = queue.awaitPrebuffer(
                             expectedGeneration = item.generation,
@@ -425,8 +429,7 @@ class LocalMonitorPlayer(
                         if (!running.get()) break
                         if (!stillValid || item.generation != queue.currentGeneration()) {
                             seenFlushGen = queue.currentGeneration()
-                            playing = false
-                            upsampler.reset()
+                            resetPlaybackTracking()
                             continue
                         }
                         // V1：耳机硬保护开启时起播仅预灌前导静音，等 play() 建立真实路由并校验后再写有效人声，避免首帧试探外放
@@ -448,8 +451,7 @@ class LocalMonitorPlayer(
                                 if (activeTrack === track) runCatching { track.flush() }
                             }
                             seenFlushGen = queue.currentGeneration()
-                            playing = false
-                            upsampler.reset()
+                            resetPlaybackTracking()
                             continue
                         }
                         val playOk = synchronized(trackLock) {
@@ -463,13 +465,12 @@ class LocalMonitorPlayer(
                         if (!playOk) {
                             if (item.generation != queue.currentGeneration()) {
                                 seenFlushGen = queue.currentGeneration()
-                                playing = false
-                                upsampler.reset()
+                                resetPlaybackTracking()
                                 continue
                             }
                             releaseTrack(expectedGen = myGen)
-                            playing = false
-                            isPlaying.set(false)
+                            trackedTrack = null
+                            resetPlaybackTracking()
                             reportPlaybackErrorDeduped(item.generation, "本地音频轨启动失败")
                             continue
                         }
@@ -479,10 +480,7 @@ class LocalMonitorPlayer(
                                 unsafeRouteHits.set(0)
                                 flush()
                                 seenFlushGen = queue.currentGeneration()
-                                playing = false
-                                isPlaying.set(false)
-                                idleSilenceElapsedMs = 0L
-                                upsampler.reset()
+                                resetPlaybackTracking()
                                 runCatching { onUnsafeRouteDetected() }
                                 continue
                             }

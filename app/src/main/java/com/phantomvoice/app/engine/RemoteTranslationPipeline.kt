@@ -648,7 +648,9 @@ class RemoteTranslationPipeline(
                         recordDubbingFailure(turnEpoch, "对方同传未返回译文语音", fatal = false)
                     }
                 } catch (te: TimeoutCancellationException) {
-                    if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
+                    if (turnEpoch == configEpoch.get() &&
+                        turnSeq >= maxOf(highestCommittedTurnSeq.get(), highestSubtitleTurnSeq.get())
+                    ) {
                         Log.w(TAG, "REMOTE_AST2_TIMEOUT: ${te.message}")
                         _metrics.update {
                             it.copy(
@@ -665,7 +667,9 @@ class RemoteTranslationPipeline(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
-                    if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
+                    if (turnEpoch == configEpoch.get() &&
+                        turnSeq >= maxOf(highestCommittedTurnSeq.get(), highestSubtitleTurnSeq.get())
+                    ) {
                         Log.w(TAG, "REMOTE_AST2_ERR: ${t.message}")
                         val err = t.message ?: "对方语音同传失败"
                         _metrics.update {
@@ -767,15 +771,17 @@ class RemoteTranslationPipeline(
                     if (turnEpoch != configEpoch.get() || !isRemoteListenActiveNow() || !claimOrCheckRemoteTurnOrder(turnSeq)) continue
                     res.onSuccess { trText ->
                         if (trText.isNotEmpty() && turnEpoch == configEpoch.get() && isRemoteListenActiveNow() && turnSeq >= highestCommittedTurnSeq.get()) {
-                            lastSubtitleSourceTurnSeq.set(turnSeq)
-                            lastCommittedSource.set(srcClause)
-                            _metrics.update {
-                                it.copy(
-                                    sourceSubtitle = srcClause,
-                                    translatedSubtitle = trText,
-                                    lastError = "",
-                                    subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
-                                )
+                            if (claimOrCheckRemoteSubtitleOrder(turnSeq)) {
+                                lastSubtitleSourceTurnSeq.set(turnSeq)
+                                lastCommittedSource.set(srcClause)
+                                _metrics.update {
+                                    it.copy(
+                                        sourceSubtitle = srcClause,
+                                        translatedSubtitle = trText,
+                                        lastError = "",
+                                        subtitleEventSeq = subtitleEventSeq.incrementAndGet(),
+                                    )
+                                }
                             }
                             // 开启「翻译对方声音」时实时核验场景、总监听、播报开关与耳机连接并异步入队
                             if (isRemoteDubbingAllowedNow(turnEpoch)) {
@@ -790,7 +796,9 @@ class RemoteTranslationPipeline(
                             }
                         }
                     }.onFailure { t ->
-                        if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
+                        if (turnEpoch == configEpoch.get() &&
+                            turnSeq >= maxOf(highestCommittedTurnSeq.get(), highestSubtitleTurnSeq.get())
+                        ) {
                             Log.w(TAG, "REMOTE_ARK_ERR: ${t.message}")
                             val err = t.message ?: "对方字幕翻译失败"
                             _metrics.update {
@@ -814,7 +822,11 @@ class RemoteTranslationPipeline(
                     sourceLang = remoteSrc,
                     onPreview = { text ->
                         val cleaned = text.trim()
-                        if (turnEpoch == configEpoch.get() && isRemoteListenActiveNow() && turnSeq >= highestCommittedTurnSeq.get() && cleaned.isNotEmpty()) {
+                        if (turnEpoch == configEpoch.get() &&
+                            isRemoteListenActiveNow() &&
+                            cleaned.isNotEmpty() &&
+                            claimOrCheckRemoteSubtitleOrder(turnSeq)
+                        ) {
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             val committed = lastCommittedSource.get()
                             // B01：同回合内已提交过前一句译文，若新预览实质变化（非仅标点微调）立刻清空旧译文避免跨句错配
@@ -832,7 +844,7 @@ class RemoteTranslationPipeline(
                     onDefiniteClause = { clause ->
                         val cleaned = clause.trim()
                         if (cleaned.isEmpty() || turnEpoch != configEpoch.get() || !isRemoteListenActiveNow()) return@runAsrStream
-                        if (turnSeq >= highestCommittedTurnSeq.get()) {
+                        if (claimOrCheckRemoteSubtitleOrder(turnSeq)) {
                             val isNewSubtitleTurn = lastSubtitleSourceTurnSeq.getAndSet(turnSeq) != turnSeq
                             val committed = lastCommittedSource.get()
                             val clearOldTranslation = isNewSubtitleTurn ||
@@ -869,7 +881,9 @@ class RemoteTranslationPipeline(
                     },
                 )
             } catch (te: TimeoutCancellationException) {
-                if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
+                if (turnEpoch == configEpoch.get() &&
+                    turnSeq >= maxOf(highestCommittedTurnSeq.get(), highestSubtitleTurnSeq.get())
+                ) {
                     Log.w(TAG, "REMOTE_ASR_TIMEOUT: ${te.message}")
                     _metrics.update {
                         it.copy(
@@ -885,7 +899,9 @@ class RemoteTranslationPipeline(
                 orderedConsumer.cancel()
                 throw ce
             } catch (t: Throwable) {
-                if (turnEpoch == configEpoch.get() && turnSeq >= highestCommittedTurnSeq.get()) {
+                if (turnEpoch == configEpoch.get() &&
+                    turnSeq >= maxOf(highestCommittedTurnSeq.get(), highestSubtitleTurnSeq.get())
+                ) {
                     Log.w(TAG, "REMOTE_ASR_ERR: ${t.message}")
                     val err = t.message ?: "对方语音识别失败"
                     _metrics.update {

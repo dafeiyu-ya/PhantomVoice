@@ -454,6 +454,7 @@ class OverlayTextInputActivity : ComponentActivity() {
         }
         submitJob?.cancel()
         submitJob = null
+        activeSubmitToken = ""
         submitting = false
         synthBtn.isEnabled = true
         clearBtnView.isEnabled = true
@@ -687,7 +688,7 @@ class OverlayTextInputActivity : ComponentActivity() {
             showTitleError("提交失败 · 草稿已保留")
             return
         }
-        // 统一 1.5s 回执生命周期：即使浮卡被提前关闭也能清掉匹配草稿；若 800ms 后才迟到受理且浮卡未发起新提交，直接收起避免重复合成
+        // 统一 1.5s 回执生命周期：即使浮卡被提前关闭也能清掉匹配草稿；若 1.2s 后才迟到受理且浮卡未发起新提交，直接收起避免重复合成
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate).launch {
             val accepted = try {
                 withTimeoutOrNull(1_500L) { waiter.await() }
@@ -695,7 +696,8 @@ class OverlayTextInputActivity : ComponentActivity() {
                 PhantomRuntimeHub.clearSynthesizeWaiter(reqToken)
             }
             if (accepted == true) {
-                if (savedDraft == rawText) {
+                val isCurrentOrClosed = isFinishing || isDestroyed || dismissing || activeSubmitToken == reqToken
+                if (savedDraft == rawText && isCurrentOrClosed) {
                     savedDraft = ""
                 }
                 if (!isFinishing && !isDestroyed && !dismissing && activeSubmitToken == reqToken) {

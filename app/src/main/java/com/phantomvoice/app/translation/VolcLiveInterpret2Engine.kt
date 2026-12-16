@@ -438,15 +438,20 @@ class VolcLiveInterpret2Engine(
                     Log.i(TAG, "AST2_SESSION_STARTED mode=$effectiveMode $resolvedSource->$resolvedTarget")
 
                     val finishSent = CompletableDeferred<Unit>()
+                    var abortedByBackpressure = false
                     val sendJob: Job = launch(Dispatchers.IO) {
                         val batch = ByteArrayOutputStream(CHUNK_BYTES_80MS * 2)
                         var canceled = false
+                        var skipFinish = false
                         try {
                             for (frame in audioFrames16k) {
                                 if (frame.isEmpty()) continue
                                 batch.write(frame)
                                 if (batch.size() >= CHUNK_BYTES_80MS) {
                                     if (ws.queueSize() > MAX_WS_QUEUE_BYTES) {
+                                        abortedByBackpressure = true
+                                        skipFinish = true
+                                        batch.reset()
                                         val err = IllegalStateException("同声传译 2.0 网络发送队列拥塞，请检查网络连接")
                                         failure.complete(err)
                                         inbound.close(err)
@@ -454,10 +459,13 @@ class VolcLiveInterpret2Engine(
                                     }
                                     val packet = Ast2ProtobufCodec.encodeTaskRequest(sessionId, batch.toByteArray())
                                     batch.reset()
-                                    if (!ws.send(packet.toByteString())) break
+                                    if (!ws.send(packet.toByteString())) {
+                                        skipFinish = true
+                                        break
+                                    }
                                 }
                             }
-                            if (batch.size() > 0) {
+                            if (!skipFinish && batch.size() > 0) {
                                 val packet = Ast2ProtobufCodec.encodeTaskRequest(sessionId, batch.toByteArray())
                                 batch.reset()
                                 ws.send(packet.toByteString())
@@ -466,13 +474,15 @@ class VolcLiveInterpret2Engine(
                             canceled = true
                             throw ce
                         } finally {
-                            runCatching {
-                                val endPacket = if (canceled) {
-                                    Ast2ProtobufCodec.encodeCancelSession(sessionId)
-                                } else {
-                                    Ast2ProtobufCodec.encodeFinishSession(sessionId)
+                            if (!skipFinish) {
+                                runCatching {
+                                    val endPacket = if (canceled) {
+                                        Ast2ProtobufCodec.encodeCancelSession(sessionId)
+                                    } else {
+                                        Ast2ProtobufCodec.encodeFinishSession(sessionId)
+                                    }
+                                    ws.send(endPacket.toByteString())
                                 }
-                                ws.send(endPacket.toByteString())
                             }
                             finishSent.complete(Unit)
                         }
@@ -654,13 +664,20 @@ class VolcLiveInterpret2Engine(
                     } finally {
                         postFinishWatchdog.cancel()
                         sendJob.cancel()
+                        if (abortedByBackpressure) {
+                            runCatching { ws.cancel() }
+                        }
                     }
                 }
             }
         } catch (ce: CancellationException) {
             throw ce
         } finally {
-            runCatching { ws.close(1000, "done") }
+            if (failure.isCompleted) {
+                runCatching { ws.cancel() }
+            } else {
+                runCatching { ws.close(1000, "done") }
+            }
         }
     }
 

@@ -249,6 +249,7 @@ fun PhantomMainScreen(
                 msg.contains("未授予") ||
                 msg.contains("无法打开") ||
                 msg.contains("冲突") ||
+                msg.contains("已存在") ||
                 msg.contains("失败") ||
                 msg.contains("请填写")
             toastTipVisible = true
@@ -537,15 +538,16 @@ fun PhantomMainScreen(
             settings.translationTargetLang,
             settings.translationEngine,
         )
+        val resolvedRemotePair = TranslationLanguages.resolveRemotePair(
+            settings.remoteSourceLang,
+            settings.remoteTargetLang,
+            settings.translationEngine,
+        )
         val activeSelectedCode = when (activeKind) {
             LanguagePickerKind.MY_SOURCE -> resolvedMyPair.first
             LanguagePickerKind.MY_TARGET -> resolvedMyPair.second
-            LanguagePickerKind.REMOTE_SOURCE -> TranslationLanguages.resolveRemotePair(
-                settings.remoteSourceLang,
-                settings.remoteTargetLang,
-                settings.translationEngine,
-            ).first
-            LanguagePickerKind.REMOTE_TARGET -> TranslationLanguages.normalizeTarget(settings.remoteTargetLang)
+            LanguagePickerKind.REMOTE_SOURCE -> resolvedRemotePair.first
+            LanguagePickerKind.REMOTE_TARGET -> resolvedRemotePair.second
             LanguagePickerKind.RECORD_TARGET -> TranslationLanguages.normalizeTarget(settings.recordTargetLang)
         }
         val activeTargetForAutoCheck = when (activeKind) {
@@ -1376,8 +1378,8 @@ private fun ConsoleTab(
         }
         isTranslate -> when {
             m.ttsActive || runtime.telemetry.queueMs > 40 -> "译文播报中"
-            m.synthesizingActive -> "正在合成声线…"
-            m.translatingActive -> if (isAst2 && m.lastTranslatedText.isNotBlank()) "正在生成语音…" else "正在翻译…"
+            m.synthesizingActive -> if (isAst2) "正在生成语音…" else "正在合成声线…"
+            m.translatingActive -> "正在翻译…"
             m.asrActive -> "正在聆听…"
             else -> "实时翻译"
         }

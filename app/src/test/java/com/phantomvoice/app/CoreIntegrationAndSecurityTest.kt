@@ -2769,4 +2769,173 @@ class CoreIntegrationAndSecurityTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun remoteAst2S2tStaleTurnErrorNeverClearsNewerSubtitles() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                remoteListenEnabled = true,
+                remoteVoiceDubbingEnabled = false, // 默认纯字幕 s2t 模式
+                endpointSilenceMs = 300,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2"),
+            ),
+        )
+        val turnCounter = AtomicInteger(0)
+        val turn1Entered = CompletableDeferred<Unit>()
+        val turn2Displayed = CompletableDeferred<Unit>()
+        val turn1Failed = CompletableDeferred<Unit>()
+
+        val fakeAst2 = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                val n = turnCounter.incrementAndGet()
+                if (n == 1) {
+                    turn1Entered.complete(Unit)
+                    for (ignored in audioFrames16k) { /* consume */ }
+                    withTimeout(3000L) { turn2Displayed.await() }
+                    turn1Failed.complete(Unit)
+                    throw IllegalStateException("old turn 1 network glitch")
+                } else {
+                    for (ignored in audioFrames16k) { /* consume */ }
+                    onSourceSubtitle("fresh speech")
+                    onTranslatedSubtitle("最新字幕")
+                    onTranslatedAudioSentenceEnd()
+                    turn2Displayed.complete(Unit)
+                }
+            }
+        }
+        val remotePipe = RemoteTranslationPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            isHeadsetConnected = { false },
+            liveInterpret2Engine = fakeAst2,
+        )
+        val remoteCh = Channel<ByteArray>(capacity = 256)
+        remotePipe.start(remoteCh)
+        try {
+            val speech = pcm16Frame(350)
+            val silence = pcm16Frame(0)
+            repeat(5) { remoteCh.send(speech) }
+            withTimeout(2000L) { turn1Entered.await() }
+            repeat(30) { remoteCh.send(silence) }
+            delay(40L)
+            repeat(5) { remoteCh.send(speech) }
+            repeat(30) { remoteCh.send(silence) }
+
+            withTimeout(4000L) {
+                turn2Displayed.await()
+                turn1Failed.await()
+            }
+            delay(120L)
+            assertEquals("s2t 模式下旧回合异常绝不能清空新回合源字幕", "fresh speech", remotePipe.metrics.value.sourceSubtitle)
+            assertEquals("s2t 模式下旧回合异常绝不能清空新回合译文字幕", "最新字幕", remotePipe.metrics.value.translatedSubtitle)
+            assertEquals("s2t 模式下旧回合异常绝不能覆写新回合错误态", "", remotePipe.metrics.value.lastError)
+        } finally {
+            remoteCh.close()
+            remotePipe.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun uplinkAst2SynthesizingFlagTracksCurrentTurnCleanlyAndClearsOnStop() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.TRANSLATE,
+                translationEngine = TranslationEngineType.LIVE_INTERPRET_2,
+                endpointSilenceMs = 300,
+                vadRmsThreshold = 300,
+                liveInterpret2 = LiveInterpret2Config(apiKey = "fake-ast2"),
+            ),
+        )
+        val modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE)
+        val turnCounter = AtomicInteger(0)
+        val turn1Done = CompletableDeferred<Unit>()
+        val turn2Opened = CompletableDeferred<Unit>()
+        val allowTurn2Sub = CompletableDeferred<Unit>()
+        val turn2TrSet = CompletableDeferred<Unit>()
+
+        val fakeAst2 = object : RealtimeSpeechTranslationEngine {
+            override val engineType = TranslationEngineType.LIVE_INTERPRET_2
+            override suspend fun runSession(
+                sourceLang: String,
+                targetLang: String,
+                audioFrames16k: ReceiveChannel<ByteArray>,
+                mode: String,
+                streamAudioChunks: Boolean,
+                onSourceSubtitle: (String) -> Unit,
+                onTranslatedSubtitle: (String) -> Unit,
+                onTranslatedAudio24k: (ByteArray) -> Unit,
+                onTranslatedAudioSentenceEnd: () -> Unit,
+            ) {
+                val n = turnCounter.incrementAndGet()
+                if (n == 1) {
+                    for (ignored in audioFrames16k) { /* consume */ }
+                    onSourceSubtitle("第一句")
+                    onTranslatedSubtitle("First")
+                    onTranslatedAudio24k(ByteArray(9_600) { 1 })
+                    onTranslatedAudioSentenceEnd()
+                    turn1Done.complete(Unit)
+                } else {
+                    turn2Opened.complete(Unit)
+                    allowTurn2Sub.await()
+                    onSourceSubtitle("第二句")
+                    onTranslatedSubtitle("Second")
+                    turn2TrSet.complete(Unit)
+                    // 故意停留不吐音频，验证 stop() 也能彻底清零 synthesizingActive
+                    for (ignored in audioFrames16k) { /* wait */ }
+                }
+            }
+        }
+        val pipe = VoiceChangerPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            modeFlow = modeFlow,
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            liveInterpret2Engine = fakeAst2,
+        )
+        val micCh = Channel<ByteArray>(capacity = 256)
+        pipe.start(micCh)
+        try {
+            val speech = pcm16Frame(450)
+            val silence = pcm16Frame(0)
+            repeat(5) { micCh.send(speech) }
+            repeat(30) { micCh.send(silence) }
+            withTimeout(3000L) { turn1Done.await() }
+            delay(80L)
+            assertEquals("First", pipe.metrics.value.lastTranslatedText)
+
+            // 第 2 句刚开口、尚未收到新译文字幕时，即使残留上句 lastTranslatedText，synthesizingActive 也必须为 false
+            repeat(5) { micCh.send(speech) }
+            withTimeout(2000L) { turn2Opened.await() }
+            assertFalse("新句刚开口不应借旧译文误置 synthesizingActive", pipe.metrics.value.synthesizingActive)
+
+            allowTurn2Sub.complete(Unit)
+            withTimeout(2000L) { turn2TrSet.await() }
+            assertTrue("本句收到译文字幕等待整句音频期间应置 synthesizingActive=true", pipe.metrics.value.synthesizingActive)
+
+            pipe.stop()
+            assertFalse("stop() 必须彻底清零 synthesizingActive 防残留", pipe.metrics.value.synthesizingActive)
+        } finally {
+            micCh.close()
+            pipe.stop()
+            scope.cancel()
+        }
+    }
 }
