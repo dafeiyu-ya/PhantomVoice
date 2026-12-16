@@ -27,7 +27,6 @@ import com.phantomvoice.app.data.PhantomSettings
 import com.phantomvoice.app.data.SettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
@@ -58,8 +57,6 @@ class McpServerService : Service() {
     @Volatile
     private var stopping: Boolean = false
     @Volatile
-    private var stopJob: Job? = null
-    @Volatile
     private var startGeneration: Long = 0L
     @Volatile
     private var latestStartId: Int = -1
@@ -82,18 +79,8 @@ class McpServerService : Service() {
             stopServerImmediate(expectedStartGen = stopGen)
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             cancelNotification()
-            stopJob?.cancel()
-            stopJob = scope.launch {
-                try {
-                    if (stopGen == startGeneration && stopping) {
-                        settingsStore.update { it.copy(mcpServerEnabled = false) }
-                    }
-                } finally {
-                    if (stopGen == startGeneration && stopping) {
-                        stopSelf(startId)
-                    }
-                }
-            }
+            // 持久化由调用方（PhantomViewModel）先行落盘，避免异步写盘在快速「关→开」时反向覆写 true 为 false
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
@@ -112,8 +99,6 @@ class McpServerService : Service() {
         }
 
         val myStartGen = ++startGeneration
-        stopJob?.cancel()
-        stopJob = null
         synchronized(serverLock) {
             stopping = false
         }
@@ -174,10 +159,18 @@ class McpServerService : Service() {
         }
         val token = settings.mcpBearerToken.trim().ifEmpty {
             val generated = McpRuntimeHub.generateBearerToken()
+            var effectiveToken = generated
             settingsStore.update { cur ->
-                if (cur.mcpBearerToken.isBlank()) cur.copy(mcpBearerToken = generated) else cur
+                val existing = cur.mcpBearerToken.trim()
+                if (existing.isEmpty()) {
+                    effectiveToken = generated
+                    cur.copy(mcpBearerToken = generated)
+                } else {
+                    effectiveToken = existing
+                    cur
+                }
             }
-            generated
+            effectiveToken
         }
         if (stopping || expectedStartGen != startGeneration) return
         latestToken = token
@@ -328,8 +321,7 @@ class McpServerService : Service() {
             s
         }
         runCatching { toClose?.close() }
-        // 全部生命周期收尾切回主线程与 onStartCommand 天然串行，配合 startId 杜绝并发新启动被旧停服误杀
-        val stopTargetStartId = latestStartId
+        // 全部生命周期收尾切回主线程与 onStartCommand 天然串行，在主线程读取最新 startId 杜绝并发新启动被旧停服误杀
         mainHandler.post {
             val stillStopping = synchronized(serverLock) {
                 expectedStartGen == startGeneration && stopping
@@ -339,6 +331,7 @@ class McpServerService : Service() {
                 McpRuntimeHub.update { it.copy(running = false, lastError = "", overlayKeepAliveAttached = false) }
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                 cancelNotification()
+                val stopTargetStartId = latestStartId
                 if (stopTargetStartId >= 0) {
                     stopSelf(stopTargetStartId)
                 } else {

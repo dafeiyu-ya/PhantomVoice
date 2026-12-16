@@ -157,7 +157,10 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     cur
                 }
-                if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+                val engineIdle = curRunState == EngineRunState.STOPPED ||
+                    curRunState == EngineRunState.ERROR ||
+                    curRunState == EngineRunState.YIELDED_FOR_CELLULAR_CALL
+                if (engineIdle) {
                     HeadsetAudioGuard.sanitizeSettings(base, hasHeadset)
                 } else {
                     base
@@ -368,9 +371,14 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     updated
                 }
-                // 运行中仅在待命/错误态按瞬时耳机状态清洗；运行期交由 VoiceChangerService 的 800ms 蓝牙切轨防抖统一兜底，
-                // 避免蓝牙 A2DP↔SCO 瞬断期间修改无关设置（音色/语种/断句）击穿防抖误关耳返或译文播报。
-                if (curRunState == EngineRunState.STOPPED || curRunState == EngineRunState.ERROR) {
+                // 待命/错误/通话退让态，或从录音发送切离到其他场景时按耳机状态清洗；
+                // 运行期修改无关设置（音色/语种/断句）交由 VoiceChangerService 800ms 蓝牙切轨防抖统一兜底。
+                val engineIdle = curRunState == EngineRunState.STOPPED ||
+                    curRunState == EngineRunState.ERROR ||
+                    curRunState == EngineRunState.YIELDED_FOR_CELLULAR_CALL
+                val leavingRecordSend = cur.sceneMode == SceneMode.RECORD_SEND &&
+                    normalized.sceneMode != SceneMode.RECORD_SEND
+                if (engineIdle || (leavingRecordSend && !hasHeadset)) {
                     HeadsetAudioGuard.sanitizeSettings(normalized, hasHeadset)
                 } else {
                     normalized

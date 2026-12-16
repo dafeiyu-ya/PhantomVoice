@@ -1343,10 +1343,16 @@ class PhantomMcpToolExecutor(
                 remoteDubbing = if (hasRemoteDubbingArg) nextRemoteDubbing else null,
                 remoteSubtitleOverlay = if (hasRemoteSubtitleOverlayArg) nextRemoteSubtitleOverlay else null,
             )
-            // 运行中修改音色/语种等无关参数时不按瞬时耳机态强行清洗，避免击穿 VoiceChangerService 的 800ms 蓝牙切轨防抖
+            // 运行中修改音色/语种等无关参数时不按瞬时耳机态强行清洗，避免击穿 VoiceChangerService 的 800ms 蓝牙切轨防抖；
+            // 但待命/错误/通话退让态，或切离「录音发送」场景时必须同步清洗，避免无耳机下残留非法耳返态。
             val runStateNow = PhantomRuntimeHub.snapshot.value.runState
-            val engineIdle = runStateNow == EngineRunState.STOPPED || runStateNow == EngineRunState.ERROR
-            if (engineIdle || hasEarMonitorArg || hasRemoteDubbingArg) {
+            val engineIdle = runStateNow == EngineRunState.STOPPED ||
+                runStateNow == EngineRunState.ERROR ||
+                runStateNow == EngineRunState.YIELDED_FOR_CELLULAR_CALL
+            val leavingRecordSend = hasSceneArg &&
+                latest.sceneMode == SceneMode.RECORD_SEND &&
+                finalScene != SceneMode.RECORD_SEND
+            if (engineIdle || hasEarMonitorArg || hasRemoteDubbingArg || leavingRecordSend) {
                 HeadsetAudioGuard.sanitizeSettings(withRemoteListen, headsetConnected = headsetConnected)
             } else {
                 withRemoteListen

@@ -326,6 +326,9 @@ class RemoteTranslationPipeline(
                 synthJob.start()
                 try {
                     synthJob.join()
+                } catch (ce: CancellationException) {
+                    synthJob.cancel()
+                    throw ce
                 } finally {
                     if (activeRemoteTtsTurnJob === synthJob) {
                         activeRemoteTtsTurnJob = null

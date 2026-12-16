@@ -2355,9 +2355,6 @@ class FloatingOverlayController(
                 lastPlacedOrbY = lp.y
             }
         }
-        if (!animated) {
-            cleanupFadingOutOrb()
-        }
         animLoopRunning = false
         orbTouchDown = false
         orbDragging = false

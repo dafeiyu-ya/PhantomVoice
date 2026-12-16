@@ -222,6 +222,10 @@ class LocalMonitorPlayer(
                 track.write(data, offset, remaining, AudioTrack.WRITE_NON_BLOCKING)
             }.getOrElse { return Int.MIN_VALUE }
             if (written < 0) {
+                val wantComm = runCatching { isCommunicationMode() }.getOrDefault(false)
+                if (trackForCommunication != wantComm) {
+                    return WRITE_MODE_SWITCH
+                }
                 return written
             }
             if (written == 0) {
@@ -481,13 +485,16 @@ class LocalMonitorPlayer(
                         }
                         playing = true
                         isPlaying.set(true)
-                        if (leadWritten < leadSilence.size && item.generation == queue.currentGeneration()) {
-                            writeInterruptible(track, leadSilence, leadWritten, item.generation)
-                        }
                         var audioWriteFailed = false
                         var audioModeSwitched = false
+                        if (leadWritten < leadSilence.size && item.generation == queue.currentGeneration()) {
+                            val leadRes = writeInterruptible(track, leadSilence, leadWritten, item.generation)
+                            if (leadRes == WRITE_MODE_SWITCH && running.get() && item.generation == queue.currentGeneration()) {
+                                audioModeSwitched = true
+                            }
+                        }
                         var totalAudioWritten = firstWritten
-                        if (firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
+                        if (!audioModeSwitched && firstWritten < stereo48k.size && item.generation == queue.currentGeneration()) {
                             val remRes = writeInterruptible(track, stereo48k, firstWritten, item.generation)
                             if (remRes > 0) {
                                 totalAudioWritten += remRes

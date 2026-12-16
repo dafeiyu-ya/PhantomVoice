@@ -1574,7 +1574,8 @@ class VoiceChangerPipeline(
                         modeFlow.value != VoiceMode.AI_CHANGE ||
                         settingsFlow.value.sceneMode != SceneMode.RECORD_SEND
                     ) {
-                        abortInjectIfOwned("音频通道写入阻塞或中断，未完成本次灌入（草稿已保留）")
+                        val errMsg = if (!drained) "音频通道写入阻塞或中断，未完成本次灌入（草稿已保留）" else null
+                        abortInjectIfOwned(errMsg)
                         return@launch
                     }
 

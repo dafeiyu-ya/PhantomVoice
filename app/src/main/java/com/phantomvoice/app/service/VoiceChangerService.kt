@@ -89,6 +89,7 @@ class VoiceChangerService : Service() {
     private var remoteMetricsJob: Job? = null
     private var remoteCaptureSyncJob: Job? = null
     private var remotePolicyReconfigJob: Job? = null
+    private var bridgeRestartDebounceJob: Job? = null
     private var headsetDisconnectGuardJob: Job? = null
     private var headsetReconnectJob: Job? = null
     private var callMonitorJob: Job? = null
@@ -145,7 +146,8 @@ class VoiceChangerService : Service() {
 
     private var stopGeneration: Int = 0
     private var pendingOptimisticWrites: Int = 0
-    private var deferredCollectedSettings: PhantomSettings? = null
+    private var optimisticWriteSeq: Long = 0L
+    private var deferredSettingsDirty: Boolean = false
     private var lastCollectedWantRemoteCapture: Boolean = false
 
     override fun onCreate() {
@@ -197,11 +199,11 @@ class VoiceChangerService : Service() {
         scope.launch {
             settingsStore.settingsFlow.collectLatest { rawSettings ->
                 if (pendingOptimisticWrites > 0) {
-                    // 高频连点期间抑制中间态写盘回流，避免将内存最新乐观态回弹为旧态并误触 Mix 2 重建
-                    deferredCollectedSettings = rawSettings
+                    // 高频连点期间仅记脏标记不缓存中间旧值，待最后一次写入落盘后再统一读取最新持久化态
+                    deferredSettingsDirty = true
                     return@collectLatest
                 }
-                deferredCollectedSettings = null
+                deferredSettingsDirty = false
                 applyCollectedSettings(rawSettings)
             }
         }
@@ -216,7 +218,7 @@ class VoiceChangerService : Service() {
         }
     }
 
-    private suspend fun applyCollectedSettings(rawSettings: PhantomSettings) {
+    private fun applyCollectedSettings(rawSettings: PhantomSettings) {
         val prev = settingsState.value
         // 录音发送模式下严禁原声透传：无论冷启还是切换，一律自动归位为 AI 变声（绝不自动解除 MUTE 闭麦，修复 A2）
         val settings = SettingsTransitions.enforceRecordSendVoiceMode(rawSettings)
@@ -244,7 +246,7 @@ class VoiceChangerService : Service() {
         if (bridgeHost != null && prev.floatingOverlayEnabled != settings.floatingOverlayEnabled) {
             syncFloatingOverlayVisibility()
         }
-        // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，350ms 防抖合并后平滑重启音频桥
+        // 1) 白名单或 Root/Shizuku 后端变化：需要重建 Mix 1，由独立可取消防抖协程合并后平滑重启音频桥
         val wantTracks = settings.effectiveRemoteCaptureTracks()
         val wantMuteOriginal = HeadsetAudioGuard.shouldMuteOriginalRemote(settings, lastHeadsetConnected)
         // M03：纯字幕建轨失败后（remoteCaptureReady==false），重新打开「听对方」时强制重建 Mix 2 自愈
@@ -254,24 +256,36 @@ class VoiceChangerService : Service() {
             (settings.targetPackages != activeTargetSignature ||
                 settings.bridgeBackendMode != activeBackendMode)
         ) {
-            delay(350)
-            val latestAfterDelay = settingsState.value
+            scheduleBridgeRestartDebounced()
+        } else {
+            bridgeRestartDebounceJob?.cancel()
+            bridgeRestartDebounceJob = null
             if (bridgeHost != null && !yieldedForCall &&
-                (latestAfterDelay.targetPackages != activeTargetSignature ||
-                    latestAfterDelay.bridgeBackendMode != activeBackendMode)
+                ((wantRemoteCapture && wantTracks != activeRemoteCaptureTracks) ||
+                    wantMuteOriginal != activeMuteOriginalRemote ||
+                    needRebuildUnreadyMix2)
+            ) {
+                // 2) 仅下行拾音轨或「翻译对方声音」/切场景静音原声状态变化：原地热更新独立 Mix 2，零触碰 Mix 1 上行虚拟麦（通话中零打断！）
+                scheduleRemotePolicyReconfig(
+                    delayMs = if (wantMuteOriginal != activeMuteOriginalRemote || needRebuildUnreadyMix2) 0L else 250L,
+                    force = needRebuildUnreadyMix2,
+                )
+            }
+        }
+    }
+
+    private fun scheduleBridgeRestartDebounced() {
+        bridgeRestartDebounceJob?.cancel()
+        val myGen = launchGeneration
+        bridgeRestartDebounceJob = scope.launch {
+            delay(350L)
+            if (myGen != launchGeneration || bridgeHost == null || yieldedForCall || !userWantsRunning) return@launch
+            val latestAfterDelay = settingsState.value
+            if (latestAfterDelay.targetPackages != activeTargetSignature ||
+                latestAfterDelay.bridgeBackendMode != activeBackendMode
             ) {
                 launchBridgeAndPipeline(latestAfterDelay)
             }
-        } else if (bridgeHost != null && !yieldedForCall &&
-            ((wantRemoteCapture && wantTracks != activeRemoteCaptureTracks) ||
-                wantMuteOriginal != activeMuteOriginalRemote ||
-                needRebuildUnreadyMix2)
-        ) {
-            // 2) 仅下行拾音轨或「翻译对方声音」/切场景静音原声状态变化：原地热更新独立 Mix 2，零触碰 Mix 1 上行虚拟麦（通话中零打断！）
-            scheduleRemotePolicyReconfig(
-                delayMs = if (wantMuteOriginal != activeMuteOriginalRemote || needRebuildUnreadyMix2) 0L else 250L,
-                force = needRebuildUnreadyMix2,
-            )
         }
     }
 
@@ -462,23 +476,19 @@ class VoiceChangerService : Service() {
         settingsState.value = optimistic
         modeState.value = optimistic.voiceMode
         pendingOptimisticWrites++
+        val mySeq = ++optimisticWriteSeq
         scope.launch {
             var saved = false
             try {
                 saved = settingsStore.update(transform)
             } finally {
                 pendingOptimisticWrites = (pendingOptimisticWrites - 1).coerceAtLeast(0)
-                if (pendingOptimisticWrites == 0) {
-                    val deferred = deferredCollectedSettings
-                    deferredCollectedSettings = null
-                    if (!saved) {
-                        // 磁盘损坏拒写时回滚内存乐观态，避免与 Mix 2 产生状态分裂
-                        val persisted = runCatching { settingsStore.current() }.getOrNull()
-                        if (persisted != null) {
-                            applyCollectedSettings(persisted)
-                        }
-                    } else if (deferred != null) {
-                        applyCollectedSettings(deferred)
+                if (pendingOptimisticWrites == 0 && (!saved || deferredSettingsDirty)) {
+                    deferredSettingsDirty = false
+                    // 仅在全部在途乐观写落盘后读取最新持久化值，并在挂起返回后二次核验序号防覆盖新操作
+                    val persisted = runCatching { settingsStore.current() }.getOrNull()
+                    if (persisted != null && pendingOptimisticWrites == 0 && optimisticWriteSeq == mySeq) {
+                        applyCollectedSettings(persisted)
                     }
                 }
             }
@@ -1486,6 +1496,8 @@ class VoiceChangerService : Service() {
         remoteCaptureSyncJob = null
         remotePolicyReconfigJob?.cancel()
         remotePolicyReconfigJob = null
+        bridgeRestartDebounceJob?.cancel()
+        bridgeRestartDebounceJob = null
         headsetReconnectJob?.cancel()
         headsetReconnectJob = null
         telemetryJob?.cancel()
