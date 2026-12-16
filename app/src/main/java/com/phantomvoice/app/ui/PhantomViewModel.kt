@@ -48,6 +48,7 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -55,6 +56,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -77,6 +79,10 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
 
     private val _preflightChecking = MutableStateFlow(false)
     val preflightChecking: StateFlow<Boolean> = _preflightChecking.asStateFlow()
+
+    /** 启动预检通过的一次性事件流：跨旋屏/折叠屏配置变化由新 MainActivity 在 STARTED 态接续消费，杜绝旧 Activity 注销 launcher 崩溃。 */
+    private val _startPreflightPassedEvents = Channel<Unit>(capacity = Channel.CONFLATED)
+    val startPreflightPassedEvents: Flow<Unit> = _startPreflightPassedEvents.receiveAsFlow()
 
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
         refreshShizukuStatus()
@@ -249,9 +255,9 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
     /**
      * 启动前权限与配置预检：
      * - 未通过时弹出暖纸友好提示并拒绝启动（不拉起前台服务、不闪通知栏、不进红态 ERROR）；
-     * - 全部通过后触发 [onPassed] 继续麦克风权限检查与服务启动。
+     * - 全部通过后向 [startPreflightPassedEvents] 发射一次性事件，由存活中的 Activity 接续权限申请与启动。
      */
-    fun runStartPreflight(onPassed: () -> Unit) {
+    fun runStartPreflight() {
         if (_preflightChecking.value) return
         viewModelScope.launch {
             _preflightChecking.value = true
@@ -276,7 +282,7 @@ class PhantomViewModel(application: Application) : AndroidViewModel(application)
                     _startBlocker.value = blocker
                 } else {
                     _startBlocker.value = null
-                    onPassed()
+                    _startPreflightPassedEvents.trySend(Unit)
                 }
             } finally {
                 _preflightChecking.value = false

@@ -11,10 +11,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.phantomvoice.app.service.PhantomRuntimeHub
 import com.phantomvoice.app.ui.PhantomMainScreen
 import com.phantomvoice.app.ui.PhantomTheme
 import com.phantomvoice.app.ui.PhantomViewModel
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: PhantomViewModel by viewModels()
@@ -45,11 +49,18 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
         )
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.startPreflightPassedEvents.collect {
+                    launchPermissionsAndStartEngine()
+                }
+            }
+        }
         setContent {
             PhantomTheme {
                 PhantomMainScreen(
                     viewModel = viewModel,
-                    onStartEngineWithPermissions = { startEngineAfterPermissionCheck() },
+                    onStartEngineWithPermissions = { viewModel.runStartPreflight() },
                 )
             }
         }
@@ -71,32 +82,30 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 先执行友好预检（白名单 / 密钥 / Shizuku 或 Root 授权），全部就绪后再校验麦克风权限：
-     * - 任何权限缺失都拒绝启动并给出暖纸友好提示，不拉起服务、不闪通知栏、不进红态错误；
-     * - 麦克风权限未授时弹系统框，允许后自动接续启动，拒绝时给出友好引导。
+     * 预检通过后在当前存活 Activity 上校验麦克风等运行时权限并启动引擎：
+     * - 通过 ViewModel 一次性事件流 + repeatOnLifecycle(STARTED) 触发，即使旋屏/折叠屏切换重建也能无缝接续且绝不调用已注销的 permissionLauncher。
      */
-    private fun startEngineAfterPermissionCheck() {
-        viewModel.runStartPreflight {
-            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-            val missing = listOf(
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.POST_NOTIFICATIONS,
-                Manifest.permission.READ_PHONE_STATE,
-            ).filter { perm ->
-                ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
-            }
-
-            if (!hasMic) {
-                pendingStartAfterPermission = true
-                permissionLauncher.launch(missing.toTypedArray())
-                return@runStartPreflight
-            }
-            if (missing.isNotEmpty()) {
-                permissionLauncher.launch(missing.toTypedArray())
-            }
-            viewModel.startEngine()
+    private fun launchPermissionsAndStartEngine() {
+        if (isFinishing || isDestroyed) return
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val missing = listOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.POST_NOTIFICATIONS,
+            Manifest.permission.READ_PHONE_STATE,
+        ).filter { perm ->
+            ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED
         }
+
+        if (!hasMic) {
+            pendingStartAfterPermission = true
+            permissionLauncher.launch(missing.toTypedArray())
+            return
+        }
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+        viewModel.startEngine()
     }
 
     private companion object {

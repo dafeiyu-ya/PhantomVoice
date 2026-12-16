@@ -3059,4 +3059,61 @@ class CoreIntegrationAndSecurityTest {
             scope2.cancel()
         }
     }
+
+    @Test
+    fun safeWebSocketCloseCodeFiltersReservedCodesAndScopedFinishIgnoresStaleRecordChannel(): Unit = runBlocking {
+        // 1. RFC 6455 保留码（1004/1005 空 Close 帧/1006/1015）与越界码均回落 1000，合法码原样透传
+        assertEquals(1000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(1000))
+        assertEquals(1001, com.phantomvoice.app.doubao.safeWebSocketCloseCode(1001))
+        assertEquals(4000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(4000))
+        assertEquals(1000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(1004))
+        assertEquals(1000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(1005))
+        assertEquals(1000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(1006))
+        assertEquals(1000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(1015))
+        assertEquals(1000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(999))
+        assertEquals(1000, com.phantomvoice.app.doubao.safeWebSocketCloseCode(5000))
+
+        // 2. 作用域校验自动收尾：传入过期旧通道绝不能误关当前活跃新录音通道
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settingsFlow = MutableStateFlow(
+            PhantomSettings(
+                sceneMode = SceneMode.RECORD_SEND,
+                voiceMode = VoiceMode.AI_CHANGE,
+                doubaoAsr = DoubaoEndpointConfig(apiKey = "fake-key"),
+            ),
+        )
+        val asrStarted = CompletableDeferred<Unit>()
+        val asrClosed = CompletableDeferred<Unit>()
+        val pipe = VoiceChangerPipeline(
+            scope = scope,
+            settingsFlow = settingsFlow,
+            modeFlow = MutableStateFlow(VoiceMode.AI_CHANGE),
+            onInject24k = {},
+            onInject16k = {},
+            onClearQueue = {},
+            asrStreamOverride = { _, audioCh, _, _, _, _ ->
+                asrStarted.complete(Unit)
+                for (ignored in audioCh) { /* wait */ }
+                asrClosed.complete(Unit)
+            },
+            ttsStreamOverride = { _, _, _, emit -> emit(ByteArray(4_800) { 1 }) },
+        )
+        try {
+            pipe.startRecordClip()
+            withTimeout(2000L) { asrStarted.await() }
+            // 用不匹配的旧通道调用 finishRecordClipInternal：绝不能关闭当前新录音
+            val staleChannel = Channel<ByteArray>(capacity = 4)
+            pipe.finishRecordClipInternal(expectedCh = staleChannel)
+            delay(80L)
+            assertFalse("过期旧通道自动收尾绝不能误关当前活跃新录音", asrClosed.isCompleted)
+            assertEquals(StagedClipState.RECORDING, pipe.metrics.value.stagedState)
+            // 显式 finishRecordClip（不限通道）才正常关闭当前录音
+            pipe.finishRecordClip()
+            withTimeout(2000L) { asrClosed.await() }
+            staleChannel.close()
+        } finally {
+            pipe.stop()
+            scope.cancel()
+        }
+    }
 }

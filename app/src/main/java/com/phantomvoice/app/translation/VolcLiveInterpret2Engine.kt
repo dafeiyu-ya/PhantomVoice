@@ -3,6 +3,7 @@ package com.phantomvoice.app.translation
 import android.util.Log
 import com.phantomvoice.app.data.LiveInterpret2Config
 import com.phantomvoice.app.doubao.DoubaoHttp
+import com.phantomvoice.app.doubao.safeWebSocketCloseCode
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -416,7 +417,7 @@ class VolcLiveInterpret2Engine(
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    webSocket.close(code, reason)
+                    runCatching { webSocket.close(safeWebSocketCloseCode(code), null) }
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -734,7 +735,7 @@ class VolcLiveInterpret2Engine(
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    webSocket.close(code, reason)
+                    runCatching { webSocket.close(safeWebSocketCloseCode(code), null) }
                     if (!ready.isCompleted) {
                         val detail = reason.ifBlank { "code=$code" }
                         ready.completeExceptionally(IllegalStateException("同声传译 2.0 连接被服务端关闭（$detail）"))

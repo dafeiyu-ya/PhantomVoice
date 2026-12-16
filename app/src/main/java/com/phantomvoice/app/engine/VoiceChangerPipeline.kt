@@ -959,7 +959,7 @@ class VoiceChangerPipeline(
                             val reachedMaxLen = elapsedMs >= MAX_STAGED_RECORD_MS
                             if (reachedSilenceEnd || reachedMaxLen) {
                                 Log.i(TAG, "STAGED_RECORD_AUTO_END elapsedMs=$elapsedMs silenceFrames=$stagedRecordSilenceFrames")
-                                finishRecordClip()
+                                finishRecordClipInternal(expectedCh = recCh)
                             }
                         } else {
                             updateVad(false)
@@ -1191,10 +1191,11 @@ class VoiceChangerPipeline(
                 ch.close()
                 return
             }
-            stagedRecordCh = ch
+            // 先初始化计时与 VAD 状态，最后通过 @Volatile 发布 stagedRecordCh，避免 mainJob 在首帧读到旧计时/静音计数误收尾
             stagedRecordStartedAtMs = System.currentTimeMillis()
             stagedRecordHasSpeech = false
             stagedRecordSilenceFrames = 0
+            stagedRecordCh = ch
             _metrics.update {
                 it.copy(
                     stagedState = StagedClipState.RECORDING,
@@ -1305,8 +1306,15 @@ class VoiceChangerPipeline(
 
     /** 立即结束当前预录，马上送豆包合成变声语音条。 */
     fun finishRecordClip() {
+        finishRecordClipInternal(expectedCh = null)
+    }
+
+    /** 仅当未指定通道或仍匹配当前活跃录制通道时关闭，杜绝旧录音自动收尾误关用户刚重开的新录音通道。 */
+    internal fun finishRecordClipInternal(expectedCh: Channel<ByteArray>? = null) {
         synchronized(stagedLock) {
-            stagedRecordCh?.close()
+            val cur = stagedRecordCh ?: return
+            if (expectedCh != null && cur !== expectedCh) return
+            cur.close()
             stagedRecordCh = null
         }
     }

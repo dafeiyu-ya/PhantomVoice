@@ -110,7 +110,7 @@ class DoubaoWebSocket(request: Request) : Closeable {
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             openFlag.set(false)
-            webSocket.close(code, null)
+            runCatching { webSocket.close(safeWebSocketCloseCode(code), null) }
             messages.close()
         }
 
@@ -255,3 +255,10 @@ object DoubaoAsrCodec {
             out.toByteArray()
         }
 }
+
+/**
+ * RFC 6455 合法 WebSocket Close 响应码过滤：
+ * 屏蔽 1004/1005(空 Close 帧)/1006/1015 等不可回发的保留码与越界码，避免 OkHttp `close()` 抛 IllegalArgumentException 误报连接故障。
+ */
+internal fun safeWebSocketCloseCode(code: Int): Int =
+    if (code in 1000..4999 && code !in 1004..1006 && code != 1015) code else 1000
