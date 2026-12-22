@@ -38,7 +38,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -1984,164 +1983,143 @@ private fun ConsoleTab(
                             }
                         }
 
-                        // 自适应高度陶土竖线引言块（仅呈现本端发言与本端异常；对方状态独立归属下方「听对方」卡片）
+                        // 本端字幕 / 提示文本区（无左侧竖线装饰，严格左对齐；空态浅灰、真实内容深墨、异常赤锈红）
                         val displayError = m.lastError.trim()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(IntrinsicSize.Min),
-                            horizontalArrangement = Arrangement.spacedBy(11.dp),
-                        ) {
-                            Box(
+                        if (cardIsTranslate && displayError.isBlank() && (m.liveSubtitle.isNotBlank() || m.lastTranslatedText.isNotBlank())) {
+                            SelectionContainer(
                                 modifier = Modifier
-                                    .width(2.5.dp)
-                                    .fillMaxHeight()
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            displayError.isNotBlank() -> Rust
-                                            cardIsRecord && m.stagedState == StagedClipState.READY -> Sage
-                                            cardIsTranslate && m.translatingActive -> Sage
-                                            else -> Terracotta.copy(alpha = 0.65f)
-                                        },
-                                    ),
-                            )
-                            if (cardIsTranslate && displayError.isBlank() && (m.liveSubtitle.isNotBlank() || m.lastTranslatedText.isNotBlank())) {
-                                SelectionContainer(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(vertical = 1.dp),
-                                ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        if (m.liveSubtitle.isNotBlank()) {
-                                            Text(
-                                                text = m.liveSubtitle,
-                                                color = InkSub,
-                                                fontSize = 12.sp,
-                                                lineHeight = 17.sp,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        Text(
-                                            text = when {
-                                                m.lastTranslatedText.isNotBlank() -> m.lastTranslatedText
-                                                m.translatingActive -> "正在译为${tgtLangLabel}…"
-                                                else -> "等待输出${tgtLangLabel}译文…"
-                                            },
-                                            color = if (m.lastTranslatedText.isNotBlank()) InkMain else InkFaint,
-                                            fontSize = 14.sp,
-                                            lineHeight = 19.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            } else if (cardIsRecord && displayError.isBlank() && m.stagedText.isNotBlank() &&
-                                (m.stagedTranslatedText.isNotBlank() || (m.stagedState == StagedClipState.SYNTHESIZING && m.translatingActive))
+                                    .fillMaxWidth()
+                                    .padding(vertical = 1.dp),
                             ) {
-                                val clipVoiceNote = if (m.stagedHasClip &&
-                                    m.stagedSpeakerId.isNotBlank() &&
-                                    m.stagedSpeakerId != settings.speakerId
-                                ) {
-                                    "（已备声线：${DoubaoVoicePresets.displayName(m.stagedSpeakerId, settings.customVoices)}）"
-                                } else {
-                                    ""
-                                }
-                                SelectionContainer(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(vertical = 1.dp),
-                                ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (m.liveSubtitle.isNotBlank()) {
                                         Text(
-                                            text = if (clipVoiceNote.isNotEmpty()) "$clipVoiceNote ${m.stagedText}" else m.stagedText,
+                                            text = m.liveSubtitle,
                                             color = InkSub,
                                             fontSize = 12.sp,
                                             lineHeight = 17.sp,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        Text(
-                                            text = m.stagedTranslatedText.ifBlank { "正在译为${recordTgtLabel}…" },
-                                            color = if (m.stagedTranslatedText.isNotBlank()) InkMain else InkFaint,
-                                            fontSize = 14.sp,
-                                            lineHeight = 19.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 3,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
                                     }
-                                }
-                            } else {
-                                val quoteText = when {
-                                    displayError.isNotBlank() -> displayError
-                                    cardIsRecord && m.stagedText.isNotBlank() -> {
-                                        val clipVoiceNote = if (m.stagedHasClip &&
-                                            m.stagedSpeakerId.isNotBlank() &&
-                                            m.stagedSpeakerId != settings.speakerId
-                                        ) {
-                                            val clipVoiceName = DoubaoVoicePresets.displayName(m.stagedSpeakerId, settings.customVoices)
-                                            "（已备声线：$clipVoiceName）\n"
-                                        } else {
-                                            ""
-                                        }
-                                        clipVoiceNote + m.stagedText
-                                    }
-                                    !cardIsRecord && !cardIsTranslate && m.liveSubtitle.isNotBlank() -> m.liveSubtitle
-                                    cardIsTranslate && !settings.isActiveTranslationConfigured() ->
-                                        if (isAst2) {
-                                            "请先在「设置 → 03 / 04」填写同传 2.0 密钥。"
-                                        } else {
-                                            "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key。"
-                                        }
-                                    cardIsTranslate && !isRunning ->
-                                        if (isAst2) {
-                                            "启动后开口说${srcLangLabel}，将原声复刻为${tgtLangLabel}发给对方。"
-                                        } else {
-                                            "启动后开口说${srcLangLabel}，将实时译为${tgtLangLabel}发给对方。"
-                                        }
-                                    cardIsTranslate ->
-                                        "开口说${srcLangLabel}，这里会显示实时双语字幕。"
-                                    cardIsRecord && settings.recordTranslateEnabled && !settings.arkTranslation.isConfigured() ->
-                                        "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key。"
-                                    cardIsRecord && !isRunning ->
-                                        if (settings.recordTranslateEnabled) {
-                                            "先启动变声，再预录或文字合成，将译为${recordTgtLabel}并用当前声线灌入。"
-                                        } else {
-                                            "先启动变声，再预录或文字合成，去目标应用按住录音即可灌入。"
-                                        }
-                                    cardIsRecord ->
-                                        if (settings.recordTranslateEnabled) {
-                                            "点「开始预录」或「文字合成」，将自动译为${recordTgtLabel}并合成当前声线。"
-                                        } else {
-                                            "点「开始预录」或「文字合成」，备好后去目标应用按住录音即可灌入。"
-                                        }
-                                    !isRunning ->
-                                        "先启动变声，开口说话后这里会显示实时识别字幕。"
-                                    else ->
-                                        "直接开口说话即可实时变声。"
-                                }
-                                SelectionContainer(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(vertical = 1.dp),
-                                ) {
                                     Text(
-                                        text = quoteText,
-                                        color = when {
-                                            displayError.isNotBlank() -> Rust
-                                            (cardIsRecord && m.stagedText.isNotBlank()) ||
-                                                (!cardIsRecord && !cardIsTranslate && m.liveSubtitle.isNotBlank()) -> InkMain
-                                            else -> InkSub
+                                        text = when {
+                                            m.lastTranslatedText.isNotBlank() -> m.lastTranslatedText
+                                            m.translatingActive -> "正在译为${tgtLangLabel}…"
+                                            else -> "等待输出${tgtLangLabel}译文…"
                                         },
-                                        fontSize = 13.5.sp,
-                                        lineHeight = 20.sp,
-                                        maxLines = 4,
+                                        color = if (m.lastTranslatedText.isNotBlank()) InkMain else InkFaint,
+                                        fontSize = 14.sp,
+                                        lineHeight = 19.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
+                            }
+                        } else if (cardIsRecord && displayError.isBlank() && m.stagedText.isNotBlank() &&
+                            (m.stagedTranslatedText.isNotBlank() || (m.stagedState == StagedClipState.SYNTHESIZING && m.translatingActive))
+                        ) {
+                            val clipVoiceNote = if (m.stagedHasClip &&
+                                m.stagedSpeakerId.isNotBlank() &&
+                                m.stagedSpeakerId != settings.speakerId
+                            ) {
+                                "（已备声线：${DoubaoVoicePresets.displayName(m.stagedSpeakerId, settings.customVoices)}）"
+                            } else {
+                                ""
+                            }
+                            SelectionContainer(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 1.dp),
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = if (clipVoiceNote.isNotEmpty()) "$clipVoiceNote ${m.stagedText}" else m.stagedText,
+                                        color = InkSub,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = m.stagedTranslatedText.ifBlank { "正在译为${recordTgtLabel}…" },
+                                        color = if (m.stagedTranslatedText.isNotBlank()) InkMain else InkFaint,
+                                        fontSize = 14.sp,
+                                        lineHeight = 19.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        } else {
+                            val quoteText = when {
+                                displayError.isNotBlank() -> displayError
+                                cardIsRecord && m.stagedText.isNotBlank() -> {
+                                    val clipVoiceNote = if (m.stagedHasClip &&
+                                        m.stagedSpeakerId.isNotBlank() &&
+                                        m.stagedSpeakerId != settings.speakerId
+                                    ) {
+                                        val clipVoiceName = DoubaoVoicePresets.displayName(m.stagedSpeakerId, settings.customVoices)
+                                        "（已备声线：$clipVoiceName）\n"
+                                    } else {
+                                        ""
+                                    }
+                                    clipVoiceNote + m.stagedText
+                                }
+                                !cardIsRecord && !cardIsTranslate && m.liveSubtitle.isNotBlank() -> m.liveSubtitle
+                                cardIsTranslate && !settings.isActiveTranslationConfigured() ->
+                                    if (isAst2) {
+                                        "请先在「设置 → 03 / 04」填写同传 2.0 密钥。"
+                                    } else {
+                                        "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key。"
+                                    }
+                                cardIsTranslate && !isRunning ->
+                                    if (isAst2) {
+                                        "启动后开口说${srcLangLabel}，将原声复刻为${tgtLangLabel}发给对方。"
+                                    } else {
+                                        "启动后开口说${srcLangLabel}，将实时译为${tgtLangLabel}发给对方。"
+                                    }
+                                cardIsTranslate ->
+                                    "开口说${srcLangLabel}，这里会显示实时双语字幕。"
+                                cardIsRecord && settings.recordTranslateEnabled && !settings.arkTranslation.isConfigured() ->
+                                    "请先在「设置 → 04 · 翻译引擎」填入火山方舟 API Key。"
+                                cardIsRecord && !isRunning ->
+                                    if (settings.recordTranslateEnabled) {
+                                        "先启动变声，再预录或文字合成，将译为${recordTgtLabel}并用当前声线灌入。"
+                                    } else {
+                                        "先启动变声，再预录或文字合成，去目标应用按住录音即可灌入。"
+                                    }
+                                cardIsRecord ->
+                                    if (settings.recordTranslateEnabled) {
+                                        "点「开始预录」或「文字合成」，将自动译为${recordTgtLabel}并合成当前声线。"
+                                    } else {
+                                        "点「开始预录」或「文字合成」，备好后去目标应用按住录音即可灌入。"
+                                    }
+                                !isRunning ->
+                                    "先启动变声，开口说话后这里会显示实时识别字幕。"
+                                else ->
+                                    "直接开口说话即可实时变声。"
+                            }
+                            SelectionContainer(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = quoteText,
+                                    color = when {
+                                        displayError.isNotBlank() -> Rust
+                                        (cardIsRecord && m.stagedText.isNotBlank()) ||
+                                            (!cardIsRecord && !cardIsTranslate && m.liveSubtitle.isNotBlank()) -> InkMain
+                                        else -> InkFaint
+                                    },
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 20.sp,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
