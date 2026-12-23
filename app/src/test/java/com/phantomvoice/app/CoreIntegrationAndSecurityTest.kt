@@ -3116,4 +3116,21 @@ class CoreIntegrationAndSecurityTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun bridgeChildPrefersExplicitContextForShellUidAndBacksOffWhenDegraded() {
+        // Shizuku (uid=2000) 必须优先走显式 setContext(com.android.shell) 建轨，Root (uid=0/1000) 保持框架优先
+        assertTrue(com.phantomvoice.app.bridge.AudioBridgeChildMain.shouldPreferExplicitContextForUid(2000))
+        assertFalse(com.phantomvoice.app.bridge.AudioBridgeChildMain.shouldPreferExplicitContextForUid(1000))
+        assertFalse(com.phantomvoice.app.bridge.AudioBridgeChildMain.shouldPreferExplicitContextForUid(0))
+
+        // 未降级期保持快速重试，降级不可用后切 1.5s 长退避杜绝 AppOps 高频空转
+        assertEquals(150L, com.phantomvoice.app.bridge.AudioBridgeChildMain.resolveRemoteCaptureRetryDelayMs(degraded = false, isStartFailure = true))
+        assertEquals(30L, com.phantomvoice.app.bridge.AudioBridgeChildMain.resolveRemoteCaptureRetryDelayMs(degraded = false, isStartFailure = false))
+        assertEquals(1_500L, com.phantomvoice.app.bridge.AudioBridgeChildMain.resolveRemoteCaptureRetryDelayMs(degraded = true, isStartFailure = true))
+        assertEquals(1_500L, com.phantomvoice.app.bridge.AudioBridgeChildMain.resolveRemoteCaptureRetryDelayMs(degraded = true, isStartFailure = false))
+
+        // SUBMIX_FIXED_VOLUME 标签解析非空且兼容默认 "fixedVolume"
+        assertEquals("fixedVolume", com.phantomvoice.app.bridge.AudioBridgeChildMain.resolveSubmixFixedVolumeTag())
+    }
 }

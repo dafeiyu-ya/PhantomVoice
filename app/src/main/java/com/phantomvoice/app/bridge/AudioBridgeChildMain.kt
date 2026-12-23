@@ -76,6 +76,20 @@ object AudioBridgeChildMain {
         return valid.ifEmpty { DEFAULT_REMOTE_USAGES }
     }
 
+    /** Shizuku（uid=2000）下优先采用显式绑定 Context 的音轨直建，规避框架老接口未传 Context 导致的 AppOps 归属不匹配。 */
+    internal fun shouldPreferExplicitContextForUid(uid: Int): Boolean = uid == 2000
+
+    /** 下行捕获启动/读帧退避时长：未降级期短重试快速自愈，降级确认不可用后切至 1.5s 长退避防 AppOps 高频空转。 */
+    internal fun resolveRemoteCaptureRetryDelayMs(degraded: Boolean, isStartFailure: Boolean): Long =
+        when {
+            degraded -> 1_500L
+            isStartFailure -> 150L
+            else -> 30L
+        }
+
+    /** AOSP AudioRecord.SUBMIX_FIXED_VOLUME 固定常量标签（直接内联字符串，避免 API 37+ 私有字段反射告警）。 */
+    internal fun resolveSubmixFixedVolumeTag(): String = "fixedVolume"
+
     @Suppress("DEPRECATION")
     @JvmStatic
     fun main(args: Array<String>) {
@@ -352,6 +366,9 @@ object AudioBridgeChildMain {
         val injectorTrackRef = AtomicReference<AudioTrack?>(null)
         val micRecordRef = AtomicReference<AudioRecord?>(null)
         val remoteRecordRef = AtomicReference<AudioRecord?>(null)
+        val remoteRecordExplicitCtxFlag = AtomicBoolean(false)
+        val remoteRecordTriedAlternate = AtomicBoolean(false)
+        val preferExplicitContext = shouldPreferExplicitContextForUid(myUid)
         @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         val remoteRecLock = java.lang.Object()
         var remoteReadInProgress = false
@@ -456,13 +473,18 @@ object AudioBridgeChildMain {
                         muteOriginalRemote = wantMuteOriginal,
                         looper = policyLooper,
                     )
+                }.onFailure { t ->
+                    System.err.println("PV_REMOTE_POLICY_WARN: register failed mute=$wantMuteOriginal err=${t.message}")
                 }.getOrNull()
-                var newRecord = newPolicy?.let { p ->
-                    runCatching { p.createAudioRecordSink(ctx) }.getOrNull()
-                        ?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+                var builtRecord = newPolicy?.let { p ->
+                    runCatching { p.createAudioRecordSink(ctx, preferExplicitContext = preferExplicitContext) }
+                        .onFailure { t ->
+                            System.err.println("PV_REMOTE_POLICY_WARN: createSink failed mute=$wantMuteOriginal err=${t.message}")
+                        }
+                        .getOrNull()
                 }
 
-                if (newRecord == null && wantMuteOriginal) {
+                if (builtRecord == null && wantMuteOriginal) {
                     // 严禁把目标应用音轨锁进无声黑洞：立刻注销 LOOP_BACK 并回退为 LOOP_BACK_AND_RENDER
                     if (newPolicy != null) {
                         runCatching { newPolicy.unregister(audioManager) }
@@ -477,16 +499,23 @@ object AudioBridgeChildMain {
                             muteOriginalRemote = false,
                             looper = policyLooper,
                         )
+                    }.onFailure { t ->
+                        System.err.println("PV_REMOTE_POLICY_WARN: fallback register failed err=${t.message}")
                     }.getOrNull()
-                    newRecord = newPolicy?.let { p ->
-                        runCatching { p.createAudioRecordSink(ctx) }.getOrNull()
-                            ?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+                    builtRecord = newPolicy?.let { p ->
+                        runCatching { p.createAudioRecordSink(ctx, preferExplicitContext = preferExplicitContext) }
+                            .onFailure { t ->
+                                System.err.println("PV_REMOTE_POLICY_WARN: fallback createSink failed err=${t.message}")
+                            }
+                            .getOrNull()
                     }
                 }
 
-                if (newPolicy != null && newRecord != null) {
+                if (newPolicy != null && builtRecord != null) {
                     remotePolicyRef.set(newPolicy)
-                    remoteRecordRef.set(newRecord)
+                    remoteRecordRef.set(builtRecord.record)
+                    remoteRecordExplicitCtxFlag.set(builtRecord.usedExplicitContext)
+                    remoteRecordTriedAlternate.set(false)
                     remoteRecGeneration.incrementAndGet()
                     remoteCaptureReadyFlag.set(true)
                     muteOriginalActiveFlag.set(actualMuted)
@@ -494,8 +523,13 @@ object AudioBridgeChildMain {
                     if (newPolicy != null) {
                         runCatching { newPolicy.unregister(audioManager) }
                     }
+                    remoteRecordExplicitCtxFlag.set(false)
+                    remoteRecordTriedAlternate.set(false)
                     remoteCaptureReadyFlag.set(false)
                     muteOriginalActiveFlag.set(false)
+                    System.err.println(
+                        "PV_REMOTE_POLICY_WARN: Mix2 unavailable policy=${newPolicy != null} sink=${builtRecord != null} uid=$myUid",
+                    )
                 }
                 if (policyRev != null) {
                     appliedPolicyRev.set(policyRev)
@@ -675,13 +709,9 @@ object AudioBridgeChildMain {
                 start()
             }
 
-            // 先建 Mix 1 虚拟麦注入轨并启动 play()，再注册录音监听与清除首选采集设备，确保目标 App 命中 r_submix 时注入端已就绪
-            val track = injectorPolicy.createAudioTrackSource(ctx)
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
-                throw IllegalStateException("createAudioTrackSource not initialized: ${track.state}")
-            }
+            // 先建 Mix 1 虚拟麦注入轨并校验真实进入 PLAYSTATE_PLAYING（严管 ROM 创建成功但 play() 被拒时自动切换备用建轨方式）
+            val track = injectorPolicy.createAndPlayAudioTrackSource(ctx, preferExplicitContext = preferExplicitContext)
             injectorTrackRef.set(track)
-            track.play()
 
             // 注册独立 Mix 2 AudioPolicy（白名单播放内录/静音，支持运行中原地热切换零打断 Mix 1）
             reconfigureRemotePolicy(remoteCaptureUsages, muteOriginalRemote, notifyTelemetry = false)
@@ -727,6 +757,14 @@ object AudioBridgeChildMain {
                 }
                 micRecordRef.set(micRec)
                 micRec.startRecording()
+                if (micRec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    micRecordRef.compareAndSet(micRec, null)
+                    runCatching { micRec.stop() }
+                    runCatching { micRec.release() }
+                    throw IllegalStateException(
+                        "Shizuku 子进程麦克风启动被系统拒绝（recordingState=${micRec.recordingState}）",
+                    )
+                }
 
                 val routedDevRef = AtomicReference<AudioDeviceInfo?>(runCatching { micRec.routedDevice }.getOrNull())
                 val micRoutingListener = AudioRouting.OnRoutingChangedListener { router ->
@@ -817,10 +855,52 @@ object AudioBridgeChildMain {
                 var currentGen = -1L
                 var recordingNow = false
                 var consecutiveReadErrs = 0
+                var degradedBackoff = false
+
+                // 启动或读帧失败时，在同一 Mix 2 策略下原地切换到另一种 AudioRecord 构造路径自愈一次（每策略最多切换一次防抖）。
+                // 返回值：0L=切换成功；-1L=已被取消/已被新策略替换（调用方直接跳过）；>0L=切换失败后的新代次（供静音降级保序校验）。
+                fun trySwapAlternateRemoteRecord(expectedRec: AudioRecord, expectedGen: Long, reason: String): Long {
+                    return synchronized(remoteRecLock) {
+                        if (!running.get() || !remoteCaptureActive.get() ||
+                            remoteRecGeneration.get() != expectedGen ||
+                            remoteRecordRef.get() !== expectedRec ||
+                            remoteRecordTriedAlternate.get()
+                        ) {
+                            return@synchronized -1L
+                        }
+                        val policy = remotePolicyRef.get() ?: return@synchronized -1L
+                        remoteRecordTriedAlternate.set(true)
+                        val wasExplicit = remoteRecordExplicitCtxFlag.get()
+                        // r_submix 同一注册地址仅允许单 AudioRecord 绑定：先停释旧坏轨再绑定备用轨
+                        remoteRecordRef.set(null)
+                        runCatching { expectedRec.stop() }
+                        runCatching { expectedRec.release() }
+                        val alt = runCatching {
+                            policy.createAlternateAudioRecordSink(ctx, currentUsedExplicitContext = wasExplicit)
+                        }.onFailure { t ->
+                            System.err.println("PV_REMOTE_CAPTURE_WARN: alternate sink failed reason=$reason err=${t.message}")
+                        }.getOrNull()
+                        val nextGen = remoteRecGeneration.incrementAndGet()
+                        if (alt != null) {
+                            remoteRecordRef.set(alt.record)
+                            remoteRecordExplicitCtxFlag.set(alt.usedExplicitContext)
+                            remoteCaptureReadyFlag.set(true)
+                            System.err.println(
+                                "PV_REMOTE_CAPTURE_INFO: swapped sink explicitCtx=$wasExplicit->${alt.usedExplicitContext} reason=$reason",
+                            )
+                            0L
+                        } else {
+                            System.err.println("PV_REMOTE_CAPTURE_WARN: alternate sink unavailable reason=$reason")
+                            nextGen
+                        }
+                    }
+                }
+
                 while (running.get()) {
                     val want = remoteCaptureActive.get()
                     if (!want) {
                         consecutiveReadErrs = 0
+                        degradedBackoff = false
                         downsampler.reset()
                         if (recordingNow && currentRec != null) {
                             synchronized(remoteRecLock) {
@@ -848,7 +928,7 @@ object AudioBridgeChildMain {
                         currentGen = gen
                         recordingNow = false
                         try {
-                            Thread.sleep(50)
+                            Thread.sleep(if (degradedBackoff) 1_000L else 50L)
                         } catch (_: InterruptedException) {
                             break
                         }
@@ -859,11 +939,14 @@ object AudioBridgeChildMain {
                         currentGen = gen
                         recordingNow = false
                         consecutiveReadErrs = 0
+                        degradedBackoff = false
                         downsampler.reset()
                     }
 
                     if (!recordingNow) {
                         var canceledOrSwapped = false
+                        var startRecState = -1
+                        var startErrMsg: String? = null
                         val ok = synchronized(remoteRecLock) {
                             if (!remoteCaptureActive.get() || !running.get() ||
                                 remoteRecGeneration.get() != currentGen || remoteRecordRef.get() !== rec
@@ -873,14 +956,44 @@ object AudioBridgeChildMain {
                             } else {
                                 runCatching {
                                     rec.startRecording()
-                                    rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                                    startRecState = rec.recordingState
+                                    startRecState == AudioRecord.RECORDSTATE_RECORDING
+                                }.onFailure { t ->
+                                    startErrMsg = t.message
                                 }.getOrDefault(false)
                             }
                         }
                         if (!ok) {
                             if (canceledOrSwapped || !running.get()) continue
                             consecutiveReadErrs++
-                            if (consecutiveReadErrs >= 10) {
+                            if (consecutiveReadErrs == 1) {
+                                System.err.println(
+                                    "PV_REMOTE_CAPTURE_WARN: startRecording rejected state=$startRecState explicitCtx=${remoteRecordExplicitCtxFlag.get()} err=$startErrMsg",
+                                )
+                            }
+                            if (consecutiveReadErrs >= 2 && !remoteRecordTriedAlternate.get()) {
+                                val swapRes = trySwapAlternateRemoteRecord(rec, currentGen, "start_rejected_$startRecState")
+                                if (swapRes <= 0L) {
+                                    consecutiveReadErrs = 0
+                                    continue
+                                }
+                                // 备用轨也无法建立时按精确代次立刻走降级恢复，绝不覆盖宿主并发新策略
+                                if (muteOriginalActiveFlag.get() && running.get()) {
+                                    reconfigureRemotePolicy(
+                                        usages = activeRemoteUsagesRef.get(),
+                                        wantMuteOriginal = false,
+                                        notifyTelemetry = true,
+                                        expectedGeneration = swapRes,
+                                    )
+                                } else if (remoteRecGeneration.get() == swapRes) {
+                                    remoteCaptureReadyFlag.set(false)
+                                    pushTelemetryNow(error = "remote_capture_start_failed")
+                                }
+                                degradedBackoff = true
+                                consecutiveReadErrs = 0
+                                continue
+                            }
+                            if (consecutiveReadErrs >= 6) {
                                 // 处于原声静音态但回环无法开录：仅在代次仍为 currentGen 时自愈回退为 LOOP_BACK_AND_RENDER 恢复原声，绝不覆盖宿主新策略！
                                 if (muteOriginalActiveFlag.get() && running.get()) {
                                     reconfigureRemotePolicy(
@@ -893,16 +1006,18 @@ object AudioBridgeChildMain {
                                     remoteCaptureReadyFlag.set(false)
                                     pushTelemetryNow(error = "remote_capture_start_failed")
                                 }
+                                degradedBackoff = true
                                 consecutiveReadErrs = 0
                             }
                             try {
-                                Thread.sleep(150)
+                                Thread.sleep(resolveRemoteCaptureRetryDelayMs(degraded = degradedBackoff, isStartFailure = true))
                             } catch (_: InterruptedException) {
                                 break
                             }
                             continue
                         }
                         consecutiveReadErrs = 0
+                        degradedBackoff = false
                         recordingNow = true
                     }
 
@@ -948,7 +1063,34 @@ object AudioBridgeChildMain {
                             consecutiveReadErrs = 0
                         } else {
                             consecutiveReadErrs++
-                            if (consecutiveReadErrs >= 20) {
+                            if (consecutiveReadErrs == 1) {
+                                System.err.println(
+                                    "PV_REMOTE_CAPTURE_WARN: read failed code=$readShorts explicitCtx=${remoteRecordExplicitCtxFlag.get()}",
+                                )
+                            }
+                            if (consecutiveReadErrs >= 5 && !remoteRecordTriedAlternate.get()) {
+                                recordingNow = false
+                                val swapRes = trySwapAlternateRemoteRecord(rec, currentGen, "read_err_$readShorts")
+                                if (swapRes <= 0L) {
+                                    consecutiveReadErrs = 0
+                                    continue
+                                }
+                                if (muteOriginalActiveFlag.get() && running.get()) {
+                                    reconfigureRemotePolicy(
+                                        usages = activeRemoteUsagesRef.get(),
+                                        wantMuteOriginal = false,
+                                        notifyTelemetry = true,
+                                        expectedGeneration = swapRes,
+                                    )
+                                } else if (remoteRecGeneration.get() == swapRes) {
+                                    remoteCaptureReadyFlag.set(false)
+                                    pushTelemetryNow(error = "remote_capture_read_failed")
+                                }
+                                degradedBackoff = true
+                                consecutiveReadErrs = 0
+                                continue
+                            }
+                            if (consecutiveReadErrs >= 15) {
                                 if (muteOriginalActiveFlag.get() && running.get()) {
                                     reconfigureRemotePolicy(
                                         usages = activeRemoteUsagesRef.get(),
@@ -960,11 +1102,12 @@ object AudioBridgeChildMain {
                                     remoteCaptureReadyFlag.set(false)
                                     pushTelemetryNow(error = "remote_capture_read_failed")
                                 }
+                                degradedBackoff = true
                                 consecutiveReadErrs = 0
                                 recordingNow = false
                             }
                             try {
-                                Thread.sleep(30)
+                                Thread.sleep(resolveRemoteCaptureRetryDelayMs(degraded = degradedBackoff, isStartFailure = false))
                             } catch (_: InterruptedException) {
                                 break
                             }
@@ -972,6 +1115,7 @@ object AudioBridgeChildMain {
                         continue
                     }
                     consecutiveReadErrs = 0
+                    degradedBackoff = false
                     if (running.get() && remoteCaptureActive.get() &&
                         remoteRecGeneration.get() == currentGen && remoteRecordRef.get() === rec
                     ) {
@@ -1244,6 +1388,11 @@ object AudioBridgeChildMain {
             mode == AudioManager.MODE_CALL_SCREENING ||
             mode == AudioManager.MODE_CALL_REDIRECT
 
+    private data class BuiltRecordSink(
+        val record: AudioRecord,
+        val usedExplicitContext: Boolean,
+    )
+
     private class InjectorPolicyHandle(
         private val policyObj: Any,
         private val injectorMixObj: Any,
@@ -1251,20 +1400,64 @@ object AudioBridgeChildMain {
         private val mixCls: Class<*>,
     ) {
         @SuppressLint("MissingPermission", "WrongConstant")
-        fun createAudioTrackSource(ctx: Context): AudioTrack {
-            val primaryErr = runCatching {
-                val m = policyCls.getMethod("createAudioTrackSource", mixCls)
-                val t = m.invoke(policyObj, injectorMixObj) as? AudioTrack
-                if (t != null && t.state == AudioTrack.STATE_INITIALIZED) return t
-                runCatching { t?.release() }
-                IllegalStateException("AudioTrack state=${t?.state}")
-            }.exceptionOrNull()
+        fun createAndPlayAudioTrackSource(ctx: Context, preferExplicitContext: Boolean): AudioTrack {
+            val attempts: List<() -> Result<AudioTrack>> = if (preferExplicitContext) {
+                listOf(
+                    { createViaExplicitContext(ctx) },
+                    { createViaPolicyApi() },
+                )
+            } else {
+                listOf(
+                    { createViaPolicyApi() },
+                    { createViaExplicitContext(ctx) },
+                )
+            }
+            var firstErr: Throwable? = null
+            for (attempt in attempts) {
+                val res = attempt()
+                val track = res.getOrNull()
+                if (track != null) {
+                    val playOk = runCatching {
+                        track.play()
+                        track.playState == AudioTrack.PLAYSTATE_PLAYING
+                    }.onFailure { t ->
+                        if (firstErr == null) firstErr = t
+                    }.getOrDefault(false)
+                    if (playOk) {
+                        return track
+                    }
+                    if (firstErr == null) {
+                        firstErr = IllegalStateException("AudioTrack playState=${track.playState}")
+                    }
+                    runCatching { track.stop() }
+                    runCatching { track.release() }
+                } else {
+                    val err = res.exceptionOrNull()
+                    if (firstErr == null && err != null) firstErr = err
+                }
+            }
+            throw firstErr ?: IllegalStateException("createAudioTrackSource failed")
+        }
 
-            // Android 16/17 在 uid=2000 下 AudioPolicy.createAudioTrackSource 内部未传 Context 导致归属校验失败，
-            // 回退为按 AOSP r_submix 地址标签直建并显式绑定 Context。
-            val registration = runCatching {
-                mixCls.getMethod("getRegistration").invoke(injectorMixObj) as? String
-            }.getOrNull().orEmpty()
+        private fun createViaPolicyApi(): Result<AudioTrack> = runCatching {
+            val m = policyCls.getMethod("createAudioTrackSource", mixCls)
+            val t = m.invoke(policyObj, injectorMixObj) as? AudioTrack
+            if (t != null && t.state == AudioTrack.STATE_INITIALIZED) {
+                t
+            } else {
+                runCatching { t?.release() }
+                throw IllegalStateException("AudioTrack state=${t?.state}")
+            }
+        }
+
+        @SuppressLint("MissingPermission", "WrongConstant")
+        private fun createViaExplicitContext(ctx: Context): Result<AudioTrack> = runCatching {
+            // 显式绑定 Context（AttributionSource）按 AOSP r_submix 地址标签直建，
+            // 解决 uid=2000 下框架 createAudioTrackSource 未传 Context 导致严管 ROM 归属校验被拒的问题。
+            val registration = mixCls.getMethod("getRegistration").invoke(injectorMixObj) as? String
+            if (registration.isNullOrBlank()) {
+                throw IllegalStateException("AudioMix registration blank")
+            }
             val mixFormat = runCatching {
                 mixCls.getMethod("getFormat").invoke(injectorMixObj) as? AudioFormat
             }.getOrNull() ?: AudioFormat.Builder()
@@ -1273,40 +1466,39 @@ object AudioBridgeChildMain {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                 .build()
 
-            if (registration.isNotBlank()) {
-                val attrBuilder = AudioAttributes.Builder().setUsage(15) // AudioAttributes.USAGE_VIRTUAL_SOURCE
-                AudioAttributes.Builder::class.java
-                    .getMethod("addTag", String::class.java)
-                    .invoke(attrBuilder, "addr=$registration")
-                val attrs = attrBuilder.build()
-                val minBuf = AudioTrack.getMinBufferSize(
-                    mixFormat.sampleRate,
-                    mixFormat.channelMask,
-                    mixFormat.encoding,
-                ).coerceAtLeast(INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2)
-                val bufSize = maxOf(minBuf, INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2 * 2)
+            val attrBuilder = AudioAttributes.Builder().setUsage(15) // AudioAttributes.USAGE_VIRTUAL_SOURCE
+            AudioAttributes.Builder::class.java
+                .getMethod("addTag", String::class.java)
+                .invoke(attrBuilder, "addr=$registration")
+            val attrs = attrBuilder.build()
+            val minBuf = AudioTrack.getMinBufferSize(
+                mixFormat.sampleRate,
+                mixFormat.channelMask,
+                mixFormat.encoding,
+            ).coerceAtLeast(INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2)
+            val bufSize = maxOf(minBuf, INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2 * 2)
 
-                for (perfMode in intArrayOf(
-                    AudioTrack.PERFORMANCE_MODE_LOW_LATENCY,
-                    AudioTrack.PERFORMANCE_MODE_NONE,
-                )) {
-                    val candidate = runCatching {
-                        val tb = AudioTrack.Builder()
-                            .setAudioAttributes(attrs)
-                            .setAudioFormat(mixFormat)
-                            .setBufferSizeInBytes(bufSize)
-                            .setTransferMode(AudioTrack.MODE_STREAM)
-                            .setPerformanceMode(perfMode)
-                            .setContext(ctx)
-                        tb.build()
-                    }.getOrNull()
-                    if (candidate != null && candidate.state == AudioTrack.STATE_INITIALIZED) {
-                        return candidate
-                    }
-                    runCatching { candidate?.release() }
+            var lastErr: Throwable? = null
+            for (perfMode in intArrayOf(
+                AudioTrack.PERFORMANCE_MODE_LOW_LATENCY,
+                AudioTrack.PERFORMANCE_MODE_NONE,
+            )) {
+                val candidate = runCatching {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(mixFormat)
+                        .setBufferSizeInBytes(bufSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(perfMode)
+                        .setContext(ctx)
+                        .build()
+                }.onFailure { lastErr = it }.getOrNull()
+                if (candidate != null && candidate.state == AudioTrack.STATE_INITIALIZED) {
+                    return@runCatching candidate
                 }
+                runCatching { candidate?.release() }
             }
-            throw primaryErr ?: IllegalStateException("createAudioTrackSource failed")
+            throw lastErr ?: IllegalStateException("Explicit Context AudioTrack init failed")
         }
 
         fun unregister(am: AudioManager) {
@@ -1321,7 +1513,26 @@ object AudioBridgeChildMain {
         private val mixCls: Class<*>,
     ) {
         @SuppressLint("MissingPermission")
-        fun createAudioRecordSink(ctx: Context): AudioRecord? {
+        fun createAudioRecordSink(ctx: Context, preferExplicitContext: Boolean): BuiltRecordSink? {
+            if (preferExplicitContext) {
+                createViaExplicitContext(ctx)?.let { return BuiltRecordSink(it, usedExplicitContext = true) }
+                createViaPolicyApi()?.let { return BuiltRecordSink(it, usedExplicitContext = false) }
+            } else {
+                createViaPolicyApi()?.let { return BuiltRecordSink(it, usedExplicitContext = false) }
+                createViaExplicitContext(ctx)?.let { return BuiltRecordSink(it, usedExplicitContext = true) }
+            }
+            return null
+        }
+
+        @SuppressLint("MissingPermission")
+        fun createAlternateAudioRecordSink(ctx: Context, currentUsedExplicitContext: Boolean): BuiltRecordSink? =
+            if (currentUsedExplicitContext) {
+                createViaPolicyApi()?.let { BuiltRecordSink(it, usedExplicitContext = false) }
+            } else {
+                createViaExplicitContext(ctx)?.let { BuiltRecordSink(it, usedExplicitContext = true) }
+            }
+
+        private fun createViaPolicyApi(): AudioRecord? {
             val primary = runCatching {
                 val m = policyCls.getMethod("createAudioRecordSink", mixCls)
                 m.invoke(policyObj, captureMixObj) as? AudioRecord
@@ -1330,8 +1541,14 @@ object AudioBridgeChildMain {
                 return primary
             }
             runCatching { primary?.release() }
+            return null
+        }
 
-            // Android 16/17 在 uid=2000 下回退显式绑定 Context 的 r_submix 回环录音轨
+        @SuppressLint("MissingPermission")
+        private fun createViaExplicitContext(ctx: Context): AudioRecord? {
+            // 显式绑定 Context（AttributionSource）按 AOSP r_submix 地址标签直建下行回环录音轨：
+            // 1) 规避 AOSP AudioPolicy.createAudioRecordSink 未传 mContext 导致 ColorOS 15 / Android 16-17 在 uid=2000 下 AppOps 拒录；
+            // 2) 对齐 AOSP 原生附加 SUBMIX_FIXED_VOLUME 标签（失败自动降级无标签直建保兼容），防止手机调低音量导致听对方字幕丢音。
             val registration = runCatching {
                 mixCls.getMethod("getRegistration").invoke(captureMixObj) as? String
             }.getOrNull().orEmpty()
@@ -1343,35 +1560,45 @@ object AudioBridgeChildMain {
                 .setSampleRate(INJECT_RATE_HZ)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                 .build()
+            val minBuf = AudioRecord.getMinBufferSize(
+                capFormat.sampleRate,
+                capFormat.channelMask,
+                capFormat.encoding,
+            ).coerceAtLeast(INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2)
+            val bufSize = maxOf(minBuf, INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2 * 2)
+            val fixedVolTag = resolveSubmixFixedVolumeTag()
 
-            return runCatching {
-                val attrBuilder = AudioAttributes.Builder()
-                AudioAttributes.Builder::class.java
-                    .getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
-                    .invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX)
-                AudioAttributes.Builder::class.java
-                    .getMethod("addTag", String::class.java)
-                    .invoke(attrBuilder, "addr=$registration")
-                val minBuf = AudioRecord.getMinBufferSize(
-                    capFormat.sampleRate,
-                    capFormat.channelMask,
-                    capFormat.encoding,
-                ).coerceAtLeast(INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2)
-                val rb = AudioRecord.Builder()
-                    .setAudioFormat(capFormat)
-                    .setBufferSizeInBytes(maxOf(minBuf, INJECT_CHUNK_FRAMES * INJECT_CHANNELS * 2 * 2))
-                    .setContext(ctx)
-                AudioRecord.Builder::class.java
-                    .getMethod("setAudioAttributes", AudioAttributes::class.java)
-                    .invoke(rb, attrBuilder.build())
-                val rec = rb.build()
-                if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                    rec
-                } else {
-                    runCatching { rec.release() }
-                    null
+            for (attachFixedVol in booleanArrayOf(true, false)) {
+                val rec = runCatching {
+                    val attrBuilder = AudioAttributes.Builder()
+                    AudioAttributes.Builder::class.java
+                        .getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
+                        .invoke(attrBuilder, MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                    AudioAttributes.Builder::class.java
+                        .getMethod("addTag", String::class.java)
+                        .invoke(attrBuilder, "addr=$registration")
+                    if (attachFixedVol && fixedVolTag.isNotEmpty()) {
+                        runCatching {
+                            AudioAttributes.Builder::class.java
+                                .getMethod("addTag", String::class.java)
+                                .invoke(attrBuilder, fixedVolTag)
+                        }
+                    }
+                    val rb = AudioRecord.Builder()
+                        .setAudioFormat(capFormat)
+                        .setBufferSizeInBytes(bufSize)
+                        .setContext(ctx)
+                    AudioRecord.Builder::class.java
+                        .getMethod("setAudioAttributes", AudioAttributes::class.java)
+                        .invoke(rb, attrBuilder.build())
+                    rb.build()
+                }.getOrNull()
+                if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                    return rec
                 }
-            }.getOrNull()
+                runCatching { rec?.release() }
+            }
+            return null
         }
 
         fun unregister(am: AudioManager) {
